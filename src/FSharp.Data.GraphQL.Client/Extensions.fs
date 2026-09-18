@@ -21,9 +21,6 @@ module internal Extensions =
         /// Returns the input string with the first character in upper case.
         member this.FirstCharUpper () = changeFirstChar Char.ToUpperInvariant this
 
-        /// Returns the input string with the first character in lower case.
-        member this.FirstCharLower () = changeFirstChar Char.ToLowerInvariant this
-
         /// Returns a lowercase hex MD5 hash of the UTF-8 bytes of this string.
         member this.MD5Hash () =
             use md5 = MD5.Create()
