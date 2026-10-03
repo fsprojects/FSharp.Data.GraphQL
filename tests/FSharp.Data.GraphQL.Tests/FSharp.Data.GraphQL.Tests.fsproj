@@ -133,6 +133,7 @@
     <Compile Include="ValidationDoSTests\OperationTests.fs" />
     <Compile Include="ParserLimitsTests.fs" />
     <Compile Include="AssemblyInfo.fs" />
+    <Compile Include="ValueLiteralsTests.fs" />
   </ItemGroup>
 
   <ItemGroup>
