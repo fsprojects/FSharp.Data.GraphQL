@@ -324,7 +324,8 @@ module Ast =
 
     type SelectionInfoContext = {
         Schema : SchemaInfo
-        FragmentDefinitions : FragmentDefinition list
+        /// The fragments whose spreads are inlined, by name
+        Fragments : IReadOnlyDictionary<string, FragmentDefinition>
         ParentType : IntrospectionType
         FragmentType : FragmentTypeInfo voption
         Path : FieldPath
@@ -472,8 +473,9 @@ module Ast =
             | FragmentSpread fragSpread ->
                 voption {
                     let! fragDef =
-                        ctx.FragmentDefinitions
-                        |> List.tryFind (fun def -> def.Name.IsSome && def.Name.Value = fragSpread.Name)
+                        match ctx.Fragments.TryGetValue fragSpread.Name with
+                        | true, fragDef -> ValueSome fragDef
+                        | false, _ -> ValueNone
                     let! typeCondition = fragDef.TypeCondition
                     let! fragType = ctx.Schema.TryGetTypeByName typeCondition
                     let fragType = Spread (fragSpread.Name, fragSpread.Directives, fragType)
@@ -737,7 +739,10 @@ module Ast =
     /// Prepare a ValidationContext for the given Document and SchemaInfo to make validation operations easier.
     let internal getValidationContext (schemaInfo : SchemaInfo) (ast : Document) =
         let fragmentDefinitions = getFragmentDefinitions ast
-        let inlinableFragmentDefinitions = getInlinableFragmentDefinitions fragmentDefinitions
+        let inlinableFragments =
+            fragmentDefinitions
+            |> getInlinableFragmentDefinitions
+            |> getFragmentsByName
         let fragmentInfos =
             fragmentDefinitions
             |> List.vchoose (fun def -> voption {
@@ -745,7 +750,7 @@ module Ast =
                 let! fragType = schemaInfo.TryGetTypeByName typeCondition
                 let fragCtx = {
                     Schema = schemaInfo
-                    FragmentDefinitions = inlinableFragmentDefinitions
+                    Fragments = inlinableFragments
                     ParentType = fragType
                     FragmentType = ValueSome (Spread (def.Name.Value, def.Directives, fragType))
                     Path = [ def.Name.Value ]
@@ -760,7 +765,7 @@ module Ast =
                 let path = def.Name |> ValueOption.map box |> ValueOption.toList
                 let opCtx = {
                     Schema = schemaInfo
-                    FragmentDefinitions = inlinableFragmentDefinitions
+                    Fragments = inlinableFragments
                     ParentType = parentType
                     FragmentType = ValueNone
                     Path = path
@@ -774,12 +779,23 @@ module Ast =
             Document = ast
         }
 
+    /// Reports, in the order of their first definition, the operation names defined more than once.
     let internal validateOperationNameUniqueness (ctx : ValidationContext) =
-        let names = ctx.Document.Definitions |> Seq.vchoose _.Name
+        // Counted in one pass: counting every name against all definitions is quadratic in the number of operations
+        let counts = Dictionary<string, int> (StringComparer.Ordinal)
+        let names = ResizeArray<string> ()
+        for operation in getOperationDefinitions ctx.Document do
+            match operation.Name with
+            | ValueSome name ->
+                match counts.TryGetValue name with
+                | true, count -> counts[name] <- count + 1
+                | false, _ ->
+                    counts.Add (name, 1)
+                    names.Add name
+            | ValueNone -> ()
         names
-        |> Seq.map (fun name -> name, names |> Seq.filter (fun x -> x = name) |> Seq.length)
-        |> Seq.distinctBy fst
-        |> ValidationResult.collect (fun (name, count) ->
+        |> ValidationResult.collect (fun name ->
+            let count = counts[name]
             if count <= 1 then
                 Success
             else
@@ -797,8 +813,11 @@ module Ast =
                 "An anonymous operation must be the only operation in a document. This document has at least one anonymous operation and more than one operation."
 
     let internal validateSubscriptionSingleRootField (ctx : ValidationContext) =
+        // Fragments that form a cycle are not followed, which bounds the recursion below by the nesting limit:
+        // otherwise the recursion would nest once for every fragment of a cycle, thousands of times
         let fragments =
             getFragmentDefinitions ctx.Document
+            |> getInlinableFragmentDefinitions
             |> getFragmentsByName
         ctx.Document.Definitions
         |> ValidationResult.collect (function
@@ -875,66 +894,67 @@ module Ast =
         let applicableTypes = Set.intersect parentPossibleTypes fragmentPossibleTypes
         applicableTypes.Count > 0
 
+    /// Compares pairs of selections by reference: two selections with equal contents at different places are different selections.
+    let private selectionPairComparer =
+        { new IEqualityComparer<struct (SelectionInfo * SelectionInfo)> with
+            member _.Equals (x, y) =
+                let struct (xA, xB) = x
+                let struct (yA, yB) = y
+                obj.ReferenceEquals (xA, yA) && obj.ReferenceEquals (xB, yB)
+            member _.GetHashCode pair =
+                let struct (a, b) = pair
+                (LanguagePrimitives.PhysicalHash a * 397) ^^^ LanguagePrimitives.PhysicalHash b
+        }
+
     /// <summary>
-    /// The pairs of selections that have passed the two checks of the field selection merging rule.
+    /// The state of the field selection merging rule for one document.
     /// </summary>
     /// <remarks>
-    /// Fragment spreads inline one field many times, so without this the same pairs are compared again on every path that
-    /// leads to them, which grows exponentially with the nesting of the spreads. Only success is remembered, as a failure
-    /// reports the path, and failures are bounded by the error limit.
+    /// <para>
+    /// Merging the selections of two fields and comparing the merged selections again reaches the same pairs of
+    /// selections over and over, which grows exponentially with the nesting of fields that share a response name.
+    /// Like graphql-js's <c>PairSet</c>, the rule therefore compares each pair once, which also reports each conflict once.
+    /// </para>
+    /// <para>
+    /// The rule also stops once it has found more errors than validation reports.
+    /// </para>
     /// </remarks>
-    type private ComparedPairs () =
-        let ids = Dictionary<struct (Field * string * bool), int> (selectedFieldComparer)
+    type private FieldMergingState () =
+        member val ComparedShapes = HashSet<struct (SelectionInfo * SelectionInfo)> (selectionPairComparer)
+        member val ComparedFields = HashSet<struct (SelectionInfo * SelectionInfo)> (selectionPairComparer)
+        member val ErrorCount = 0 with get, set
+        member this.IsOverBudget = this.ErrorCount > DocumentLimitsDefaults.MaxValidationErrors
+        member this.Report (message : string, path : FieldPath) =
+            this.ErrorCount <- this.ErrorCount + 1
+            AstError.AsResult (message, path)
 
-        let idOf (selection : SelectionInfo) =
-            let field = selectedField selection
-            match ids.TryGetValue field with
-            | true, id -> id
-            | false, _ ->
-                let id = ids.Count
-                ids[field] <- id
-                id
+    let private isSameType (typeA : IntrospectionType) (typeB : IntrospectionType) =
+        // Types are unique by name in a schema; comparing the records structurally compares the whole type
+        String.Equals (typeA.Name, typeB.Name, StringComparison.Ordinal)
 
-        member val Shapes = HashSet<struct (int * int)> ()
-        member val Merges = HashSet<struct (int * int)> ()
-
-        member _.Check (passed : HashSet<struct (int * int)>, fieldA : SelectionInfo, fieldB : SelectionInfo, check) =
-            let pair = struct (idOf fieldA, idOf fieldB)
-            if passed.Contains pair then
-                Success
-            else
-                let result : ValidationResult<GQLProblemDetails> = check ()
-                if result.IsSuccess then
-                    passed.Add pair |> ignore
-                result
-
-    let rec private sameResponseShape (compared : ComparedPairs) (fieldA : SelectionInfo, fieldB : SelectionInfo) =
-        compared.Check (
-            compared.Shapes,
-            fieldA,
-            fieldB,
-            fun () ->
-                if fieldA.FieldType = fieldB.FieldType then
-                    let fieldsForName = Dictionary<string, SelectionInfo list> ()
-                    fieldA.SelectionSet
-                    |> List.iter (fun selection -> Dictionary.addWith (List.append) selection.AliasOrName [ selection ] fieldsForName)
-                    fieldB.SelectionSet
-                    |> List.iter (fun selection -> Dictionary.addWith (List.append) selection.AliasOrName [ selection ] fieldsForName)
-                    fieldsForName
-                    |> ValidationResult.collect (fun (KeyValue (_, selectionSet)) ->
-                        if selectionSet.Length < 2 then
-                            Success
-                        else
-                            List.pairwise selectionSet
-                            |> ValidationResult.collect (sameResponseShape compared))
+    let rec private sameResponseShape (state : FieldMergingState) (fieldA : SelectionInfo, fieldB : SelectionInfo) =
+        if state.IsOverBudget || not (state.ComparedShapes.Add (struct (fieldA, fieldB))) then
+            Success
+        elif fieldA.FieldType = fieldB.FieldType then
+            let fieldsForName = Dictionary<string, SelectionInfo list> (StringComparer.Ordinal)
+            fieldA.SelectionSet
+            |> List.iter (fun selection -> Dictionary.addWith (List.append) selection.AliasOrName [ selection ] fieldsForName)
+            fieldB.SelectionSet
+            |> List.iter (fun selection -> Dictionary.addWith (List.append) selection.AliasOrName [ selection ] fieldsForName)
+            fieldsForName
+            |> ValidationResult.collect (fun (KeyValue (_, selectionSet)) ->
+                if selectionSet.Length < 2 then
+                    Success
                 else
-                    AstError.AsResult (
-                        $"Field name or alias '%s{fieldA.AliasOrName}' appears two times, but they do not have the same return types in the scope of the parent type.",
-                        fieldA.Path
-                    )
-        )
+                    List.pairwise selectionSet
+                    |> ValidationResult.collect (sameResponseShape state))
+        else
+            state.Report (
+                $"Field name or alias '%s{fieldA.AliasOrName}' appears two times, but they do not have the same return types in the scope of the parent type.",
+                fieldA.Path
+            )
 
-    let rec private fieldsInSetCanMerge (compared : ComparedPairs) (set : SelectionInfo list) =
+    let rec private fieldsInSetCanMerge (state : FieldMergingState) (set : SelectionInfo list) =
         let fieldsForName = set |> List.groupBy _.AliasOrName
         fieldsForName
         |> ValidationResult.collect (fun (aliasOrName, selectionSet) ->
@@ -943,40 +963,37 @@ module Ast =
             else
                 List.pairwise selectionSet
                 |> ValidationResult.collect (fun (fieldA, fieldB) ->
-                    compared.Check (
-                        compared.Merges,
-                        fieldA,
-                        fieldB,
-                        fun () ->
-                            let hasSameShape = sameResponseShape compared (fieldA, fieldB)
-                            if
-                                fieldA.FragmentOrParentType = fieldB.FragmentOrParentType
-                                || fieldA.FragmentOrParentType.Kind <> TypeKind.OBJECT
-                                || fieldB.FragmentOrParentType.Kind <> TypeKind.OBJECT
-                            then
-                                if fieldA.Field.Name <> fieldB.Field.Name then
-                                    hasSameShape
-                                    @@ AstError.AsResult (
-                                        $"Field name or alias '%s{aliasOrName}' is referring to fields '%s{fieldA.Field.Name}' and '%s{fieldB.Field.Name}', but they are different fields in the scope of the parent type.",
-                                        fieldA.Path
-                                    )
-                                else if fieldA.Field.Arguments <> fieldB.Field.Arguments then
-                                    hasSameShape
-                                    @@ AstError.AsResult (
-                                        $"Field name or alias '%s{aliasOrName}' refers to field '%s{fieldA.Field.Name}' two times, but each reference has different argument sets.",
-                                        fieldA.Path
-                                    )
-                                else
-                                    let mergedSet = fieldA.SelectionSet @ fieldB.SelectionSet
-                                    hasSameShape @@ (fieldsInSetCanMerge compared mergedSet)
-                            else
+                    if state.IsOverBudget || not (state.ComparedFields.Add (struct (fieldA, fieldB))) then
+                        Success
+                    else
+                        let hasSameShape = sameResponseShape state (fieldA, fieldB)
+                        if
+                            isSameType fieldA.FragmentOrParentType fieldB.FragmentOrParentType
+                            || fieldA.FragmentOrParentType.Kind <> TypeKind.OBJECT
+                            || fieldB.FragmentOrParentType.Kind <> TypeKind.OBJECT
+                        then
+                            if fieldA.Field.Name <> fieldB.Field.Name then
                                 hasSameShape
-                    )))
+                                @@ state.Report (
+                                    $"Field name or alias '%s{aliasOrName}' is referring to fields '%s{fieldA.Field.Name}' and '%s{fieldB.Field.Name}', but they are different fields in the scope of the parent type.",
+                                    fieldA.Path
+                                )
+                            else if fieldA.Field.Arguments <> fieldB.Field.Arguments then
+                                hasSameShape
+                                @@ state.Report (
+                                    $"Field name or alias '%s{aliasOrName}' refers to field '%s{fieldA.Field.Name}' two times, but each reference has different argument sets.",
+                                    fieldA.Path
+                                )
+                            else
+                                let mergedSet = fieldA.SelectionSet @ fieldB.SelectionSet
+                                hasSameShape @@ (fieldsInSetCanMerge state mergedSet)
+                        else
+                            hasSameShape))
 
     let internal validateFieldSelectionMerging (ctx : ValidationContext) =
-        let compared = ComparedPairs ()
+        let state = FieldMergingState ()
         ctx.Definitions
-        |> ValidationResult.collect (fun def -> fieldsInSetCanMerge compared def.SelectionSet)
+        |> ValidationResult.collect (fun def -> fieldsInSetCanMerge state def.SelectionSet)
 
     let rec private checkLeafFieldSelection (selection : SelectionInfo) =
         let rec validateByKind (fieldType : IntrospectionTypeRef) (selectionSetLength : int) =
@@ -1225,7 +1242,7 @@ module Ast =
                 AstError.AsResult
                     $"Fragment '%s{def.Name.Value}' is not used in any operation in the document. Fragments must be used in at least one operation.")
 
-    let rec private fragmentSpreadTargetDefinedInSelection (fragmentDefinitionNames : string list) (path : FieldPath) =
+    let rec private fragmentSpreadTargetDefinedInSelection (fragmentDefinitionNames : HashSet<string>) (path : FieldPath) =
         function
         | Field field ->
             let path = box field.AliasOrName :: path
@@ -1235,13 +1252,13 @@ module Ast =
             frag.SelectionSet
             |> ValidationResult.collect (fragmentSpreadTargetDefinedInSelection fragmentDefinitionNames path)
         | FragmentSpread spread ->
-            if List.contains spread.Name fragmentDefinitionNames then
+            if fragmentDefinitionNames.Contains spread.Name then
                 Success
             else
                 AstError.AsResult ($"Fragment spread '%s{spread.Name}' refers to a non-existent fragment definition in the document.", path)
 
     let internal validateFragmentSpreadTargetDefined (ctx : ValidationContext) =
-        let fragmentDefinitionNames = ctx.FragmentDefinitions |> List.vchoose _.Name
+        let fragmentDefinitionNames = HashSet<string> (ctx.FragmentDefinitions |> Seq.vchoose _.Name, StringComparer.Ordinal)
         ctx.Document.Definitions
         |> ValidationResult.collect (function
             | FragmentDefinition frag ->
@@ -1796,23 +1813,22 @@ module Ast =
             | _ -> Success)
 
     /// <summary>
-    /// The names of the variables a selection set uses itself, in the arguments and directives of its selections and in
-    /// the given directives, and the names of the fragments it spreads, whose variables are not followed.
+    /// The names of the variables used in the selection set, following its fragment spreads.
     /// </summary>
     /// <remarks>
-    /// One iterative pass, which does not depend on the number of variables: searching for each variable separately is
-    /// quadratic in the size of the document.
+    /// One iterative pass: each fragment is followed once, even when it is part of a cycle, and the cost does not depend
+    /// on the number of variables. Searching for each variable separately is quadratic in the size of the document,
+    /// while following spreads recursively nests a call for every fragment of a cycle.
     /// </remarks>
-    let private getOwnVariableUsages (directives : Directive list) (selectionSet : Selection list) =
+    let private getUsedVariables (fragments : Dictionary<string, FragmentDefinition>) (selectionSet : Selection list) =
         let used = HashSet<string> (StringComparer.Ordinal)
-        let spreads = ResizeArray<string> ()
+        let followedFragments = HashSet<string> (StringComparer.Ordinal)
         let pendingValues = Stack<InputValue> ()
         let pendingSelectionSets = Stack<Selection list> ()
         let addDirectives (directives : Directive list) =
             for directive in directives do
                 for argument in directive.Arguments do
                     pendingValues.Push argument.Value
-        addDirectives directives
         pendingSelectionSets.Push selectionSet
         while pendingSelectionSets.Count > 0 do
             for selection in pendingSelectionSets.Pop () do
@@ -1827,7 +1843,12 @@ module Ast =
                     pendingSelectionSets.Push fragment.SelectionSet
                 | FragmentSpread spread ->
                     addDirectives spread.Directives
-                    spreads.Add spread.Name
+                    if followedFragments.Add spread.Name then
+                        match fragments.TryGetValue spread.Name with
+                        | true, fragment ->
+                            addDirectives fragment.Directives
+                            pendingSelectionSets.Push fragment.SelectionSet
+                        | false, _ -> ()
             while pendingValues.Count > 0 do
                 match pendingValues.Pop () with
                 | VariableName name -> used.Add name |> ignore
@@ -1838,85 +1859,26 @@ module Ast =
                     for value in values do
                         pendingValues.Push value
                 | _ -> ()
-        struct (used, spreads)
-
-    /// Removes the names the set of used names holds from the set of names, enumerating the smaller of the two sets
-    let private removeUsed (names : HashSet<string>) (used : HashSet<string>) =
-        if used.Count < names.Count then
-            names.ExceptWith used
-        else
-            names.RemoveWhere (fun name -> used.Contains name) |> ignore
-
-    /// <summary>
-    /// The defined variables that the selection set of an operation does not use, following its fragment spreads.
-    /// </summary>
-    /// <remarks>
-    /// <para>
-    /// Each fragment is followed once, even when it is part of a cycle, without recursion, and only while a variable is
-    /// left to find. The variables a fragment uses itself are found once per document: walking the values of a fragment
-    /// for every operation that spreads it is multiplicative in the number of operations and the size of the fragment.
-    /// </para>
-    /// <para>
-    /// Collecting every variable a fragment uses for each operation that spreads it is multiplicative as well, so each
-    /// fragment is only asked about the variables not found yet.
-    /// </para>
-    /// </remarks>
-    let private getUnusedVariables
-        (fragmentUsages : string -> struct (HashSet<string> * ResizeArray<string>) voption)
-        (selectionSet : Selection list)
-        (variableDefinitions : VariableDefinition list)
-        =
-        let unused = HashSet<string> (StringComparer.Ordinal)
-        for definition in variableDefinitions do
-            unused.Add definition.VariableName |> ignore
-        let struct (used, spreads) = getOwnVariableUsages [] selectionSet
-        removeUsed unused used
-        let followedFragments = HashSet<string> (StringComparer.Ordinal)
-        let pendingFragments = Stack<string> (spreads)
-        while unused.Count > 0 && pendingFragments.Count > 0 do
-            let name = pendingFragments.Pop ()
-            if followedFragments.Add name then
-                match fragmentUsages name with
-                | ValueSome (struct (fragmentUsed, fragmentSpreads)) ->
-                    removeUsed unused fragmentUsed
-                    for spread in fragmentSpreads do
-                        pendingFragments.Push spread
-                | ValueNone -> ()
-        unused
+        used
 
     let internal validateAllVariablesUsed (ctx : ValidationContext) =
         let fragments =
             getFragmentDefinitions ctx.Document
             |> getFragmentsByName
-        let ownUsagesOfFragments = Dictionary<string, struct (HashSet<string> * ResizeArray<string>)> (StringComparer.Ordinal)
-        let fragmentUsages (name : string) =
-            match ownUsagesOfFragments.TryGetValue name with
-            | true, usages -> ValueSome usages
-            | false, _ ->
-                match fragments.TryGetValue name with
-                | true, fragment ->
-                    let usages = getOwnVariableUsages fragment.Directives fragment.SelectionSet
-                    ownUsagesOfFragments.Add (name, usages)
-                    ValueSome usages
-                | false, _ -> ValueNone
         ctx.Document.Definitions
         |> ValidationResult.collect (function
             | OperationDefinition def ->
-                match def.VariableDefinitions with
-                // There is nothing to report, so the selections are not walked
-                | [] -> Success
-                | variableDefinitions ->
-                    let unusedVariables = getUnusedVariables fragmentUsages def.SelectionSet variableDefinitions
-                    variableDefinitions
-                    |> ValidationResult.collect (fun varDef ->
-                        let isUsed = not (unusedVariables.Contains varDef.VariableName)
-                        match def.Name, isUsed with
-                        | _, true -> Success
-                        | ValueSome operationName, _ ->
-                            AstError.AsResult
-                                $"A variable '$%s{varDef.VariableName}' is not used in operation '%s{operationName}'. Every variable must be used."
-                        | ValueNone, _ ->
-                            AstError.AsResult $"A variable '$%s{varDef.VariableName}' is not used in operation. Every variable must be used.")
+                let usedVariables = getUsedVariables fragments def.SelectionSet
+                def.VariableDefinitions
+                |> ValidationResult.collect (fun varDef ->
+                    let isUsed = usedVariables.Contains varDef.VariableName
+                    match def.Name, isUsed with
+                    | _, true -> Success
+                    | ValueSome operationName, _ ->
+                        AstError.AsResult
+                            $"A variable '$%s{varDef.VariableName}' is not used in operation '%s{operationName}'. Every variable must be used."
+                    | ValueNone, _ ->
+                        AstError.AsResult $"A variable '$%s{varDef.VariableName}' is not used in operation. Every variable must be used.")
             | _ -> Success)
 
     let rec private areTypesCompatible (variableTypeRef : IntrospectionTypeRef) (locationTypeRef : IntrospectionTypeRef) =
@@ -2054,7 +2016,7 @@ module Ast =
     /// its own is not counted twice.
     /// </summary>
     let rec private incrementalDirectiveUsages
-        (fragmentDefinitions : FragmentDefinition list)
+        (fragments : Dictionary<string, FragmentDefinition>)
         (followSpreads : bool)
         (visitedFragments : string list)
         (path : FieldPath)
@@ -2069,18 +2031,18 @@ module Ast =
             | Field field ->
                 let fieldPath = box field.AliasOrName :: path
                 usagesOf field.Directives fieldPath
-                @ incrementalDirectiveUsages fragmentDefinitions followSpreads visitedFragments fieldPath field.SelectionSet
+                @ incrementalDirectiveUsages fragments followSpreads visitedFragments fieldPath field.SelectionSet
             | InlineFragment fragment ->
                 usagesOf fragment.Directives path
-                @ incrementalDirectiveUsages fragmentDefinitions followSpreads visitedFragments path fragment.SelectionSet
+                @ incrementalDirectiveUsages fragments followSpreads visitedFragments path fragment.SelectionSet
             | FragmentSpread spread ->
                 let own = usagesOf spread.Directives path
                 if followSpreads && not (visitedFragments |> List.contains spread.Name) then
-                    match fragmentDefinitions |> List.tryFind (fun fragment -> fragment.Name = ValueSome spread.Name) with
-                    | Some fragment ->
+                    match fragments.TryGetValue spread.Name with
+                    | true, fragment ->
                         own
-                        @ incrementalDirectiveUsages fragmentDefinitions followSpreads (spread.Name :: visitedFragments) path fragment.SelectionSet
-                    | None -> own
+                        @ incrementalDirectiveUsages fragments followSpreads (spread.Name :: visitedFragments) path fragment.SelectionSet
+                    | false, _ -> own
                 else
                     own)
 
@@ -2089,7 +2051,7 @@ module Ast =
     /// fragments spread at its root.
     /// </summary>
     let rec private rootIncrementalDirectiveUsages
-        (fragmentDefinitions : FragmentDefinition list)
+        (fragments : Dictionary<string, FragmentDefinition>)
         (visitedFragments : string list)
         (selectionSet : Selection list)
         : (FieldPath * Directive) list =
@@ -2099,11 +2061,11 @@ module Ast =
                 field.Directives
                 |> List.filter isIncrementalDirective
                 |> List.map (fun directive -> [ box field.AliasOrName ], directive)
-            | InlineFragment fragment -> rootIncrementalDirectiveUsages fragmentDefinitions visitedFragments fragment.SelectionSet
+            | InlineFragment fragment -> rootIncrementalDirectiveUsages fragments visitedFragments fragment.SelectionSet
             | FragmentSpread spread when not (visitedFragments |> List.contains spread.Name) ->
-                match fragmentDefinitions |> List.tryFind (fun fragment -> fragment.Name = ValueSome spread.Name) with
-                | Some fragment -> rootIncrementalDirectiveUsages fragmentDefinitions (spread.Name :: visitedFragments) fragment.SelectionSet
-                | None -> []
+                match fragments.TryGetValue spread.Name with
+                | true, fragment -> rootIncrementalDirectiveUsages fragments (spread.Name :: visitedFragments) fragment.SelectionSet
+                | false, _ -> []
             | FragmentSpread _ -> [])
 
     /// <summary>
@@ -2133,13 +2095,14 @@ module Ast =
     /// (<see href="https://github.com/graphql/graphql-spec/pull/1110">Defer And Stream Directives Are Used On Valid Operations</see>).
     /// </summary>
     let internal validateDeferStreamDirectivesOnValidOperations (ctx : ValidationContext) =
-        let fragmentDefinitions =
+        let fragments =
             getFragmentDefinitions ctx.Document
             |> getInlinableFragmentDefinitions
+            |> getFragmentsByName
         ctx.Document.Definitions
         |> ValidationResult.collect (function
             | OperationDefinition def when def.OperationType = Subscription ->
-                incrementalDirectiveUsages fragmentDefinitions true [] [] def.SelectionSet
+                incrementalDirectiveUsages fragments true [] [] def.SelectionSet
                 |> List.filter (fun (_, directive) -> not (isDisabledIncrementalDirective directive))
                 |> ValidationResult.collect (fun (path, directive) ->
                     AstError.AsResult (
@@ -2153,9 +2116,10 @@ module Ast =
     /// (<see href="https://github.com/graphql/graphql-spec/pull/1110">Defer And Stream Directives Are Used On Valid Root Field</see>).
     /// </summary>
     let internal validateDeferStreamDirectivesOnRootFields (ctx : ValidationContext) =
-        let fragmentDefinitions =
+        let fragments =
             getFragmentDefinitions ctx.Document
             |> getInlinableFragmentDefinitions
+            |> getFragmentsByName
         let mutationTypeName =
             ctx.Schema.MutationType
             |> ValueOption.map _.Name
@@ -2163,7 +2127,7 @@ module Ast =
         ctx.Document.Definitions
         |> ValidationResult.collect (function
             | OperationDefinition def when def.OperationType = Mutation ->
-                rootIncrementalDirectiveUsages fragmentDefinitions [] def.SelectionSet
+                rootIncrementalDirectiveUsages fragments [] def.SelectionSet
                 |> List.filter (fun (_, directive) -> not (isDisabledIncrementalDirective directive))
                 |> ValidationResult.collect (fun (path, directive) ->
                     AstError.AsResult (
@@ -2178,9 +2142,10 @@ module Ast =
     /// (<see href="https://github.com/graphql/graphql-spec/pull/1110">Defer And Stream Directive Labels Are Unique</see>).
     /// </summary>
     let internal validateDeferStreamDirectiveLabels (ctx : ValidationContext) =
-        let fragmentDefinitions =
+        let fragments =
             getFragmentDefinitions ctx.Document
             |> getInlinableFragmentDefinitions
+            |> getFragmentsByName
         let labelOf (directive : Directive) =
             directive.Arguments
             |> List.vtryFind (fun argument -> argument.Name = "label")
@@ -2188,7 +2153,7 @@ module Ast =
         // A variable label is rejected wherever it is written, a fragment definition included
         let literalErrors =
             ctx.Document.Definitions
-            |> List.collect (fun def -> incrementalDirectiveUsages [] false [] [] def.SelectionSet)
+            |> List.collect (fun def -> incrementalDirectiveUsages fragments false [] [] def.SelectionSet)
             |> ValidationResult.collect (fun (path, directive) ->
                 match labelOf directive with
                 | ValueSome (VariableName _) ->
@@ -2200,7 +2165,7 @@ module Ast =
             |> ValidationResult.collect (function
                 | OperationDefinition def ->
                     let seenLabels = HashSet<string> ()
-                    incrementalDirectiveUsages fragmentDefinitions true [] [] def.SelectionSet
+                    incrementalDirectiveUsages fragments true [] [] def.SelectionSet
                     |> ValidationResult.collect (fun (path, directive) ->
                         match labelOf directive with
                         | ValueSome (StringValue label) when not (seenLabels.Add label) ->
