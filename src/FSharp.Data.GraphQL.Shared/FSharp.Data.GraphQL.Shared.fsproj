@@ -70,6 +70,7 @@
     <Compile Include="Serialization/JsonConverters.fs" />
     <Compile Include="Serialization/JSON.fs" />
     <Compile Include="CsrfPreventionHeaders.fs" />
+    <Compile Include="ValueLiterals.fs" />
   </ItemGroup>
 
 </Project>
