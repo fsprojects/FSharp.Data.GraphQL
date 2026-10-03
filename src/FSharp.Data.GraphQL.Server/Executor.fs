@@ -133,21 +133,6 @@ type Executor<'Root>
         | Success -> ()
         | ValidationError errors -> raise (GQLMessageException (String.Join("\n", errors)))
 
-    // Validation depends on the literals that the types declare, but the introspection does not tell them. Without them in the
-    // key of a validation result, executors that share a cache could take the results of each other's schemas
-    let acceptedLiteralsId =
-        let mutable hashCode = HashCode ()
-        for KeyValue (name, namedDef) in schema.TypeMap.Entries do
-            match namedDef with
-            | :? ScalarDef as scalar ->
-                hashCode.Add name
-                hashCode.Add scalar.AcceptedLiterals
-            | :? InputCustomDef as customInput ->
-                hashCode.Add name
-                hashCode.Add customInput.AcceptedLiterals
-            | _ -> ()
-        hashCode.ToHashCode ()
-
     let eval (executionPlan: ExecutionPlan, data: 'Root voption, variables: ImmutableDictionary<string, JsonElement>, getInputContext : InputExecutionContextProvider): Async<GQLExecutionResult> =
         let documentId = executionPlan.DocumentId
         let prepareOutput res =
@@ -208,10 +193,11 @@ type Executor<'Root>
                             ErrorKind.Validation
                         )]
                 do!
-                    // The result of validation depends on the number of errors that it reports, so executors that have
-                    // different limits do not get the results of each other from a cache that they share
-                    let schemaId = HashCode.Combine (schema.Introspected.GetHashCode (), acceptedLiteralsId, maxValidationErrors)
-                    let key = { DocumentId = documentId; SchemaId = schemaId }
+                    // The document itself is the key, not its documentId: that is a hash code, which another document can share.
+                    // The cache identifies the schema by the instance of its introspection instead of hashing the whole of it,
+                    // and a schema can replace the instance when it changes, so executors that share a cache never take the
+                    // results of each other's schemas
+                    let key = ValidationResultKey (schema.Introspected, ast)
                     let producer = fun () -> Validation.Ast.validateDocumentAgainstSchemaWithMaxErrors maxValidationErrors schema ast
                     validationCache.GetOrAdd producer key
                 let planningCtx =
