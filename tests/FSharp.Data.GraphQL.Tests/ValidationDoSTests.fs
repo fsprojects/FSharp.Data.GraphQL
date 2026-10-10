@@ -551,11 +551,13 @@ let ``Validation of a list argument selected by many operations checks its liter
     Assert.InRange (allocated, 0L, 64L * 1024L * 1024L)
 
 [<Theory>]
-[<InlineData("query($a: Int = $a) { list(x: [$a]) }", 1)>]
-[<InlineData("query($a: Int = $b, $b: Int = $a) { list(x: [$a, $b]) }", 2)>]
-let ``Validation of a variable default that refers to a variable terminates`` (document : string) (errorCount : int) =
+[<InlineData("query($a: Int = $a) { list(x: [$a]) }", "a")>]
+[<InlineData("query($a: Int = $b, $b: Int = $a) { list(x: [$a, $b]) }", "a,b")>]
+let ``Validation of a variable default that refers to a variable terminates`` (document : string) (variableNames : string) =
     runIsolated (fun () -> validate document |> errorMessages)
-    |> equals (List.replicate errorCount (canNotCoerce "x"))
+    |> equals [
+        for name in variableNames.Split ',' -> $"The default value of variable '$%s{name}' uses a variable. Default values must be constants."
+    ]
 
 [<Fact>]
 let ``Validation checks a field that a document built in code reuses on another type`` () =
@@ -857,3 +859,23 @@ let ``Input value rule stops after the error limit`` () =
     let errors = runIsolated (fun () -> validateInputValues context |> errorMessages)
     // The fragment is checked first, and its own invalid values exceed the limit, so no operation spreading it is checked
     errors |> List.length |> equals 2_000
+
+[<Fact>]
+let ``Variables whose default value uses a variable are reported instead of followed`` () =
+    // The input value rule followed the default value of a variable used in an argument, and so a variable used in a
+    // default value, forever: both when the default value can be coerced and when it cannot
+    let coercible =
+        runIsolated (fun () -> validate "query Q($a: Int = $a, $b: [Int] = [1, $a]) { values(v: $a) other: values(list: $b) }")
+    coercible
+    |> errorMessages
+    |> equals [
+        "The default value of variable '$a' in operation 'Q' uses a variable. Default values must be constants."
+        "The default value of variable '$b' in operation 'Q' uses a variable. Default values must be constants."
+    ]
+    let invalid = runIsolated (fun () -> validate "query Q($b: [Int] = [\"s\", $b]) { values(list: $b) }")
+    invalid
+    |> errorMessages
+    |> equals [
+        "Argument field or value named 'list' can not be coerced. It does not match a valid literal representation for the type."
+        "The default value of variable '$b' in operation 'Q' uses a variable. Default values must be constants."
+    ]

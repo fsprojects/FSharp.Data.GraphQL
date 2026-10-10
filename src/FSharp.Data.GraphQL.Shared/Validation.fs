@@ -1413,14 +1413,15 @@ module Ast =
 
     /// <summary>
     /// Checks the default value of the variable against its declared type. A default value is a constant, so a variable in
-    /// one can not be coerced: following it would never end for a default that refers to its own variable.
+    /// one is reported by <see cref="validateVariableDefaultValuesAreConstant"/> and never followed: following it would
+    /// never end for a default that refers to its own variable.
     /// </summary>
     let private checkVariableDefault (schemaInfo : SchemaInfo) (path : FieldPath) (argName : string) (variable : VariableDefinition) =
         match variable.DefaultValue with
         | None -> Success
         | Some defaultValue ->
             match schemaInfo.TryGetInputType (variable.Type) with
-            | Some typeRef -> checkIsCoercible schemaInfo path (fun name _ -> canNotCoerce path name) typeRef argName defaultValue
+            | Some typeRef -> checkIsCoercible schemaInfo path (fun _ _ -> Success) typeRef argName defaultValue
             | None -> canNotCoerce path argName
 
     /// Compares the value of an argument by reference, so that it is looked up without being walked, and its type structurally.
@@ -1523,7 +1524,8 @@ module Ast =
                 variableUsages.Add (key, found)
                 found
 
-    /// Whether the default value of every variable used in a value can be coerced to the type of the variable
+    /// Whether the default value of every variable used in a value can be coerced to the type of the variable, apart from
+    /// the variables in it
     let private defaultValuesAreCoercible
         (state : InputValueState)
         (variables : IReadOnlyDictionary<string, VariableDefinition>)
@@ -1534,8 +1536,11 @@ module Ast =
             match variables.TryGetValue variableName with
             | true, definition when definition.DefaultValue.IsSome ->
                 match state.Schema.TryGetInputType definition.Type with
-                // A default value is a constant, so it uses no variable
-                | Some variableType -> state.TryGetVariableUsages (variableType, name, definition.DefaultValue.Value) = ValueSome []
+                // A default value must be a constant: the variables in it are reported by
+                // validateVariableDefaultValuesAreConstant and never followed, so only the rest of the value is checked
+                | Some variableType ->
+                    let usages = state.TryGetVariableUsages (variableType, name, definition.DefaultValue.Value)
+                    usages.IsSome
                 | None -> false
             | _ -> true)
 
@@ -1841,6 +1846,46 @@ module Ast =
                         AstError.AsResult (
                             $"A variable '$%s{var.VariableName}' has a type is not an input type defined by the schema (%s{var.Type.ToString ()})."
                         )
+                    | _ -> Success)
+            | _ -> Success)
+
+    /// Whether the value holds a variable, walked without recursion
+    let private holdsVariable (value : InputValue) =
+        let pending = Stack<InputValue> ()
+        pending.Push value
+        let mutable found = false
+        while not found && pending.Count > 0 do
+            match pending.Pop () with
+            | VariableName _ -> found <- true
+            | ObjectValue fields ->
+                for KeyValue (_, field) in fields do
+                    pending.Push field
+            | ListValue items ->
+                for item in items do
+                    pending.Push item
+            | _ -> ()
+        found
+
+    /// <summary>
+    /// Reports the variables whose default value uses a variable.
+    /// </summary>
+    /// <remarks>
+    /// The grammar of GraphQL only allows constants as default values, but the parser accepts variables in them. The other
+    /// rules never follow such a variable: following it could loop forever, as in <c>query ($a: Int = $a)</c>.
+    /// </remarks>
+    let internal validateVariableDefaultValuesAreConstant (ctx : ValidationContext) =
+        ctx.Document.Definitions
+        |> ValidationResult.collect (function
+            | OperationDefinition def ->
+                def.VariableDefinitions
+                |> ValidationResult.collect (fun var ->
+                    match var.DefaultValue, def.Name with
+                    | Some value, ValueSome operationName when holdsVariable value ->
+                        AstError.AsResult
+                            $"The default value of variable '$%s{var.VariableName}' in operation '%s{operationName}' uses a variable. Default values must be constants."
+                    | Some value, ValueNone when holdsVariable value ->
+                        AstError.AsResult
+                            $"The default value of variable '$%s{var.VariableName}' uses a variable. Default values must be constants."
                     | _ -> Success)
             | _ -> Success)
 
@@ -2333,6 +2378,7 @@ module Ast =
         validateDeferStreamDirectiveLabels
         validateVariableUniqueness
         validateVariablesAsInputTypes
+        validateVariableDefaultValuesAreConstant
         validateVariablesUsesDefined
         validateAllVariablesUsed
         validateVariableUsagesAllowed
