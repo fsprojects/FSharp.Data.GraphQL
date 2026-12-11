@@ -1704,3 +1704,20 @@ let ``Enum input object field default value is rendered as the GraphQL enum valu
             |> asDictionaries
             |> Seq.find (fun field -> String.Equals (string field["name"], "kind", StringComparison.Ordinal))
         Assert.Equal<objnull> ("FOO_BAR", kindField["defaultValue"])
+
+// Declared out of alphabetical order, so that a printer that sorts the fields cannot pass
+type DefaultValueOrderInput = { Zeta : int; Alpha : DefaultValueKind }
+
+let private defaultValueOrderInputObject =
+    Define.InputObject<DefaultValueOrderInput> (
+        "DefaultValueOrderInput",
+        [ Define.Input ("zeta", IntType); Define.Input ("alpha", defaultValueKindEnum) ]
+    )
+
+[<Fact>]
+let ``Input object argument default value lists the fields in declaration order`` () =
+    let defaultValue =
+        introspectArgumentDefaultValue (
+            Define.Input ("in", defaultValueOrderInputObject, defaultValue = { Zeta = 1; Alpha = DefaultValueKind.Baz })
+        )
+    Assert.Equal<objnull> ("{ zeta: 1, alpha: BAZ }", defaultValue)

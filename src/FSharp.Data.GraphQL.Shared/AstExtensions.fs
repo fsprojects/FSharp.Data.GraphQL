@@ -115,25 +115,27 @@ let private toStringLiteral (value : string) =
     sb.Append '"' |> ignore
     sb.ToString ()
 
+/// Appends items between the given pair of brackets, separated by commas, the way list and object literals are printed.
+let internal printCompound (sb : PaddedStringBuilder) (brackets : string) (printItem : 'Item -> unit) (items : 'Item list) =
+    match items with
+    | [] -> sb.Append (brackets)
+    | items ->
+        sb.Append (brackets.Substring (0, 1) + " ")
+        items
+        |> List.iteri (fun index item ->
+            if index > 0 then
+                sb.Append (", ")
+            printItem item)
+        sb.Append (" " + brackets.Substring (1, 1))
+
+/// Appends a field of an object literal.
+let internal printObjectField (sb : PaddedStringBuilder) (printValue : 'Value -> unit) (name : string, value : 'Value) =
+    sb.Append (name)
+    sb.Append (": ")
+    printValue value
+
 /// Appends the GraphQL literal of an input value to the builder.
 let rec private printInputValue (sb : PaddedStringBuilder) (value : InputValue) =
-    let printObjectValue (name : string, value) =
-        sb.Append (name)
-        sb.Append (": ")
-        printInputValue sb value
-    let printOne f n ov =
-        match n with
-        | 0 -> f ov
-        | _ ->
-            sb.Append (", ")
-            f ov
-    let printCompound (braces : string) f xs =
-        match xs with
-        | [] -> sb.Append (braces)
-        | xs ->
-            sb.Append (braces.Substring (0, 1) + " ")
-            List.iteri (printOne f) xs
-            sb.Append (" " + braces.Substring (1, 1))
     match value with
     | IntValue x -> sb.Append (x.ToString (CultureInfo.InvariantCulture))
     | FloatValue x -> sb.Append (x.ToString (CultureInfo.InvariantCulture))
@@ -141,8 +143,8 @@ let rec private printInputValue (sb : PaddedStringBuilder) (value : InputValue) 
     | StringValue x -> sb.Append (toStringLiteral x)
     | EnumValue x -> sb.Append (x)
     | NullValue -> sb.Append ("null")
-    | ListValue x -> printCompound "[]" (printInputValue sb) x
-    | ObjectValue x -> printCompound "{}" printObjectValue (Map.toList x)
+    | ListValue x -> printCompound sb "[]" (printInputValue sb) x
+    | ObjectValue x -> printCompound sb "{}" (printObjectField sb (printInputValue sb)) (Map.toList x)
     | VariableName x -> sb.Append ("$" + x)
 
 /// Prints an input value as a GraphQL literal.

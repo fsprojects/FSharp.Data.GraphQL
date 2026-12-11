@@ -180,24 +180,39 @@ module private DefaultValues =
     open FSharp.Data.GraphQL.Ast
     open FSharp.Data.GraphQL.Ast.Extensions
 
+    /// A default value converted to a GraphQL literal.
+    /// Lists and objects are not kept as InputValue, because its object literal is a Map, which sorts the fields by name,
+    /// while a default value lists them in declaration order, as other GraphQL servers do.
+    type private DefaultLiteral =
+        /// A value without nested values, printed with the query printer.
+        | Leaf of value : InputValue
+        /// A list literal.
+        | ListLiteral of items : DefaultLiteral list
+        /// An object literal, with its fields in declaration order.
+        | ObjectLiteral of fields : (string * DefaultLiteral) list
+
+    /// Appends the GraphQL literal to the builder, using the query printer for leaves and its list and object formatting.
+    let rec private printLiteral (sb : PaddedStringBuilder) (literal : DefaultLiteral) =
+        match literal with
+        | Leaf value -> sb.Append (inputValueToQueryString value)
+        | ListLiteral items -> printCompound sb "[]" (printLiteral sb) items
+        | ObjectLiteral fields -> printCompound sb "{}" (printObjectField sb (printLiteral sb)) fields
+
     /// Converts a JSON scalar representation to the GraphQL literal with the same meaning.
     /// JSON strings, numbers, booleans and null are written the same way in GraphQL, so this keeps scalars as they were.
-    let rec private jsonElementToInputValue (element : JsonElement) : InputValue =
+    let rec private jsonElementToLiteral (element : JsonElement) : DefaultLiteral =
         match element.ValueKind with
-        | JsonValueKind.String -> StringValue (element.GetString () |> nonNull)
+        | JsonValueKind.String -> Leaf (StringValue (element.GetString () |> nonNull))
         | JsonValueKind.Number ->
             match element.TryGetInt64 () with
-            | true, value -> IntValue value
-            | false, _ -> FloatValue (element.GetDouble ())
-        | JsonValueKind.True -> BooleanValue true
-        | JsonValueKind.False -> BooleanValue false
-        | JsonValueKind.Array -> ListValue [ for item in element.EnumerateArray () -> jsonElementToInputValue item ]
+            | true, value -> Leaf (IntValue value)
+            | false, _ -> Leaf (FloatValue (element.GetDouble ()))
+        | JsonValueKind.True -> Leaf (BooleanValue true)
+        | JsonValueKind.False -> Leaf (BooleanValue false)
+        | JsonValueKind.Array -> ListLiteral [ for item in element.EnumerateArray () -> jsonElementToLiteral item ]
         | JsonValueKind.Object ->
-            element.EnumerateObject ()
-            |> Seq.map (fun property -> property.Name, jsonElementToInputValue property.Value)
-            |> Map.ofSeq
-            |> ObjectValue
-        | _ -> NullValue
+            ObjectLiteral [ for property in element.EnumerateObject () -> property.Name, jsonElementToLiteral property.Value ]
+        | _ -> Leaf NullValue
 
     /// Reads the value of an input object field from the CLR object that holds it.
     /// Fields are matched to properties ignoring case, as input objects match fields to constructor parameters when they are built.
@@ -216,50 +231,49 @@ module private DefaultValues =
         |> Option.defaultValue ValueNone
 
     /// Converts a default value to the GraphQL literal it stands for, following the input type definition.
-    let rec private defaultValueToInputValue
+    let rec private defaultValueToLiteral
         (jsonOptions : JsonSerializerOptions)
         (inputName : string)
         (typeDef : TypeDef)
         (value : objnull)
-        : InputValue =
+        : DefaultLiteral =
         match typeDef with
         | Nullable innerDef ->
             match Helpers.toValueOption value with
-            | ValueSome innerValue -> defaultValueToInputValue jsonOptions inputName innerDef innerValue
-            | ValueNone -> NullValue
+            | ValueSome innerValue -> defaultValueToLiteral jsonOptions inputName innerDef innerValue
+            | ValueNone -> Leaf NullValue
         | _ ->
             match value with
-            | null -> NullValue
+            | null -> Leaf NullValue
             | value ->
                 match typeDef with
                 | List itemDef ->
                     match value with
                     | :? System.Collections.IEnumerable as items ->
-                        ListValue [ for item in items -> defaultValueToInputValue jsonOptions inputName itemDef item ]
+                        ListLiteral [ for item in items -> defaultValueToLiteral jsonOptions inputName itemDef item ]
                     // A single value is accepted where a list is expected, as GraphQL input coercion does
-                    | item -> ListValue [ defaultValueToInputValue jsonOptions inputName itemDef item ]
+                    | item -> ListLiteral [ defaultValueToLiteral jsonOptions inputName itemDef item ]
                 | Enum enumDef ->
                     match enumDef.Options |> Array.tryFind (fun option -> Object.Equals (option.Value, value)) with
-                    | Some option -> EnumValue option.Name
+                    | Some option -> Leaf (EnumValue option.Name)
                     | None ->
                         invalidOp
                             $"Default value '%O{value}' of input '%s{inputName}' is not a value of enum '%s{enumDef.Name}'."
                 | InputObject objectDef ->
-                    objectDef.Fields
-                    |> Seq.choose (fun field ->
-                        match tryGetFieldValue value field.Name with
-                        | ValueSome fieldValue ->
-                            Some (field.Name, defaultValueToInputValue jsonOptions inputName field.TypeDef fieldValue)
-                        | ValueNone -> None)
-                    |> Map.ofSeq
-                    |> ObjectValue
+                    ObjectLiteral [
+                        for field in objectDef.Fields do
+                            match tryGetFieldValue value field.Name with
+                            | ValueSome fieldValue -> field.Name, defaultValueToLiteral jsonOptions inputName field.TypeDef fieldValue
+                            | ValueNone -> ()
+                    ]
                 // Scalars and custom inputs are written as JSON, which GraphQL reads the same way
-                | _ -> JsonSerializer.SerializeToElement (value, jsonOptions) |> jsonElementToInputValue
+                | _ -> JsonSerializer.SerializeToElement (value, jsonOptions) |> jsonElementToLiteral
 
     /// Renders the default value of an input as the GraphQL-formatted string introspection reports.
     let toGraphQLString (jsonOptions : JsonSerializerOptions) (inputDef : InputFieldDef) (value : obj) : string =
-        defaultValueToInputValue jsonOptions inputDef.Name inputDef.TypeDef value
-        |> inputValueToQueryString
+        let sb = PaddedStringBuilder ()
+        defaultValueToLiteral jsonOptions inputDef.Name inputDef.TypeDef value |> printLiteral sb
+        sb.ToString ()
 
 /// GraphQL server schema. Defines the complete type system to be used by GraphQL queries.
 type Schema<'Root> (query: ObjectDef<'Root>, [<Struct>] ?mutation: ObjectDef<'Root>, [<Struct>] ?subscription: SubscriptionObjectDef<'Root>, [<Struct>] ?config: SchemaConfig) =
