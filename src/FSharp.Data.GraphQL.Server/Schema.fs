@@ -168,6 +168,99 @@ type SchemaConfig =
         { SchemaConfig.Default with
             Directives = [ IncludeDirective; SkipDirective; DeferDirective; streamDirective; LiveDirective ] }
 
+/// Renders the default values of inputs for introspection.
+/// `__InputValue.defaultValue` is a GraphQL-formatted string, so a default value is converted to a GraphQL literal and printed with the query printer.
+/// JSON has no enum literals and quotes object keys, so an enum value would come out as its CLR representation.
+[<RequireQualifiedAccess>]
+module private DefaultValues =
+
+    open System
+    open System.Reflection
+    open Microsoft.FSharp.Reflection
+    open FSharp.Data.GraphQL.Ast
+    open FSharp.Data.GraphQL.Ast.Extensions
+
+    /// Converts a JSON scalar representation to the GraphQL literal with the same meaning.
+    /// JSON strings, numbers, booleans and null are written the same way in GraphQL, so this keeps scalars as they were.
+    let rec private jsonElementToInputValue (element : JsonElement) : InputValue =
+        match element.ValueKind with
+        | JsonValueKind.String -> StringValue (element.GetString () |> nonNull)
+        | JsonValueKind.Number ->
+            match element.TryGetInt64 () with
+            | true, value -> IntValue value
+            | false, _ -> FloatValue (element.GetDouble ())
+        | JsonValueKind.True -> BooleanValue true
+        | JsonValueKind.False -> BooleanValue false
+        | JsonValueKind.Array -> ListValue [ for item in element.EnumerateArray () -> jsonElementToInputValue item ]
+        | JsonValueKind.Object ->
+            element.EnumerateObject ()
+            |> Seq.map (fun property -> property.Name, jsonElementToInputValue property.Value)
+            |> Map.ofSeq
+            |> ObjectValue
+        | _ -> NullValue
+
+    /// Reads the value of an input object field from the CLR object that holds it.
+    /// Fields are matched to properties ignoring case, as input objects match fields to constructor parameters when they are built.
+    /// Returns ValueNone when the object has no such property or the property holds a skipped Skippable value.
+    let private tryGetFieldValue (inputObject : obj) (fieldName : string) : objnull voption =
+        inputObject.GetType().GetProperties (BindingFlags.Public ||| BindingFlags.Instance)
+        |> Array.tryFind (fun property -> String.Equals (property.Name, fieldName, StringComparison.OrdinalIgnoreCase))
+        |> Option.map (fun property ->
+            let value = property.GetValue inputObject
+            if property.PropertyType.FullName.StartsWith (ReflectionHelper.SkippableTypeName, StringComparison.Ordinal) then
+                match FSharpValue.GetUnionFields (value, property.PropertyType) with
+                | case, [| included |] when String.Equals (case.Name, "Include", StringComparison.Ordinal) -> ValueSome included
+                | _ -> ValueNone
+            else
+                ValueSome value)
+        |> Option.defaultValue ValueNone
+
+    /// Converts a default value to the GraphQL literal it stands for, following the input type definition.
+    let rec private defaultValueToInputValue
+        (jsonOptions : JsonSerializerOptions)
+        (inputName : string)
+        (typeDef : TypeDef)
+        (value : objnull)
+        : InputValue =
+        match typeDef with
+        | Nullable innerDef ->
+            match Helpers.toValueOption value with
+            | ValueSome innerValue -> defaultValueToInputValue jsonOptions inputName innerDef innerValue
+            | ValueNone -> NullValue
+        | _ ->
+            match value with
+            | null -> NullValue
+            | value ->
+                match typeDef with
+                | List itemDef ->
+                    match value with
+                    | :? System.Collections.IEnumerable as items ->
+                        ListValue [ for item in items -> defaultValueToInputValue jsonOptions inputName itemDef item ]
+                    // A single value is accepted where a list is expected, as GraphQL input coercion does
+                    | item -> ListValue [ defaultValueToInputValue jsonOptions inputName itemDef item ]
+                | Enum enumDef ->
+                    match enumDef.Options |> Array.tryFind (fun option -> Object.Equals (option.Value, value)) with
+                    | Some option -> EnumValue option.Name
+                    | None ->
+                        invalidOp
+                            $"Default value '%O{value}' of input '%s{inputName}' is not a value of enum '%s{enumDef.Name}'."
+                | InputObject objectDef ->
+                    objectDef.Fields
+                    |> Seq.choose (fun field ->
+                        match tryGetFieldValue value field.Name with
+                        | ValueSome fieldValue ->
+                            Some (field.Name, defaultValueToInputValue jsonOptions inputName field.TypeDef fieldValue)
+                        | ValueNone -> None)
+                    |> Map.ofSeq
+                    |> ObjectValue
+                // Scalars and custom inputs are written as JSON, which GraphQL reads the same way
+                | _ -> JsonSerializer.SerializeToElement (value, jsonOptions) |> jsonElementToInputValue
+
+    /// Renders the default value of an input as the GraphQL-formatted string introspection reports.
+    let toGraphQLString (jsonOptions : JsonSerializerOptions) (inputDef : InputFieldDef) (value : obj) : string =
+        defaultValueToInputValue jsonOptions inputDef.Name inputDef.TypeDef value
+        |> inputValueToQueryString
+
 /// GraphQL server schema. Defines the complete type system to be used by GraphQL queries.
 type Schema<'Root> (query: ObjectDef<'Root>, [<Struct>] ?mutation: ObjectDef<'Root>, [<Struct>] ?subscription: SubscriptionObjectDef<'Root>, [<Struct>] ?config: SchemaConfig) =
 
@@ -227,14 +320,7 @@ type Schema<'Root> (query: ObjectDef<'Root>, [<Struct>] ?mutation: ObjectDef<'Ro
         | _ -> failwithf "Unexpected value of typedef: %O" typedef
 
     let introspectInput (namedTypes: Map<string, IntrospectionTypeRef>) (inputDef: InputFieldDef) : IntrospectionInputVal =
-        // We need this so a default value that is an option is not printed as "Some"
-        let unwrap =
-            function
-            | ObjectOption x -> x
-            | x -> x
-        let defaultValue =
-            inputDef.DefaultValue
-            |> ValueOption.map (fun value -> JsonSerializer.Serialize(unwrap value, schemaConfig.JsonOptions))
+        let defaultValue = inputDef.DefaultValue |> ValueOption.map (DefaultValues.toGraphQLString schemaConfig.JsonOptions inputDef)
         { Name = inputDef.Name
           Description = inputDef.Description
           Type = introspectTypeRef (ValueOption.isSome inputDef.DefaultValue) namedTypes inputDef.TypeDef
