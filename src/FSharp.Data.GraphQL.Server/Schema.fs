@@ -260,6 +260,9 @@ module private DefaultValues =
                         invalidOp
                             $"Default value '%O{value}' of input '%s{inputName}' is not a value of enum '%s{enumDef.Name}'."
                 | InputObject objectDef ->
+                    if not (System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack ()) then
+                        invalidOp $"Default value of input '%s{inputName}' is cyclic or too deeply nested to render."
+
                     ObjectLiteral [
                         for field in objectDef.Fields do
                             match tryGetFieldValue value field.Name with
