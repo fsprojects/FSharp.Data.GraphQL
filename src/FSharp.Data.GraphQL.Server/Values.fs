@@ -23,7 +23,7 @@ let private renderDecodeError (error : DecodeError) =
 
         match error.Reason with
         | DecodeErrorReason.TypeMismatch (expected, actual) ->
-            sprintf "expected value of type %s but got %s" expected actual
+            sprintf "expected value of type '%s' but got '%s'" expected actual
         | DecodeErrorReason.Failure message ->
             message
     ]
@@ -253,7 +253,7 @@ let internal coerceVariable (varDef : VarDef) (inputs : Map<string, Value>) =
                     match varDef.TypeDef with
                     | Nullable _ -> Ok NullValue
                     |_ ->
-                        let message = sprintf "Variable '$%s': expected value of type %s, but no value was found" vname (varDef.TypeDef.ToString())
+                        let message = sprintf "Variable '$%s': expected value of type '%s', but no value was found" vname (varDef.TypeDef.ToString())
                         Error message)
 
         let! decoded =
