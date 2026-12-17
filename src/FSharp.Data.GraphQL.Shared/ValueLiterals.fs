@@ -168,6 +168,20 @@ let private includedValue (fieldValue : objnull) : objnull voption =
         else
             ValueSome value
 
+/// The value of an input that is not nullable. An input object holds the value of such a field in the member of
+/// the constructor parameter, which is an option when the parameter is optional. A scalar or an enum may have
+/// an option as its own CLR type though, and then an option of that type is the value itself, not a wrapper.
+let private unwrapOptional (typeDef : TypeDef) (value : objnull) : objnull =
+    let valueType = typeDef.Type
+    if
+        (ReflectionHelper.isOptionType valueType
+         || ReflectionHelper.isValueOptionType valueType)
+        && valueType.IsInstanceOfType value
+    then
+        value
+    else
+        Helpers.unwrap value
+
 /// Appends a value of the input type as a GraphQL value, or returns false when the value has no literal.
 /// The depth is the number of lists and input objects that hold the value.
 let rec private tryAppendValue
@@ -177,12 +191,19 @@ let rec private tryAppendValue
     (typeDef : TypeDef)
     (value : objnull)
     =
-    // A nullable input holds an option, and so may an input object field that is not nullable,
-    // when its constructor parameter is optional
-    match Helpers.unwrap value with
-    | null ->
+    // A nullable input holds an option, and only it can hold a null: an input that is not nullable has no literal
+    // for the missing value of its optional member
+    let isNullable = typeDef :? NullableDef
+    let value =
+        if isNullable then
+            Helpers.unwrap value
+        else
+            unwrapOptional typeDef value
+    match value with
+    | null when isNullable ->
         builder.Append ("null") |> ignore
         true
+    | null -> false
     | value ->
         match typeDef with
         | Nullable innerDef -> tryAppendValue jsonOptions builder depth innerDef value
@@ -265,9 +286,9 @@ let rec private tryAppendValue
 /// <param name="value">The value to print.</param>
 /// <returns>
 /// The literal, or <see cref="ValueNone"/> when the value has none: an enum value that is not one of the enum values,
-/// a float that is not a number or is infinite, a value that its scalar cannot serialize, an input object
-/// that has no property for one of its fields, or a value that nests more than 64 lists and input objects,
-/// like one that references itself.
+/// a float that is not a number or is infinite, a value that its scalar cannot serialize, a missing value of
+/// an input that is not nullable, an input object that has no property for one of its fields, or a value that nests
+/// more than 64 lists and input objects, like one that references itself.
 /// </returns>
 let tryPrint (jsonOptions : JsonSerializerOptions) (typeDef : InputDef) (value : objnull) : string voption =
     let builder = StringBuilder ()

@@ -64,6 +64,17 @@ let private draftType =
 let private anonymousType =
     Define.InputObject<Anonymous>("Anonymous", [ Define.Input ("userId", StringType) ])
 
+/// Its optional nickname is a field that is not nullable
+let private strictAttendeeType =
+    Define.InputObject<Attendee>(
+        "StrictAttendee",
+        [
+            Define.Input ("userId", StringType)
+            Define.Input ("nickname", StringType)
+            Define.Input ("modes", ListOf attendanceModeType)
+        ]
+    )
+
 /// The JSON options of the default schema config
 let private jsonOptions = JsonFSharpOptions.Default().ToJsonSerializerOptions()
 
@@ -134,6 +145,31 @@ let ``Reference values of an enum must be matched the way execution serializes t
     // Execution does not recognize an equal array that is not the mapped one
     print versionType [| 1 |] |> equals ValueNone
 
+[<Fact>]
+let ``Enum values that are options themselves must be matched as they are`` () =
+    let versionType = Define.Enum<int option>("OptionalVersion", [ Define.EnumValue ("FIRST", Some 1) ])
+    print versionType (Some 1) |> equals (ValueSome "FIRST")
+    print versionType (Some 2) |> equals ValueNone
+    let flagType =
+        Define.Enum<int voption>("Flag", [ Define.EnumValue ("UNSET", ValueNone); Define.EnumValue ("SET", ValueSome 1) ])
+    // A missing value is a value of the enum too, not a null
+    print flagType (ValueNone : int voption)
+    |> equals (ValueSome "UNSET")
+    print flagType (ValueSome 1) |> equals (ValueSome "SET")
+
+[<Fact>]
+let ``Scalar values that are options themselves must be serialized as they are`` () =
+    let optionalIntType : ScalarDefinition<int option> =
+        Define.Scalar (
+            "OptionalInt",
+            (fun _ -> Error "Not used"),
+            (fun value ->
+                match value with
+                | :? (int option) as optionalValue -> Some optionalValue
+                | _ -> None)
+        )
+    print optionalIntType (Some 1) |> equals (ValueSome "1")
+
 /// A chain of input objects, each the next one of the previous
 let private chain (length : int) =
     Seq.fold (fun next _ -> { Next = Some next }) { Next = None } (seq { 2 .. length })
@@ -163,6 +199,20 @@ let ``Nullable values must be unwrapped, and missing ones printed as null`` () =
     |> equals (ValueSome "null")
     print (Nullable attendanceModeType) (Some AttendanceMode.Local)
     |> equals (ValueSome "LOCAL")
+
+[<Fact>]
+let ``Missing value of an input object field that is not nullable must have no literal`` () =
+    let attendee = { UserId = "1"; Nickname = None; Modes = [ AttendanceMode.Remote ] }
+    // The member is optional, but a field that is not nullable has no null to print
+    print strictAttendeeType attendee |> equals ValueNone
+    print strictAttendeeType { attendee with Nickname = Some "Bob" }
+    |> equals (ValueSome "{userId: \"1\", nickname: \"Bob\", modes: [REMOTE]}")
+
+[<Fact>]
+let ``Missing item of a list with items that are not nullable must have no literal`` () =
+    print (ListOf IntType) [| Some 1; None |] |> equals ValueNone
+    print (ListOf IntType) [| Some 1; Some 2 |]
+    |> equals (ValueSome "[1, 2]")
 
 [<Fact>]
 let ``Lists must be printed with their items`` () =
