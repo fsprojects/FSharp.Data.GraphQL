@@ -332,5 +332,5 @@
 * Fixed a stack overflow that crashed the whole server when a document contained a subscription operation spreading a fragment that spreads itself, even when that operation was not the one executed and the schema had no subscription type
 * Fixed validation time growing exponentially with fragments that spread other fragments several times, and factorially with fragments that spread each other in a cycle: a document of 20 such fragments and 821 characters took 31 seconds to validate
 * Fixed validation error accumulation, which was quadratic in the number of errors
-* Fixed the subscription single root field rule ignoring the fields selected before a fragment spread and counting a fragment spread twice when it is spread twice
+* Fixed the subscription single root field rule ignoring the fields selected before a fragment spread, counting a fragment spread twice when it is spread twice and counting a root field selected more than once under one response name, as in `subscription { ping ping }`, as several root fields
 * Added `AstError.Create`, which creates a validation error

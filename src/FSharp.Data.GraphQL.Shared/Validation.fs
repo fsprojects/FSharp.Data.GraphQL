@@ -719,13 +719,15 @@ module Ast =
         |> ValidationResult.collect (function
             | OperationDefinition def when def.OperationType = Subscription ->
                 // As in CollectFields, each fragment is collected once per operation,
-                // which also stops on fragment spread cycles
+                // which also stops on fragment spread cycles, and fields are grouped by response name
                 let visitedFragments = HashSet<string> (StringComparer.Ordinal)
+                let responseNames = HashSet<string> (StringComparer.Ordinal)
                 let rec getFieldNames (names : string list) (selectionSet : Selection list) =
                     (names, selectionSet)
                     ||> List.fold (fun acc ->
                         function
-                        | Field field -> field.AliasOrName :: acc
+                        | Field field when responseNames.Add field.AliasOrName -> field.AliasOrName :: acc
+                        | Field _ -> acc
                         | InlineFragment frag -> getFieldNames acc frag.SelectionSet
                         | FragmentSpread spread when visitedFragments.Add spread.Name ->
                             match fragments.TryGetValue spread.Name with

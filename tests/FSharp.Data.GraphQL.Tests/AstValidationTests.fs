@@ -405,6 +405,29 @@ fragment multipleSubscriptions on Subscription {
     actual |> equals expected
 
 [<Fact>]
+let ``Validation should grant that subscription root fields are counted by response name`` () =
+    // CollectFields groups the selections by response name, so these all select one root field
+    let queries = [
+        "subscription { ping ping }"
+        "subscription { ping ...F } fragment F on Subscription { ping }"
+        "subscription { ping ... on Subscription { ping } }"
+        "subscription { pong: ping ...F ... { pong: ping } } fragment F on Subscription { pong: ping }"
+    ]
+    for query in queries do
+        Parser.parse query
+        |> Validation.Ast.validateDocument schema.Introspected
+        |> equals Success
+    // An alias gives the same field another response name, which makes it another root field
+    let actual =
+        getContext "subscription { ping ping pong: ping ...F } fragment F on Subscription { pong: ping }"
+        |> Validation.Ast.validateSubscriptionSingleRootField
+    let expected =
+        ValidationError [
+            GQLProblemDetails.CreateValidation "Subscription operations should have only one root field. Operation has 2 fields (pong, ping)."
+        ]
+    actual |> equals expected
+
+[<Fact>]
 let ``Validation should grant that selections contains only fields of their scoped types`` () =
     let query1 =
         """fragment fieldNotDefined on Dog {
