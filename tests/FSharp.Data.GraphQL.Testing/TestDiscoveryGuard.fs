@@ -29,7 +29,8 @@ type DiscoveryProblemKind =
     /// A test method returning anything but <c>unit</c>, <see cref="T:System.Threading.Tasks.Task"/> or
     /// <see cref="T:System.Threading.Tasks.ValueTask"/>, such as <c>Async&lt;unit&gt;</c> or <c>Task&lt;unit&gt;</c>,
     /// which <c>task { }</c> builds unless the method is annotated <c>: Task</c>. MSTest fails discovery with UTA007 when
-    /// its type is a test class and skips it otherwise.
+    /// its type is a test class and skips it otherwise. A method of a generic base class that returns a type parameter is
+    /// judged by what each test class deriving from the base closes the parameter with.
     /// </summary>
     | UnsupportedReturnType
     /// <summary>
@@ -91,7 +92,8 @@ type DiscoveryProblem = {
 /// <para>
 /// A test method belongs to the type that declares it; it runs when that type, or a type deriving from it, is a public,
 /// concrete, non-generic class marked <c>[&lt;TestClass&gt;]</c> itself. An abstract base class holding test methods for its
-/// derived test classes is therefore fine.
+/// derived test classes is therefore fine, and so is a generic one: MSTest sees its methods in the closure the test class
+/// derives from, so a method returning a type parameter is valid when that closure makes it <c>Task</c> or <c>ValueTask</c>.
 /// </para>
 /// </summary>
 [<AbstractClass; Sealed>]
@@ -168,6 +170,18 @@ type TestDiscoveryGuard private () =
             | null -> false
             | baseType -> runsTestsOf declaring baseType)
 
+    // The closures of the generic type definition `definition` that `runner` is or derives from: MSTest runs the test methods
+    // the definition declares through them, with the type arguments filled in
+    static let rec closuresOf (definition : Type) (runner : Type) : Type list =
+        let inherited =
+            match runner.BaseType with
+            | null -> []
+            | baseType -> closuresOf definition baseType
+        if runner.IsGenericType && not runner.IsGenericTypeDefinition && definitionOf runner = definition then
+            runner :: inherited
+        else
+            inherited
+
     static let nameOf (type' : Type) =
         // Reflection joins nested types and F# modules with '+'; dots read the way the source does
         match type'.FullName with
@@ -192,7 +206,9 @@ type TestDiscoveryGuard private () =
             Message = $"%s{name} %s{description}"
         }
 
-    static let methodProblem (declaring : Type) (method : MethodInfo) (kind : DiscoveryProblemKind) =
+    // `asRun` is the method the way MSTest sees it: the method itself, or its counterpart in the closure of a generic type
+    // definition that a test class derives from
+    static let methodProblem (declaring : Type) (method : MethodInfo) (asRun : MethodInfo) (kind : DiscoveryProblemKind) =
         let declaringName = nameOf declaring
         let name = $"%s{declaringName}.%s{method.Name}"
         let description =
@@ -207,12 +223,20 @@ type TestDiscoveryGuard private () =
                 "is not public, but MSTest runs public test methods only: UTA007 in a [<TestClass>], skipped elsewhere."
             | DiscoveryProblemKind.UnsupportedReturnType ->
                 let fix =
-                    if isAsynchronous method.ReturnType then
+                    if isAsynchronous asRun.ReturnType then
                         $"Annotate it: member _.``%s{method.Name}`` () : Task = task {{ ... }}"
+                    elif method.ReturnType.IsGenericParameter then
+                        "Close the type parameter it returns with Task or ValueTask, or make it return unit."
                     else
                         "Make it return unit: end it with an assertion, or pipe the last value into ignore."
-                $"returns %s{Formatting.typeName method.ReturnType}, but MSTest runs test methods returning unit, Task or "
-                + $"ValueTask only: UTA007 in a [<TestClass>], skipped elsewhere. %s{fix}"
+                // A test method of a generic base returns what the closure of the base makes of its return type
+                let closure =
+                    match asRun.DeclaringType with
+                    | null -> ""
+                    | closure when closure = declaring -> ""
+                    | closure -> $" in %s{Formatting.typeName closure}"
+                $"returns %s{Formatting.typeName asRun.ReturnType}%s{closure}, but MSTest runs test methods returning unit, Task "
+                + $"or ValueTask only: UTA007 in a [<TestClass>], skipped elsewhere. %s{fix}"
             | DiscoveryProblemKind.AbstractTestClass ->
                 $"is declared in the abstract %s{declaringName}, and no concrete [<TestClass>] derives from it, "
                 + "so MSTest skips it without a word."
@@ -280,8 +304,28 @@ type TestDiscoveryGuard private () =
                 else
                     None)
 
+        // MSTest checks a test method in the type it runs, where the type arguments of a generic base are filled in, so a method of
+        // a generic type definition is checked in each closure of it that a test class derives from: a return type that is a type
+        // parameter is the type the closure gives it. A definition no test class derives from has no return type to check, and is
+        // reported for that
+        let methodsAsRun (declaring : Type) (method : MethodInfo) : MethodInfo list =
+            if declaring.IsGenericTypeDefinition then
+                runners
+                |> Seq.collect (closuresOf declaring)
+                |> Seq.distinct
+                |> Seq.map (fun closure ->
+                    match MethodBase.GetMethodFromHandle (method.MethodHandle, closure.TypeHandle) with
+                    | :? MethodInfo as inClosure -> inClosure
+                    | _ -> method)
+                |> Seq.toList
+            else
+                [ method ]
+
         let methodProblemsOf (declaring : Type) (method : MethodInfo) =
             let inModule = isModule declaring
+            let unsupportedAsRun =
+                methodsAsRun declaring method
+                |> List.tryFind (fun asRun -> not (supportedReturnTypes |> Array.contains asRun.ReturnType))
             seq {
                 if inModule then
                     DiscoveryProblemKind.ModuleLevelTestMethod
@@ -291,7 +335,7 @@ type TestDiscoveryGuard private () =
                 // type has a problem of its own
                 if not method.IsPublic && declaring.IsVisible then
                     DiscoveryProblemKind.NonPublicTestMethod
-                if not (supportedReturnTypes |> Array.contains method.ReturnType) then
+                if unsupportedAsRun.IsSome then
                     DiscoveryProblemKind.UnsupportedReturnType
                 // A test class that is not public, generic or a struct has a problem of its own, reported above
                 if
@@ -303,7 +347,7 @@ type TestDiscoveryGuard private () =
                     elif declaring.IsAbstract then
                         DiscoveryProblemKind.AbstractTestClass
             }
-            |> Seq.map (methodProblem declaring method)
+            |> Seq.map (methodProblem declaring method (unsupportedAsRun |> Option.defaultValue method))
 
         let methodProblems =
             types
