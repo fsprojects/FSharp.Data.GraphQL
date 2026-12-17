@@ -52,13 +52,19 @@ type DiscoveryProblemKind =
     /// without a word.
     /// </summary>
     | ValueTypeTestClass
+    /// <summary>
+    /// A property of type <see cref="T:Microsoft.VisualStudio.TestTools.UnitTesting.TestContext"/> a test class declares
+    /// that is static, abstract or has no getter. MSTest fails discovery with UTA031. It accepts an F# <c>private</c>
+    /// property, which is internal in IL.
+    /// </summary>
+    | InvalidTestContextProperty
 
-/// A test MSTest skips or rejects, as found by TestDiscoveryGuard.
+/// What keeps MSTest from running tests, as found by TestDiscoveryGuard.
 [<NoComparison>]
 type DiscoveryProblem = {
     /// What keeps MSTest from running the test.
     Kind : DiscoveryProblemKind
-    /// The test method, or the test class when the problem is the class itself.
+    /// The test method, the test class when the problem is the class itself, or the TestContext property.
     Member : MemberInfo
     /// The full name of the member: its namespace, enclosing modules and types, and its own name, joined by dots.
     MemberName : string
@@ -79,8 +85,8 @@ type DiscoveryProblem = {
 /// <para>
 /// The silent cases are the reason for the guard: a <c>[&lt;TestMethod&gt;]</c> on a function of an F# module, a test
 /// method in a type without <c>[&lt;TestClass&gt;]</c>, and a test method in an abstract test class nothing derives from
-/// all pass a run as if they did not exist. The cases MSTest rejects itself (UTA001, UTA007, a generic test class) make it
-/// report one problem and run no test at all; the guard reports them all at once, with the F# fix.
+/// all pass a run as if they did not exist. The cases MSTest rejects itself (UTA001, UTA007, UTA031, a generic test class)
+/// make it fail discovery and run no test at all; the guard reports each of them with the F# fix.
 /// </para>
 /// <para>
 /// A test method belongs to the type that declares it; it runs when that type, or a type deriving from it, is a public,
@@ -101,7 +107,7 @@ type TestDiscoveryGuard private () =
         && asynchronousReturnTypes
            |> Array.contains (returnType.GetGenericTypeDefinition ())
 
-    static let allDeclaredMethods =
+    static let allDeclaredMembers =
         BindingFlags.Public
         ||| BindingFlags.NonPublic
         ||| BindingFlags.Instance
@@ -129,6 +135,22 @@ type TestDiscoveryGuard private () =
         && type'.IsVisible
         && not type'.ContainsGenericParameters
         && hasTestClass type'
+
+    // The classes whose TestContext properties MSTest checks. Abstract ones and modules are among them; a class that is not
+    // public or is generic and concrete is rejected before that
+    static let hasCheckedTestContext (type' : Type) =
+        type'.IsClass
+        && type'.IsVisible
+        && not (type'.IsGenericTypeDefinition && not type'.IsAbstract)
+        && hasTestClass type'
+
+    // MSTest's signature check: a property of exactly the TestContext type, whatever its name, needs a getter that is
+    // neither private, static nor abstract. The setter does not matter. F# private is internal in IL, so it passes
+    static let isInvalidTestContext (property : PropertyInfo) =
+        property.PropertyType = typeof<TestContext>
+        && match property.GetMethod with
+           | null -> true
+           | getter -> getter.IsPrivate || getter.IsStatic || getter.IsAbstract
 
     static let definitionOf (type' : Type) =
         if type'.IsGenericType then
@@ -202,6 +224,18 @@ type TestDiscoveryGuard private () =
             Message = $"%s{name} %s{description}"
         }
 
+    static let testContextProblem (declaring : Type) (property : PropertyInfo) =
+        let name = $"%s{nameOf declaring}.%s{property.Name}"
+        {
+            Kind = DiscoveryProblemKind.InvalidTestContextProperty
+            Member = property
+            MemberName = name
+            Message =
+                $"%s{name} is a TestContext property that is static, abstract or without a getter, so MSTest fails discovery "
+                + "of the whole assembly with UTA031. Declare it as member val TestContext : TestContext | null = null with "
+                + "get, set, and keep it public, or MSTest never sets it."
+        }
+
     static let sortProblems (problems : DiscoveryProblem seq) =
         problems
         |> Seq.toList
@@ -215,7 +249,7 @@ type TestDiscoveryGuard private () =
         | [] -> ()
         | problems ->
             Assert.RaiseFailure (
-                $"TestDiscoveryGuard found %i{problems.Length} test(s) in %s{scope} that MSTest skips or rejects.",
+                $"TestDiscoveryGuard found %i{problems.Length} problem(s) in %s{scope} that make MSTest skip or reject tests.",
                 message,
                 problems
                 |> Seq.map (fun problem -> $"- %s{problem.Message}")
@@ -272,13 +306,23 @@ type TestDiscoveryGuard private () =
         let methodProblems =
             types
             |> Seq.collect (fun declaring ->
-                declaring.GetMethods allDeclaredMethods
+                declaring.GetMethods allDeclaredMembers
                 |> Seq.filter isTestMethod
                 |> Seq.collect (methodProblemsOf declaring))
+
+        // MSTest checks the properties a test class declares itself, not those it inherits
+        let testContextProblems =
+            types
+            |> Seq.filter hasCheckedTestContext
+            |> Seq.collect (fun declaring ->
+                declaring.GetProperties allDeclaredMembers
+                |> Seq.filter isInvalidTestContext
+                |> Seq.map (testContextProblem declaring))
 
         seq {
             yield! classProblems
             yield! methodProblems
+            yield! testContextProblems
         }
         |> sortProblems
 
