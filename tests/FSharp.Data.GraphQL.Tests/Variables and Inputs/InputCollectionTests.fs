@@ -30,6 +30,20 @@ type ImmutableBag (items : int list) =
     interface IEnumerable with
         member _.GetEnumerator () : IEnumerator = (items :> IEnumerable).GetEnumerator()
 
+/// A collection whose static Add does not add to it
+type StaticBag () =
+    static member Add (_ : int) = ()
+    interface IEnumerable<int> with
+        member _.GetEnumerator () : IEnumerator<int> = Seq.empty<int>.GetEnumerator ()
+    interface IEnumerable with
+        member _.GetEnumerator () : IEnumerator = (Seq.empty<int> :> IEnumerable).GetEnumerator ()
+
+type Dictionaries = {
+    Immutable : ImmutableDictionary<int, string>
+    Sorted : SortedDictionary<int, string>
+    ReadOnly : IReadOnlyDictionary<int, string>
+}
+
 type Collections = {
     ResizeArray : ResizeArray<int>
     Array : int[]
@@ -72,6 +86,10 @@ let private schema =
                 collectionField "list" (ListOf IntType : ListOfDef<int, IList<int>>)
                 collectionField "iSet" (ListOf IntType : ListOfDef<int, ISet<int>>)
                 collectionField "bag" (ListOf IntType : ListOfDef<int, Bag>)
+                collectionField "iImmutableList" (ListOf IntType : ListOfDef<int, IImmutableList<int>>)
+                collectionField "iImmutableSet" (ListOf IntType : ListOfDef<int, IImmutableSet<int>>)
+                collectionField "iImmutableQueue" (ListOf IntType : ListOfDef<int, IImmutableQueue<int>>)
+                collectionField "iImmutableStack" (ListOf IntType : ListOfDef<int, IImmutableStack<int>>)
                 Define.Field (
                     "collections",
                     StringType,
@@ -98,11 +116,13 @@ let private schema =
         )
     )
 
-let private execute (query : string) (variables : string) =
+let private executeOn (schema : Schema<unit>) (query : string) (variables : string) =
     let variables =
         JsonDocument.Parse(variables).RootElement.Deserialize<ImmutableDictionary<string, JsonElement>>(serializerOptions)
     sync
     <| Executor(schema).AsyncExecute(parse query, getMockInputContext, variables = variables)
+
+let private execute (query : string) (variables : string) = executeOn schema query variables
 
 let private expectedCollections =
     NameValueLookup.ofList [
@@ -188,6 +208,154 @@ let ``Input object fields must be copied into the collection types of their para
     <| fun data errors ->
         empty errors
         data |> equals (upcast expectedInputObject)
+
+let private expectedImmutableInterfaces =
+    NameValueLookup.ofList [
+        "iImmutableList", upcast "ImmutableList`1: 3, 1, 2"
+        "iImmutableSet", upcast "ImmutableHashSet`1: 1, 2, 3"
+        "iImmutableQueue", upcast "ImmutableQueue`1: 3, 1, 2"
+        // A stack enumerates its items from the last pushed one
+        "iImmutableStack", upcast "ImmutableStack`1: 2, 1, 3"
+    ]
+
+[<Fact>]
+let ``Interfaces that name a collection builder must be built by it`` () =
+    let literals =
+        """{
+          iImmutableList(values: [3, 1, 2])
+          iImmutableSet(values: [3, 1, 2])
+          iImmutableQueue(values: [3, 1, 2])
+          iImmutableStack(values: [3, 1, 2])
+        }"""
+    let variables =
+        """query Collections($values: [Int!]!) {
+          iImmutableList(values: $values)
+          iImmutableSet(values: $values)
+          iImmutableQueue(values: $values)
+          iImmutableStack(values: $values)
+        }"""
+    for result in [ execute literals "{}"; execute variables """{ "values": [3, 1, 2] }""" ] do
+        ensureDirect result
+        <| fun data errors ->
+            empty errors
+            data |> equals (upcast expectedImmutableInterfaces)
+
+let private entryType =
+    Define.InputObject<KeyValuePair<int, string>>("Entry", [ Define.Input ("key", IntType); Define.Input ("value", StringType) ])
+
+let private dictionaryField<'Dictionary when 'Dictionary :> KeyValuePair<int, string> seq>
+    (name : string)
+    (listType : InputDef<'Dictionary>)
+    =
+    Define.Field (name, StringType, "", [ Define.Input ("entries", listType) ], fun ctx _ -> describe (ctx.Arg<'Dictionary> "entries"))
+
+let private dictionariesType =
+    Define.InputObject<Dictionaries>(
+        "Dictionaries",
+        [
+            Define.Input ("immutable", (ListOf entryType : InputDef<KeyValuePair<int, string> list>))
+            Define.Input ("sorted", (ListOf entryType : InputDef<KeyValuePair<int, string> list>))
+            Define.Input ("readOnly", (ListOf entryType : InputDef<KeyValuePair<int, string> list>))
+        ]
+    )
+
+// Lazy so that a dictionary type that cannot be built fails only the tests of dictionaries
+let private dictionarySchema =
+    lazy
+        Schema (
+            Define.Object<unit>(
+                "Query",
+                [
+                    dictionaryField "immutableDictionary" (ListOf entryType : InputDef<ImmutableDictionary<int, string>>)
+                    dictionaryField "immutableSortedDictionary" (ListOf entryType : InputDef<ImmutableSortedDictionary<int, string>>)
+                    dictionaryField "iImmutableDictionary" (ListOf entryType : InputDef<IImmutableDictionary<int, string>>)
+                    dictionaryField "sortedDictionary" (ListOf entryType : InputDef<SortedDictionary<int, string>>)
+                    dictionaryField "sortedList" (ListOf entryType : InputDef<SortedList<int, string>>)
+                    dictionaryField "iDictionary" (ListOf entryType : InputDef<IDictionary<int, string>>)
+                    dictionaryField "iReadOnlyDictionary" (ListOf entryType : InputDef<IReadOnlyDictionary<int, string>>)
+                    Define.Field (
+                        "dictionaries",
+                        StringType,
+                        "",
+                        [ Define.Input ("input", dictionariesType) ],
+                        fun ctx _ ->
+                            let input = ctx.Arg<Dictionaries> "input"
+                            String.Join (" | ", [ describe input.Immutable; describe input.Sorted; describe input.ReadOnly ])
+                    )
+                ]
+            )
+        )
+
+let private expectedDictionaries =
+    NameValueLookup.ofList [
+        "immutableDictionary", upcast "ImmutableDictionary`2: [1, a], [2, b]"
+        "immutableSortedDictionary", upcast "ImmutableSortedDictionary`2: [1, a], [2, b]"
+        "iImmutableDictionary", upcast "ImmutableDictionary`2: [1, a], [2, b]"
+        "sortedDictionary", upcast "SortedDictionary`2: [1, a], [2, b]"
+        "sortedList", upcast "SortedList`2: [1, a], [2, b]"
+        "iDictionary", upcast "Dictionary`2: [2, b], [1, a]"
+        "iReadOnlyDictionary", upcast "Dictionary`2: [2, b], [1, a]"
+    ]
+
+[<Fact>]
+let ``Lists of entries must be built as dictionaries from literals`` () =
+    let query =
+        """{
+          immutableDictionary(entries: [{ key: 2, value: "b" }, { key: 1, value: "a" }])
+          immutableSortedDictionary(entries: [{ key: 2, value: "b" }, { key: 1, value: "a" }])
+          iImmutableDictionary(entries: [{ key: 2, value: "b" }, { key: 1, value: "a" }])
+          sortedDictionary(entries: [{ key: 2, value: "b" }, { key: 1, value: "a" }])
+          sortedList(entries: [{ key: 2, value: "b" }, { key: 1, value: "a" }])
+          iDictionary(entries: [{ key: 2, value: "b" }, { key: 1, value: "a" }])
+          iReadOnlyDictionary(entries: [{ key: 2, value: "b" }, { key: 1, value: "a" }])
+        }"""
+    ensureDirect (executeOn dictionarySchema.Value query "{}")
+    <| fun data errors ->
+        empty errors
+        data |> equals (upcast expectedDictionaries)
+
+[<Fact>]
+let ``Lists of entries must be built as dictionaries from variables`` () =
+    let query =
+        """query Dictionaries($entries: [Entry!]!) {
+          immutableDictionary(entries: $entries)
+          immutableSortedDictionary(entries: $entries)
+          iImmutableDictionary(entries: $entries)
+          sortedDictionary(entries: $entries)
+          sortedList(entries: $entries)
+          iDictionary(entries: $entries)
+          iReadOnlyDictionary(entries: $entries)
+        }"""
+    ensureDirect (executeOn dictionarySchema.Value query """{ "entries": [{ "key": 2, "value": "b" }, { "key": 1, "value": "a" }] }""")
+    <| fun data errors ->
+        empty errors
+        data |> equals (upcast expectedDictionaries)
+
+[<Fact>]
+let ``Input object fields must be copied into the dictionary types of their parameters`` () =
+    let query =
+        """{
+          dictionaries(input: {
+            immutable: [{ key: 2, value: "b" }, { key: 1, value: "a" }]
+            sorted: [{ key: 2, value: "b" }, { key: 1, value: "a" }]
+            readOnly: [{ key: 2, value: "b" }, { key: 1, value: "a" }]
+          })
+        }"""
+    ensureDirect (executeOn dictionarySchema.Value query "{}")
+    <| fun data errors ->
+        empty errors
+        data
+        |> equals (
+            upcast
+                NameValueLookup.ofList [
+                    "dictionaries",
+                    upcast "ImmutableDictionary`2: [1, a], [2, b] | SortedDictionary`2: [1, a], [2, b] | Dictionary`2: [2, b], [1, a]"
+                ]
+        )
+
+[<Fact>]
+let ``Collection factory must refuse a type whose only Add is static`` () =
+    Assert.True ((ReflectionHelper.tryCreateCollectionFactory typeof<StaticBag>).IsNone, "a static Add fills no collection")
 
 [<Fact>]
 let ``Collection factory must refuse types it cannot build`` () =
