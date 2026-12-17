@@ -118,6 +118,23 @@ type TestDiscoveryGuardTests () =
         Assert.AreEqual (DiscoveryProblemKind.MissingTestClass, problem.Kind, "The base itself has no TestClass attribute")
 
     [<TestMethod>]
+    member _.``A closed generic base runs its tests through the test class deriving from that closure`` () =
+        Assert.IsEmpty (
+            TestDiscoveryGuard.FindProblems [ typeof<GenericTestsBase<int>>; typeof<ClosedGenericTests> ],
+            "The tests of a closed generic base must count as run when a given test class derives from that very closure"
+        )
+        Assert.IsEmpty (
+            TestDiscoveryGuard.FindProblems [ typedefof<GenericTestsBase<_>>; typeof<ClosedGenericTests> ],
+            "The tests of a generic base definition must count as run when a given test class derives from a closure of it"
+        )
+        let problem =
+            Assert.ContainsSingle (
+                TestDiscoveryGuard.FindProblems [ typeof<GenericTestsBase<string>>; typeof<ClosedGenericTests> ],
+                "A closure that no given test class derives from must be reported, although another closure of the base is run"
+            )
+        Assert.AreEqual (DiscoveryProblemKind.MissingTestClass, problem.Kind, "The base itself has no TestClass attribute")
+
+    [<TestMethod>]
     member _.``Valid tests produce no problems`` () =
         Assert.IsEmpty (
             TestDiscoveryGuard.FindProblems [

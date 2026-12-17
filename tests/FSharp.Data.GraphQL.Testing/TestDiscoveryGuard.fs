@@ -159,9 +159,11 @@ type TestDiscoveryGuard private () =
             type'
 
     // Whether the test methods `declaring` declares run as part of `runner`: runner is `declaring` or derives from it,
-    // possibly through a closed generic base whose definition declares them
+    // possibly through a closed generic base. The types are compared exactly first, since a closed `declaring` is run by that
+    // very closure and by no other; only a `declaring` that is a generic type definition is run by any closure of it
     static let rec runsTestsOf (declaring : Type) (runner : Type) =
-        definitionOf runner = declaring
+        runner = declaring
+        || (declaring.IsGenericTypeDefinition && definitionOf runner = declaring)
         || (match runner.BaseType with
             | null -> false
             | baseType -> runsTestsOf declaring baseType)
