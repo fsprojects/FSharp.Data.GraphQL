@@ -39,6 +39,12 @@ let private filePart (name : string) (fileName : string) (content : string) =
 
 let private closingBoundary = $"--%s{Boundary}--\r\n"
 
+/// The character that a byte order mark decodes to, which a request body encodes back to the bytes EF BB BF
+let private byteOrderMark = string (char 0xFEFF)
+
+/// One field of a URL-encoded form body
+let private urlEncodedField (name : string) (value : string) = $"%s{name}=%s{Uri.EscapeDataString value}"
+
 let private multipartBody (parts : string seq) =
     String.Concat (
         seq {
@@ -292,14 +298,74 @@ let ``Multipart request with a map path that has an unpaired surrogate is answer
 [<Fact>]
 let ``URL-encoded request with a map path that has an unpaired surrogate is answered with 400`` () : Task = task {
     let map = """{"0":["variables.\uD800"]}"""
-    let form =
-        $"%s{RequestBody.OperationsField}=%s{Uri.EscapeDataString ValidOperations}&%s{RequestBody.MapField}=%s{Uri.EscapeDataString map}"
+    let form = $"{urlEncodedField RequestBody.OperationsField ValidOperations}&{urlEncodedField RequestBody.MapField map}"
 
     let! response = postTextAsync MediaTypeNames.Application.FormUrlEncoded form
 
     response
     |> assertProblem StatusCodes.Status400BadRequest RequestBody.InvalidMultipartTitle
     Assert.Contains ($"'%s{RequestBody.MapField}'", problemDetail response, StringComparison.Ordinal)
+}
+
+// The reader of a URL-encoded body keeps a byte order mark as the character U+FEFF in a field value, and the JSON parser of a string
+// rejects it, while the stream deserializer that read the field before skipped the mark
+[<Fact>]
+let ``URL-encoded request whose operations field starts with a byte order mark is executed`` () : Task = task {
+    let form = urlEncodedField RequestBody.OperationsField (byteOrderMark + ValidOperations)
+
+    let! response = postTextAsync MediaTypeNames.Application.FormUrlEncoded form
+
+    assertStatus StatusCodes.Status200OK response
+    Assert.Contains ("\"1000\"", response.Body, StringComparison.Ordinal)
+}
+
+[<Fact>]
+let ``URL-encoded request whose map field starts with a byte order mark is executed`` () : Task = task {
+    let map = byteOrderMark + """{"0":["variables.file"]}"""
+    let form = $"{urlEncodedField RequestBody.OperationsField ValidOperations}&{urlEncodedField RequestBody.MapField map}"
+
+    let! response = postTextAsync MediaTypeNames.Application.FormUrlEncoded form
+
+    assertStatus StatusCodes.Status200OK response
+    Assert.Contains ("\"1000\"", response.Body, StringComparison.Ordinal)
+}
+
+// The stream deserializer skipped one mark, so a second one is no JSON, as it was before
+[<Fact>]
+let ``URL-encoded request whose operations field starts with two byte order marks is answered with 400`` () : Task = task {
+    let form = urlEncodedField RequestBody.OperationsField (byteOrderMark + byteOrderMark + ValidOperations)
+
+    let! response = postTextAsync MediaTypeNames.Application.FormUrlEncoded form
+
+    response
+    |> assertProblem StatusCodes.Status400BadRequest RequestBody.InvalidJsonTitle
+}
+
+// A mark at the start of the body is part of the name of the first field, so that field is not the operations, as it was before
+[<Fact>]
+let ``URL-encoded body that starts with a byte order mark does not carry its first field as operations`` () : Task = task {
+    let form = byteOrderMark + urlEncodedField RequestBody.OperationsField ValidOperations
+
+    let! response = postTextAsync MediaTypeNames.Application.FormUrlEncoded form
+
+    response
+    |> assertProblem StatusCodes.Status400BadRequest RequestBody.InvalidMultipartTitle
+    Assert.Contains ($"'%s{RequestBody.OperationsField}'", problemDetail response, StringComparison.Ordinal)
+}
+
+// The reader of a multipart part drops a byte order mark itself
+[<Fact>]
+let ``Multipart request whose fields start with byte order marks is executed`` () : Task = task {
+    let body =
+        multipartBody [
+            formPart RequestBody.OperationsField (byteOrderMark + ValidOperations)
+            formPart RequestBody.MapField (byteOrderMark + """{"0":["variables.file"]}""")
+        ]
+
+    let! response = postTextAsync MultipartContentType body
+
+    assertStatus StatusCodes.Status200OK response
+    Assert.Contains ("\"1000\"", response.Body, StringComparison.Ordinal)
 }
 
 // The form readers replace what they cannot decode, so the handler never gets such a string, but the validation takes any string.
