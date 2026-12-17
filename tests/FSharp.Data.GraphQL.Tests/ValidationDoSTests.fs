@@ -742,29 +742,64 @@ let private conflictingTree depth =
     let tree = sameNameTree depth (fun isLeft -> if isLeft then "x: hello" else "x: a") true
     $"{{ %s{tree} }}"
 
+let private differentFields (responseName : string) =
+    $"Field name or alias '%s{responseName}' is referring to fields 'hello' and 'a', but they are different fields in the scope of the parent type."
+
+/// The number of response names, each selecting two different fields
+let private conflictingNames (count : int) =
+    let selections = String.Join (" ", Seq.init count (fun i -> $"x%i{i}: hello x%i{i}: a"))
+    $"{{ %s{selections} }}"
+
+[<Fact>]
+let ``Field merging rule reports a conflict of many fields selected under the same response names once`` () =
+    let context = getContext (conflictingTree 13)
+    let errors = runIsolated (fun () -> validateFieldSelectionMerging context |> errorMessages)
+    errors |> equals [ differentFields "x" ]
+
 [<Fact>]
 let ``Field merging rule stops after the error limit`` () =
-    // The rule may report the conflicts of the pair it compares when it reaches the limit
-    let context = getContext (conflictingTree 13)
+    let context = getContext (conflictingNames 300)
     let errors =
         runIsolated (fun () ->
             validateFieldSelectionMergingWithin DocumentLimitsDefaults.MaxValidationErrors context
             |> errorMessages)
-    Assert.InRange (errors.Length, DocumentLimitsDefaults.MaxValidationErrors + 1, DocumentLimitsDefaults.MaxValidationErrors + 2)
-    errors
-    |> List.head
-    |> equals "Field name or alias 'x' is referring to fields 'hello' and 'a', but they are different fields in the scope of the parent type."
+    errors |> List.length |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
+    errors |> List.head |> equals (differentFields "x0")
 
 [<Fact>]
 let ``Field merging rule reports as many errors as validation is asked for`` () =
     let errors =
-        Parser.parse (conflictingTree 13)
+        Parser.parse (conflictingNames 300)
         |> validateDocumentWithLimits DocumentLimitsDefaults.MaxRecursiveSelections DocumentLimitsDefaults.MaxNestingDepth 200 introspectionSchema
         |> errorMessages
     errors |> List.length |> equals 201
     errors
     |> List.last
     |> equals "Too many validation errors, error limit reached. Validation aborted."
+
+[<Fact>]
+let ``Field merging of many fields with the same response name completes quickly`` () =
+    // Comparing every pair of these fields would take hundreds of millions of comparisons
+    let fields = String.Join (" ", Seq.replicate 24_000 "hello")
+    let actual = runIsolated (fun () -> validate $"{{ %s{fields} }}")
+    actual |> equals Success
+
+[<Fact>]
+let ``Field merging of many fields with the same response name under different types completes quickly`` () =
+    // The two object types select different fields under one response name, so the fields have to be told apart
+    // without comparing every pair of them
+    let dogs = String.replicate 6_000 " ... on Dog { x: nickname }"
+    let cats = String.replicate 6_000 " ... on Cat { x: name }"
+    let context = AstValidationTests.getContext $"fragment F on Pet {{%s{dogs}%s{cats} }}"
+    let actual = runIsolated (fun () -> validateFieldSelectionMerging context)
+    actual |> equals Success
+
+[<Fact>]
+let ``Field merging of many differing fields with the same response name stops after the error limit quickly`` () =
+    let fields = String.Join (" ", Seq.init 24_000 (fun i -> $"x: values(v: %i{i})"))
+    let context = getContext $"{{ %s{fields} }}"
+    let errors = runIsolated (fun () -> validateFieldSelectionMerging context |> errorMessages)
+    errors |> List.length |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
 
 [<Fact>]
 let ``Field merging rule reports a conflict between two fields once`` () =

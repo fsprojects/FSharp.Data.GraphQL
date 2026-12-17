@@ -232,24 +232,31 @@ type internal ObjectListFilterMiddleware<'ObjectType, 'ListType> (reportToMetada
             while errors.IsNone && not remaining.IsEmpty do
                 let field = remaining.Head
                 remaining <- remaining.Tail
-                // Only the fields with these plans have an AST: the deferred fragments at the root have none
-                let collected =
-                    match field.Kind with
-                    | SelectFields _
-                    | ResolveAbstraction _ ->
-                        let path = parent.Child field.Ast.AliasOrName
-                        if path.FirstWalkOf field.Kind then collectFilters path (selectedFields field.Kind) else Ok ()
-                    | ResolveCollection item ->
-                        let path = parent.Child field.Ast.AliasOrName
-                        fieldFilters item
-                        |> Result.map (List.iter (fun filter -> filters.TryAdd (path, filter) |> ignore))
-                    | _ -> Ok ()
-                match collected with
+                match collectFieldFilters parent field with
                 | Error errs -> errors <- ValueSome errs
                 | Ok () -> ()
             match errors with
             | ValueSome errs -> Error errs
             | ValueNone -> Ok ()
+        and collectFieldFilters (parent : SelectionPath) (field : ExecutionInfo) =
+            // A deferred fragment is no field of the document: only the other plans have an AST to take a name from
+            match field.Kind with
+            | SelectFields _
+            | ResolveAbstraction _ ->
+                let path = parent.Child field.Ast.AliasOrName
+                if path.FirstWalkOf field.Kind then collectFilters path (selectedFields field.Kind) else Ok ()
+            | ResolveCollection item ->
+                let path = parent.Child field.Ast.AliasOrName
+                fieldFilters item
+                |> Result.map (List.iter (fun filter -> filters.TryAdd (path, filter) |> ignore))
+            // The fields of a deferred fragment belong to the object that contains the fragment
+            | ResolveDeferredFragment (_, _, _, fragmentFields) ->
+                if parent.FirstWalkOf field.Kind then collectFilters parent fragmentFields else Ok ()
+            // A deferred, streamed or live field wraps the plan of the field
+            | ResolveDeferred plan
+            | ResolveStreamed (plan, _)
+            | ResolveLive plan -> collectFieldFilters parent plan
+            | ResolveValue -> Ok ()
         let filtersByPath () =
             let builder = ImmutableDictionary.CreateBuilder<obj list, ObjectListFilter> ()
             for KeyValue (path, filter) in filters do

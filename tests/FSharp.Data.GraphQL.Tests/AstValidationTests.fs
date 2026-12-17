@@ -563,6 +563,75 @@ fragment safeDifferingArgs on Pet {
     shouldPass |> equals Success
 
 [<Fact>]
+let ``Validation should grant that every pair of fields with the same response name can be merged`` () =
+    // In each fragment the first and the last field conflict, while the field between them can be merged with both,
+    // so comparing neighbours alone misses the conflict
+    let query1 =
+        """fragment conflictingAcrossAnotherType on Pet {
+  ... on Dog {
+    x: nickname
+  }
+  ... on Cat {
+    x: nickname
+  }
+  ... on Dog {
+    x: name
+  }
+}"""
+    let query2 =
+        """fragment conflictingWithAnInterfaceField on Pet {
+  ... on Dog {
+    name: nickname
+  }
+  ... on Cat {
+    name
+  }
+  name
+}"""
+    let query3 =
+        """fragment conflictingUnderAnotherField on Root {
+  findDog {
+    x: barkVolume
+  }
+  findDog {
+    name
+  }
+  findDog {
+    x: name
+  }
+}"""
+    let expected =
+        ValidationError [
+            (GQLProblemDetails.CreateValidationFor [ "conflictingAcrossAnotherType"; "x" ])
+                "Field name or alias 'x' is referring to fields 'nickname' and 'name', but they are different fields in the scope of the parent type."
+            (GQLProblemDetails.CreateValidationFor [ "conflictingWithAnInterfaceField"; "name" ])
+                "Field name or alias 'name' is referring to fields 'nickname' and 'name', but they are different fields in the scope of the parent type."
+            (GQLProblemDetails.CreateValidationFor [ "conflictingUnderAnotherField"; "findDog"; "x" ])
+                "Field name or alias 'x' appears two times, but they do not have the same return types in the scope of the parent type."
+            (GQLProblemDetails.CreateValidationFor [ "conflictingUnderAnotherField"; "findDog"; "x" ])
+                "Field name or alias 'x' is referring to fields 'barkVolume' and 'name', but they are different fields in the scope of the parent type."
+        ]
+    let actual =
+        [ query1; query2; query3 ]
+        |> ValidationResult.collect (getContext >> Validation.Ast.validateFieldSelectionMerging)
+    actual |> equals expected
+    // Fields of different object types only have to have the same shape, however they are interleaved
+    getContext
+        """fragment safeInterleavedTypes on Pet {
+  ... on Dog {
+    x: nickname
+  }
+  ... on Cat {
+    x: name
+  }
+  ... on Dog {
+    x: nickname
+  }
+}"""
+    |> Validation.Ast.validateFieldSelectionMerging
+    |> equals Success
+
+[<Fact>]
 let ``Validation should grant that leaf fields have sub fields when necessary, and do not have if they are scalar or enums`` () =
     let query1 =
         """fragment scalarSelectionsNotAllowedOnInt on Dog {

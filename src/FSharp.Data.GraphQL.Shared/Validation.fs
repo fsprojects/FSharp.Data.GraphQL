@@ -5,6 +5,7 @@ namespace FSharp.Data.GraphQL.Validation
 
 open System
 open System.Collections.Generic
+open System.Linq
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Ast
 open FSharp.Data.GraphQL.Extensions
@@ -889,114 +890,177 @@ module Ast =
         applicableTypes.Count > 0
 
     /// <summary>
-    /// Compares unordered pairs of selections by reference: two selections with equal contents at different places are
-    /// different selections, and the pair of <c>a</c> and <c>b</c> is the same pair whichever of them comes first.
+    /// The object types of the selection sets that hold a field and the fields it is selected under, innermost first, with
+    /// none for a selection set of an interface or a union.
     /// </summary>
-    let private selectionPairComparer =
-        { new IEqualityComparer<struct (SelectionInfo * SelectionInfo)> with
-            member _.Equals (x, y) =
-                let struct (xA, xB) = x
-                let struct (yA, yB) = y
-                (obj.ReferenceEquals (xA, yA) && obj.ReferenceEquals (xB, yB))
-                || (obj.ReferenceEquals (xA, yB) && obj.ReferenceEquals (xB, yA))
-            member _.GetHashCode pair =
-                let struct (a, b) = pair
-                // Symmetric, so that both orders of a pair hash alike
-                LanguagePrimitives.PhysicalHash a ^^^ LanguagePrimitives.PhysicalHash b
-        }
+    /// <remarks>
+    /// <para>
+    /// Two fields have to have the same name and arguments only when no level of their paths names two different object
+    /// types: fields of different object types are never part of the same object of a response.
+    /// </para>
+    /// <para>
+    /// A path has a single instance, so that fields selected under the same object types are compared once.
+    /// </para>
+    /// </remarks>
+    [<Sealed>]
+    type private ObjectTypePath
+        /// <param name="parent">The path of the field whose selection set holds the field of this path.</param>
+        /// <param name="objectType">The object type of that selection set, none for an interface or a union.</param>
+        (parent : ObjectTypePath voption, objectType : string voption) =
+        member _.Parent = parent
+        member _.ObjectType = objectType
+
+    /// Whether fields with these paths can be of the same object of a response
+    let rec private canBeSameObject (pathA : ObjectTypePath voption) (pathB : ObjectTypePath voption) =
+        match pathA, pathB with
+        | ValueSome a, ValueSome b when not (obj.ReferenceEquals (a, b)) ->
+            match a.ObjectType, b.ObjectType with
+            | ValueSome typeA, ValueSome typeB when not (String.Equals (typeA, typeB, StringComparison.Ordinal)) -> false
+            | _ -> canBeSameObject a.Parent b.Parent
+        | _ -> true
 
     /// <summary>
     /// The state of the field selection merging rule for one document.
     /// </summary>
     /// <remarks>
-    /// <para>
-    /// Merging the selections of two fields and comparing the merged selections again reaches the same pairs of
-    /// selections over and over, which grows exponentially with the nesting of fields that share a response name.
-    /// Like graphql-js's <c>PairSet</c>, the rule therefore compares each pair once, whichever of its two selections
-    /// comes first, which also reports each conflict once.
-    /// </para>
-    /// <para>
-    /// The rule also stops once it has found more errors than validation reports.
-    /// </para>
+    /// The rule stops once it has found more errors than validation reports.
     /// </remarks>
     type private FieldMergingState
         /// <param name="maxErrors">The number of errors validation reports; the rule stops once it has found more.</param>
         (maxErrors : int) =
-        member val ComparedShapes = HashSet<struct (SelectionInfo * SelectionInfo)> (selectionPairComparer)
-        member val ComparedFields = HashSet<struct (SelectionInfo * SelectionInfo)> (selectionPairComparer)
+
+        let paths = Dictionary<struct (ObjectTypePath voption * string voption), ObjectTypePath> ()
+        // The structural hash of F# covers only the first items of a list, so the names and arguments of fields are
+        // numbered through a sorted dictionary, once for every field of the document however often it is inlined
+        let signatures = SortedDictionary<struct (string * Argument list), int> (ComparisonIdentity.Structural)
+        let fieldSignatures = Dictionary<Field, int> (HashIdentity.Reference)
+
         member val ErrorCount = 0 with get, set
         member this.IsOverBudget = this.ErrorCount > maxErrors
         member this.Report (message : string, path : FieldPath) =
             this.ErrorCount <- this.ErrorCount + 1
             AstError.AsResult (message, path)
 
-    let private isSameType (typeA : IntrospectionType) (typeB : IntrospectionType) =
-        // Types are unique by name in a schema; comparing the records structurally compares the whole type
-        String.Equals (typeA.Name, typeB.Name, StringComparison.Ordinal)
+        /// The path of a field selected under the field with the parent path
+        member _.PathOf (parent : ObjectTypePath voption, selection : SelectionInfo) =
+            let parentType = selection.FragmentOrParentType
+            let objectType =
+                if parentType.Kind = TypeKind.OBJECT then ValueSome parentType.Name else ValueNone
+            let key = struct (parent, objectType)
+            match paths.TryGetValue key with
+            | true, path -> path
+            | false, _ ->
+                let path = ObjectTypePath (parent, objectType)
+                paths.Add (key, path)
+                path
 
-    let rec private sameResponseShape (state : FieldMergingState) (fieldA : SelectionInfo, fieldB : SelectionInfo) =
-        if state.IsOverBudget || not (state.ComparedShapes.Add (struct (fieldA, fieldB))) then
+        /// A number that two fields share when they have the same name and arguments
+        member _.SignatureOf (field : Field) =
+            match fieldSignatures.TryGetValue field with
+            | true, signature -> signature
+            | false, _ ->
+                let key = struct (field.Name, field.Arguments)
+                let signature =
+                    match signatures.TryGetValue key with
+                    | true, signature -> signature
+                    | false, _ ->
+                        let signature = signatures.Count
+                        signatures.Add (key, signature)
+                        signature
+                fieldSignatures.Add (field, signature)
+                signature
+
+    /// <summary>
+    /// Reports the fields, all with one response name, that can be of the same object as an earlier one but select another
+    /// field or other arguments.
+    /// </summary>
+    /// <remarks>
+    /// Fields with the same name and arguments under the same object types are interchangeable here, so each such kind of
+    /// field is compared once with the earlier kinds, and reported once. Comparing every pair of fields instead grows
+    /// quadratically with the number of times a field is selected.
+    /// </remarks>
+    let private fieldsMustBeIdentical (state : FieldMergingState) (fields : struct (SelectionInfo * ObjectTypePath)[]) =
+        let signatures =
+            fields
+            |> Array.map (fun struct (field, _) -> state.SignatureOf field.Field)
+        if signatures |> Array.forall ((=) signatures[0]) then
             Success
-        elif fieldA.FieldType = fieldB.FieldType then
-            let fieldsForName = Dictionary<string, SelectionInfo list> (StringComparer.Ordinal)
-            fieldA.SelectionSet
-            |> List.iter (fun selection -> Dictionary.addWith (List.append) selection.AliasOrName [ selection ] fieldsForName)
-            fieldB.SelectionSet
-            |> List.iter (fun selection -> Dictionary.addWith (List.append) selection.AliasOrName [ selection ] fieldsForName)
-            fieldsForName
-            |> ValidationResult.collect (fun (KeyValue (_, selectionSet)) ->
-                if selectionSet.Length < 2 then
+        else
+            let kinds = HashSet<struct (ObjectTypePath * int)> ()
+            let earlier = ResizeArray<struct (SelectionInfo * ObjectTypePath * int)> ()
+            Seq.zip fields signatures
+            |> ValidationResult.collect (fun (struct (field, path), signature) ->
+                if state.IsOverBudget || not (kinds.Add (struct (path, signature))) then
                     Success
                 else
-                    List.pairwise selectionSet
-                    |> ValidationResult.collect (sameResponseShape state))
-        else
-            state.Report (
-                $"Field name or alias '%s{fieldA.AliasOrName}' appears two times, but they do not have the same return types in the scope of the parent type.",
-                fieldA.Path
-            )
+                    let conflicting =
+                        earlier
+                        |> Seq.vtryFind (fun struct (_, earlierPath, earlierSignature) ->
+                            earlierSignature <> signature
+                            && canBeSameObject (ValueSome earlierPath) (ValueSome path))
+                    earlier.Add (struct (field, path, signature))
+                    match conflicting with
+                    | ValueNone -> Success
+                    | ValueSome struct (other, _, _) when String.Equals (other.Field.Name, field.Field.Name, StringComparison.Ordinal) ->
+                        state.Report (
+                            $"Field name or alias '%s{other.AliasOrName}' refers to field '%s{other.Field.Name}' two times, but each reference has different argument sets.",
+                            other.Path
+                        )
+                    | ValueSome struct (other, _, _) ->
+                        state.Report (
+                            $"Field name or alias '%s{other.AliasOrName}' is referring to fields '%s{other.Field.Name}' and '%s{field.Field.Name}', but they are different fields in the scope of the parent type.",
+                            other.Path
+                        ))
 
-    let rec private fieldsInSetCanMerge (state : FieldMergingState) (set : SelectionInfo list) =
-        let fieldsForName = set |> List.groupBy _.AliasOrName
-        fieldsForName
-        |> ValidationResult.collect (fun (aliasOrName, selectionSet) ->
-            if selectionSet.Length < 2 then
-                Success
-            else
-                List.pairwise selectionSet
-                |> ValidationResult.collect (fun (fieldA, fieldB) ->
-                    if state.IsOverBudget || not (state.ComparedFields.Add (struct (fieldA, fieldB))) then
-                        Success
-                    else
-                        let hasSameShape = sameResponseShape state (fieldA, fieldB)
-                        if
-                            isSameType fieldA.FragmentOrParentType fieldB.FragmentOrParentType
-                            || fieldA.FragmentOrParentType.Kind <> TypeKind.OBJECT
-                            || fieldB.FragmentOrParentType.Kind <> TypeKind.OBJECT
-                        then
-                            if fieldA.Field.Name <> fieldB.Field.Name then
-                                hasSameShape
-                                @@ state.Report (
-                                    $"Field name or alias '%s{aliasOrName}' is referring to fields '%s{fieldA.Field.Name}' and '%s{fieldB.Field.Name}', but they are different fields in the scope of the parent type.",
-                                    fieldA.Path
-                                )
-                            else if fieldA.Field.Arguments <> fieldB.Field.Arguments then
-                                hasSameShape
-                                @@ state.Report (
-                                    $"Field name or alias '%s{aliasOrName}' refers to field '%s{fieldA.Field.Name}' two times, but each reference has different argument sets.",
-                                    fieldA.Path
-                                )
-                            else
-                                let mergedSet = fieldA.SelectionSet @ fieldB.SelectionSet
-                                hasSameShape @@ (fieldsInSetCanMerge state mergedSet)
-                        else
-                            hasSameShape))
+    /// <summary>
+    /// Checks fields that share a response name, and then the fields they select, all together.
+    /// </summary>
+    /// <remarks>
+    /// Checking them as one group covers every pair of them, and every field of the document is in one group only, so the
+    /// rule does not revisit the fields however deep fields with the same response name are nested.
+    /// </remarks>
+    let rec private fieldsCanMerge (state : FieldMergingState) (fields : struct (SelectionInfo * ObjectTypePath)[]) =
+        if state.IsOverBudget then
+            Success
+        else
+            // Only the selections of fields of one type are merged, so those of different types are checked apart
+            let fieldsByType = fields.ToLookup (fun struct (field, _) -> field.FieldType)
+            let struct (first, _) = fields[0]
+            let sameShape =
+                fieldsByType
+                |> Seq.skip 1
+                |> ValidationResult.collect (fun _ ->
+                    state.Report (
+                        $"Field name or alias '%s{first.AliasOrName}' appears two times, but they do not have the same return types in the scope of the parent type.",
+                        first.Path
+                    ))
+            let identical = fieldsMustBeIdentical state fields
+            sameShape
+            @@ identical
+            @@ (fieldsByType
+                |> ValidationResult.collect (fun fieldsOfType ->
+                    seq {
+                        for struct (field, path) in fieldsOfType do
+                            for selection in field.SelectionSet -> struct (selection, state.PathOf (ValueSome path, selection))
+                    }
+                    |> selectionsCanMerge state))
+
+    /// Checks the fields of the selections that share a response name with another one
+    and private selectionsCanMerge (state : FieldMergingState) (selections : struct (SelectionInfo * ObjectTypePath) seq) =
+        selections.ToLookup ((fun struct (field, _) -> field.AliasOrName), StringComparer.Ordinal)
+        |> ValidationResult.collect (fun sameName ->
+            match Seq.toArray sameName with
+            | [| _ |] -> Success
+            | fields -> fieldsCanMerge state fields)
 
     /// The field selection merging rule, stopping once it has found more than the given number of errors.
     let internal validateFieldSelectionMergingWithin (maxErrors : int) (ctx : ValidationContext) =
         let state = FieldMergingState maxErrors
         ctx.Definitions
-        |> ValidationResult.collect (fun def -> fieldsInSetCanMerge state def.SelectionSet)
+        |> ValidationResult.collect (fun def ->
+            def.SelectionSet
+            |> Seq.map (fun selection -> struct (selection, state.PathOf (ValueNone, selection)))
+            |> selectionsCanMerge state)
 
     let internal validateFieldSelectionMerging (ctx : ValidationContext) =
         validateFieldSelectionMergingWithin DocumentLimitsDefaults.MaxValidationErrors ctx

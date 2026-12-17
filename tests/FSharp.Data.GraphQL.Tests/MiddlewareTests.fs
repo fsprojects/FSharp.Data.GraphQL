@@ -1527,3 +1527,63 @@ let ``Object list filter: Must return the filters of every list field in Metadat
     |> equals (Equals ({ FieldName = "id"; Value = 2L }, null))
     filters[[ box "A"; box "second" ]]
     |> equals (Equals ({ FieldName = "id"; Value = 6L }, null))
+
+[<Fact>]
+let ``Object list filter: Must return the filters of list fields in deferred fragments in Metadata`` () =
+    // A deferred fragment at the root and one under a field: the plan has no field of the document for either
+    let query =
+        parse
+            """query testQuery {
+                ... @defer {
+                    A (id : 1) {
+                        first : subjects (filter : { id : 2 }) { ...Value }
+                    }
+                }
+                B (id : 4) {
+                    ... @defer {
+                        second : subjects (filter : { id : 6 }) { ...Value }
+                    }
+                }
+        }
+
+        fragment Value on Subject {
+                ...on A {
+                    id
+                }
+                ...on B {
+                    id
+                }
+        }"""
+    let result = execute query
+    ensureDeferred result <| fun _ errors _ -> empty errors
+    let filters =
+        result.Metadata.TryFind<ObjectListFilters>("filters")
+        |> wantValueSome
+    filters.Count |> equals 2
+    filters[[ box "A"; box "first" ]]
+    |> equals (Equals ({ FieldName = "id"; Value = 2L }, null))
+    filters[[ box "B"; box "second" ]]
+    |> equals (Equals ({ FieldName = "id"; Value = 6L }, null))
+
+[<Fact>]
+let ``Object list filter: Must return the filters of deferred and streamed fields in Metadata`` () =
+    // The query weight middleware counts a deferred or streamed field twice, so each query selects one list
+    let filtersOf (selection : string) =
+        let query =
+            parse (
+                "query testQuery { "
+                + selection
+                + " } fragment Value on Subject { ...on A { id } ...on B { id } }"
+            )
+        let result = execute query
+        ensureDeferred result <| fun _ errors _ -> empty errors
+        result.Metadata.TryFind<ObjectListFilters>("filters")
+        |> wantValueSome
+        |> Seq.map (fun (KeyValue (path, filter)) -> path, filter)
+        |> List.ofSeq
+    // A streamed list field under a deferred field
+    filtersOf "A (id : 1) @defer { first : subjects (filter : { id : 2 }) @stream { ...Value } }"
+    |> equals [ [ box "A"; box "first" ], Equals ({ FieldName = "id"; Value = 2L }, null) ]
+    // A deferred list field
+    filtersOf "B (id : 4) { second : subjects (filter : { id : 6 }) @defer { ...Value } }"
+    |> equals [ [ box "B"; box "second" ], Equals ({ FieldName = "id"; Value = 6L }, null) ]
