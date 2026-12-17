@@ -24,6 +24,16 @@ type Draft = { Title : string; Note : string Skippable }
 type Anonymous (userId : string) =
     member _.Id = userId
 
+type Node = { mutable Next : Node option }
+
+// The input object type refers to itself from the function that defines its fields, which runs after its definition
+#nowarn "40"
+
+let rec private nodeType : InputObjectDefinition<Node> =
+    DefineRec.InputObject<Node>("Node", fun () -> [ Define.Input ("next", Nullable nodeType) ])
+
+#warnon "40"
+
 let private attendanceModeType =
     Define.Enum<AttendanceMode>(
         "AttendanceMode",
@@ -115,6 +125,31 @@ let ``Values outside of the enum must have no literal`` () =
     print attendanceModeType AttendanceMode.Hybrid
     |> equals ValueNone
     print dayType DayOfWeek.Sunday |> equals ValueNone
+
+[<Fact>]
+let ``Reference values of an enum must be matched the way execution serializes them`` () =
+    let first = [| 1 |]
+    let versionType = Define.Enum<int[]>("Version", [ Define.EnumValue ("FIRST", first) ])
+    print versionType first |> equals (ValueSome "FIRST")
+    // Execution does not recognize an equal array that is not the mapped one
+    print versionType [| 1 |] |> equals ValueNone
+
+/// A chain of input objects, each the next one of the previous
+let private chain (length : int) =
+    Seq.fold (fun next _ -> { Next = Some next }) { Next = None } (seq { 2 .. length })
+
+[<Fact>]
+let ``Value nested deeper than the limit must have no literal`` () =
+    // The limit is the default nesting limit of System.Text.Json
+    let limit = 64
+    (print nodeType (chain limit)).IsSome |> equals true
+    print nodeType (chain (limit + 1)) |> equals ValueNone
+
+[<Fact>]
+let ``Value that references itself must have no literal`` () =
+    let node = { Next = None }
+    node.Next <- Some node
+    print nodeType node |> equals ValueNone
 
 [<Fact>]
 let ``Nullable values must be unwrapped, and missing ones printed as null`` () =
