@@ -107,6 +107,7 @@
     <Compile Include="TaskSeqFieldTests.fs" />
     <Compile Include="AssemblyInfo.fs" />
     <Compile Include="Variables and Inputs\InputCollectionTests.fs" />
+    <None Include="InputCollectionScripts\SelfEnumeratingItems.fsx" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

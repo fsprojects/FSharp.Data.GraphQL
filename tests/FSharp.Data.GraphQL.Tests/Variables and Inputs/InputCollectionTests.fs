@@ -5,8 +5,12 @@ open System.Collections
 open System.Collections.Generic
 open System.Collections.Immutable
 open System.Collections.ObjectModel
+open System.Diagnostics
+open System.IO
 open System.Text.Json
 open System.Text.Json.Serialization
+open System.Threading
+open System.Threading.Tasks
 open Xunit
 
 open FSharp.Data.GraphQL
@@ -600,3 +604,49 @@ let ``Single literal must be normalized into the nullable items of its collectio
     | Ok (:? IEnumerable as collection) -> equals "List`1: Some(3)" (describe collection)
     | Ok value -> fail $"Expected a collection but got '%A{value}'"
     | Error errors -> fail $"Expected a collection but got\n%A{errors}"
+
+/// Starting `dotnet fsi` takes seconds, and a script that hangs must not hold up the run
+let private scriptTimeout = TimeSpan.FromMinutes 3.0
+
+/// <summary>
+/// Runs a script of the test project in a process of its own, with the assemblies of the tests to reference.
+/// </summary>
+/// <remarks>
+/// A stack overflow cannot be caught and ends the process that overflows, so a test that may overflow
+/// the stack must not run in the process of the tests: it would end the whole run instead of failing.
+/// </remarks>
+let private runScriptAsync (scriptName : string) : Task<struct {| ExitCode : int; Output : string; Errors : string |}> = task {
+    let startInfo =
+        ProcessStartInfo (
+            "dotnet",
+            [ "fsi"; "--noninteractive"; $"--lib:%s{AppContext.BaseDirectory}"; Path.Combine (AppContext.BaseDirectory, scriptName) ],
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            WorkingDirectory = AppContext.BaseDirectory
+        )
+    use script = nonNull (Process.Start startInfo)
+    // Both streams are read while the script runs, since it blocks once a pipe is full
+    let output = script.StandardOutput.ReadToEndAsync ()
+    let errors = script.StandardError.ReadToEndAsync ()
+    use timeout = new CancellationTokenSource (scriptTimeout)
+    try
+        do! script.WaitForExitAsync timeout.Token
+    with :? OperationCanceledException ->
+        script.Kill true
+        fail $"The script '%s{scriptName}' did not end within %O{scriptTimeout}."
+    let! output = output
+    let! errors = errors
+    return struct {| ExitCode = script.ExitCode; Output = output; Errors = errors |}
+}
+
+[<Fact>]
+let ``Lists of collections of their own items must not overflow the stack when the schema is created`` () : Task = task {
+    // The script defines a collection of its own items and two that hold each other, and lists of them
+    let! run = runScriptAsync "InputCollectionScripts/SelfEnumeratingItems.fsx"
+    if run.ExitCode <> 0 then
+        // A stack overflow prints the frames that repeat to the error output
+        fail $"The script ended with exit code %i{run.ExitCode} instead of 0 and this error output:\n%s{run.Errors}"
+    let lines = run.Output.Split ([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+    Assert.Equal<string[]> ([| "nodes: 2"; "nodes: 3"; "arrays: 2 | 1"; "arrays: 2 | 1"; "pings: 2"; "pings: 3" |], lines)
+}
