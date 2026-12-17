@@ -368,6 +368,24 @@ let ``Multipart request whose fields start with byte order marks is executed`` (
     Assert.Contains ("\"1000\"", response.Body, StringComparison.Ordinal)
 }
 
+// A form request is read from its operations field alone, so a JSON body sent with a form content type, as `curl -d` and
+// `Invoke-RestMethod` send it unless told otherwise, is no GraphQL request, with or without a byte order mark
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``JSON body with a URL-encoded content type is answered with 400 naming the operations field`` (withByteOrderMark : bool) : Task = task {
+    let body = if withByteOrderMark then byteOrderMark + ValidOperations else ValidOperations
+
+    let! response = postTextAsync MediaTypeNames.Application.FormUrlEncoded body
+
+    response
+    |> assertProblem StatusCodes.Status400BadRequest RequestBody.InvalidMultipartTitle
+    let detail = problemDetail response
+    Assert.Contains ($"'%s{RequestBody.OperationsField}'", detail, StringComparison.Ordinal)
+    // The client is told what to do about it
+    Assert.Contains (MediaTypeNames.Application.Json, detail, StringComparison.Ordinal)
+}
+
 // The form readers replace what they cannot decode, so the handler never gets such a string, but the validation takes any string.
 // The inline data holds the code unit instead of the character, since a lone surrogate cannot be written into a test report.
 [<Theory>]
