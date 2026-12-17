@@ -910,14 +910,138 @@ module Ast =
         member _.Parent = parent
         member _.ObjectType = objectType
 
-    /// Whether fields with these paths can be of the same object of a response
-    let rec private canBeSameObject (pathA : ObjectTypePath voption) (pathB : ObjectTypePath voption) =
-        match pathA, pathB with
-        | ValueSome a, ValueSome b when not (obj.ReferenceEquals (a, b)) ->
-            match a.ObjectType, b.ObjectType with
-            | ValueSome typeA, ValueSome typeB when not (String.Equals (typeA, typeB, StringComparison.Ordinal)) -> false
-            | _ -> canBeSameObject a.Parent b.Parent
-        | _ -> true
+    /// <summary>
+    /// A field selected under a response name, as <see cref="EarlierFields"/> keeps it.
+    /// </summary>
+    type private IndexedField = {
+        /// The field.
+        Field : SelectionInfo
+        /// A number that fields with the same name and arguments share.
+        Signature : int
+        /// The position of the field among the fields it was added after, so that an earlier field has a lower one.
+        Order : int
+    }
+
+    /// <summary>
+    /// A node of <see cref="EarlierFields"/>: the fields whose paths lead to it through the same object types, innermost
+    /// level first.
+    /// </summary>
+    /// <remarks>
+    /// A node knows the first field below it and the first one below it with another signature than the first one, which
+    /// is enough to tell the first field below it with a signature that is not a given one.
+    /// </remarks>
+    [<Sealed>]
+    type private PathNode () =
+        let mutable first : IndexedField voption = ValueNone
+        let mutable firstWithOtherSignature : IndexedField voption = ValueNone
+        let mutable objectChildren : Dictionary<string, PathNode> voption = ValueNone
+        let mutable abstractChild : PathNode voption = ValueNone
+
+        /// Remembers a field added below the node
+        member _.Record (field : IndexedField) =
+            match first with
+            | ValueNone -> first <- ValueSome field
+            | ValueSome first when firstWithOtherSignature.IsNone && first.Signature <> field.Signature ->
+                firstWithOtherSignature <- ValueSome field
+            | ValueSome _ -> ()
+
+        /// The first field added below the node whose signature is not the given one
+        member _.FirstWithOtherSignature (signature : int) =
+            match first with
+            | ValueSome first when first.Signature <> signature -> ValueSome first
+            | ValueSome _ -> firstWithOtherSignature
+            | ValueNone -> ValueNone
+
+        /// The node of the fields whose next level is the object type, or an interface or a union when there is none
+        member _.GetOrAddChild (objectType : string voption) =
+            match objectType with
+            | ValueSome objectType ->
+                let children =
+                    match objectChildren with
+                    | ValueSome children -> children
+                    | ValueNone ->
+                        let children = Dictionary<string, PathNode> (StringComparer.Ordinal)
+                        objectChildren <- ValueSome children
+                        children
+                match children.TryGetValue objectType with
+                | true, child -> child
+                | false, _ ->
+                    let child = PathNode ()
+                    children.Add (objectType, child)
+                    child
+            | ValueNone ->
+                match abstractChild with
+                | ValueSome child -> child
+                | ValueNone ->
+                    let child = PathNode ()
+                    abstractChild <- ValueSome child
+                    child
+
+        /// <summary>
+        /// The first field below the node whose path can be of the same object of a response as the rest of the path, and
+        /// whose signature is not the given one, unless <paramref name="best"/> is an earlier field.
+        /// </summary>
+        member this.FindConflict (path : ObjectTypePath voption, signature : int, best : IndexedField voption) =
+            match this.FirstWithOtherSignature signature with
+            | ValueNone -> best
+            // Nothing below the node comes before the best field found
+            | ValueSome earliest when best.IsSome && earliest.Order >= best.Value.Order -> best
+            | ValueSome earliest ->
+                match path with
+                | ValueNone -> ValueSome earliest
+                | ValueSome level ->
+                    let mutable best = best
+                    // Fields of different object types are never of the same object, whereas an interface or a union
+                    // allows every object type
+                    match objectChildren, level.ObjectType with
+                    | ValueSome children, ValueSome objectType ->
+                        match children.TryGetValue objectType with
+                        | true, child -> best <- child.FindConflict (level.Parent, signature, best)
+                        | false, _ -> ()
+                    | ValueSome children, ValueNone ->
+                        for child in children.Values do
+                            best <- child.FindConflict (level.Parent, signature, best)
+                    | ValueNone, _ -> ()
+                    match abstractChild with
+                    | ValueSome child -> best <- child.FindConflict (level.Parent, signature, best)
+                    | ValueNone -> ()
+                    best
+
+    /// <summary>
+    /// The fields of one response name found so far, indexed by the object types of their paths, so that a field is
+    /// compared only with the earlier fields whose paths allow it to be of the same object of a response.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Two fields can be of the same object of a response unless a level of their paths names two different object types,
+    /// the levels counted from the innermost one: the index is a trie over those levels, with a node for the fields
+    /// selected under an interface or a union at a level, which can be of any object type.
+    /// </para>
+    /// <para>
+    /// Comparing a field with every earlier field instead takes time quadratic in the number of fields, even when the
+    /// fields with other arguments are selected under different object types, and so cannot conflict.
+    /// </para>
+    /// </remarks>
+    [<Sealed>]
+    type private EarlierFields () =
+        let root = PathNode ()
+        let mutable count = 0
+
+        /// Adds the field after those added so far
+        member _.Add (field : SelectionInfo, path : ObjectTypePath, signature : int) =
+            let indexed = { Field = field; Signature = signature; Order = count }
+            count <- count + 1
+            let mutable node = root
+            node.Record indexed
+            let mutable level = ValueSome path
+            while level.IsSome do
+                node <- node.GetOrAddChild level.Value.ObjectType
+                node.Record indexed
+                level <- level.Value.Parent
+
+        /// The earliest field added that can be of the same object as the field and has another signature
+        member _.FindConflict (path : ObjectTypePath, signature : int) =
+            root.FindConflict (ValueSome path, signature, ValueNone)
 
     /// <summary>
     /// The state of the field selection merging rule for one document.
@@ -977,7 +1101,8 @@ module Ast =
     /// <remarks>
     /// Fields with the same name and arguments under the same object types are interchangeable here, so each such kind of
     /// field is compared once with the earlier kinds, and reported once. Comparing every pair of fields instead grows
-    /// quadratically with the number of times a field is selected.
+    /// quadratically with the number of times a field is selected, and so does comparing a kind with every earlier kind,
+    /// so the earlier kinds are indexed by their paths, see <see cref="EarlierFields"/>.
     /// </remarks>
     let private fieldsMustBeIdentical (state : FieldMergingState) (fields : struct (SelectionInfo * ObjectTypePath)[]) =
         let signatures =
@@ -987,26 +1112,22 @@ module Ast =
             Success
         else
             let kinds = HashSet<struct (ObjectTypePath * int)> ()
-            let earlier = ResizeArray<struct (SelectionInfo * ObjectTypePath * int)> ()
+            let earlier = EarlierFields ()
             Seq.zip fields signatures
             |> ValidationResult.collect (fun (struct (field, path), signature) ->
                 if state.IsOverBudget || not (kinds.Add (struct (path, signature))) then
                     Success
                 else
-                    let conflicting =
-                        earlier
-                        |> Seq.vtryFind (fun struct (_, earlierPath, earlierSignature) ->
-                            earlierSignature <> signature
-                            && canBeSameObject (ValueSome earlierPath) (ValueSome path))
-                    earlier.Add (struct (field, path, signature))
+                    let conflicting = earlier.FindConflict (path, signature)
+                    earlier.Add (field, path, signature)
                     match conflicting with
                     | ValueNone -> Success
-                    | ValueSome struct (other, _, _) when String.Equals (other.Field.Name, field.Field.Name, StringComparison.Ordinal) ->
+                    | ValueSome { Field = other } when String.Equals (other.Field.Name, field.Field.Name, StringComparison.Ordinal) ->
                         state.Report (
                             $"Field name or alias '%s{other.AliasOrName}' refers to field '%s{other.Field.Name}' two times, but each reference has different argument sets.",
                             other.Path
                         )
-                    | ValueSome struct (other, _, _) ->
+                    | ValueSome { Field = other } ->
                         state.Report (
                             $"Field name or alias '%s{other.AliasOrName}' is referring to fields '%s{other.Field.Name}' and '%s{field.Field.Name}', but they are different fields in the scope of the parent type.",
                             other.Path
@@ -1501,32 +1622,49 @@ module Ast =
         }
 
     /// <summary>
-    /// The state of the input value rule for one document: the values already found coercible, and the number of errors
-    /// found so far.
+    /// The state of the input value rule for one document: the values already found coercible, and the input fields of
+    /// the types met so far.
     /// </summary>
     /// <remarks>
-    /// <para>
     /// Every operation checks the argument values of the fragments it spreads, so the values of a fragment spread by
     /// thousands of operations would be checked thousands of times. Whether a value can be coerced does not depend on
     /// the operation, except through the default values of the variables used in it, so each value is checked once,
-    /// and each operation checks only the variables used in it.
-    /// </para>
-    /// <para>
-    /// The rule also stops once it has found more errors than validation reports.
-    /// </para>
+    /// and each operation checks only the variables it defines that the value uses.
     /// </remarks>
     [<Sealed>]
     type private InputValueState
         /// <param name="schemaInfo">The schema the document is validated against.</param>
-        /// <param name="maxErrors">The number of errors validation reports; the rule stops once it has found more.</param>
-        (schemaInfo : SchemaInfo, maxErrors : int) =
+        (schemaInfo : SchemaInfo) =
 
         let variableUsages =
-            Dictionary<struct (InputValue * IntrospectionTypeRef), struct (string * string) list voption> (valueTypeComparer)
+            Dictionary<struct (InputValue * IntrospectionTypeRef), Dictionary<string, string> voption> (valueTypeComparer)
+
+        let inputFields = Dictionary<string, struct (Dictionary<string, IntrospectionTypeRef> * string[])> (StringComparer.Ordinal)
+
+        // The input fields of a type by name, and the names of those that must be given, found once for every type:
+        // finding them for every object value would take time proportional to the fields of the type for each value
+        let getInputFields (inputType : IntrospectionType) =
+            match inputFields.TryGetValue inputType.Name with
+            | true, found -> found
+            | false, _ ->
+                let fields = inputType.InputFields |> ValueOption.defaultValue [||]
+                let types = Dictionary<string, IntrospectionTypeRef> (fields.Length, StringComparer.Ordinal)
+                for field in fields do
+                    // The first field of a name wins, as when the fields are searched by name
+                    if not (types.ContainsKey field.Name) then
+                        types.Add (field.Name, field.Type)
+                let required = [|
+                    for field in fields do
+                        if field.Type.Kind = TypeKind.NON_NULL then
+                            field.Name
+                |]
+                let found = struct (types, required)
+                inputFields.Add (inputType.Name, found)
+                found
 
         // Whether the value can be coerced to the type apart from the variables in it, which are added to the usages
-        // with the name of the argument or input field each is used in, as the errors of checkInputValue name them
-        let rec isCoercible (typeRef : IntrospectionTypeRef) (name : string) (value : InputValue) (usages : ResizeArray<struct (string * string)>) =
+        // with the name of the argument or input field each is first used in, as the errors of checkInputValue name them
+        let rec isCoercible (typeRef : IntrospectionTypeRef) (name : string) (value : InputValue) (usages : Dictionary<string, string>) =
             match value with
             | NullValue -> typeRef.Kind <> TypeKind.NON_NULL
             | _ when typeRef.Kind = TypeKind.NON_NULL -> isCoercible typeRef.OfType.Value name value usages
@@ -1556,35 +1694,33 @@ module Ast =
                 | TypeKind.INPUT_OBJECT when typeRef.Name.IsSome ->
                     match schemaInfo.TryGetTypeByRef typeRef with
                     | ValueSome inputType ->
-                        let fields = inputType.InputFields |> ValueOption.defaultValue [||]
-                        fields
-                        |> Array.forall (fun field -> field.Type.Kind <> TypeKind.NON_NULL || props.ContainsKey field.Name)
+                        let struct (fieldTypes, requiredFields) = getInputFields inputType
+                        requiredFields |> Array.forall props.ContainsKey
                         && props
                            |> Seq.forall (fun (KeyValue (fieldName, fieldValue)) ->
-                               match fields |> Array.tryFind (fun field -> field.Name = fieldName) with
-                               | Some field -> isCoercible field.Type fieldName fieldValue usages
-                               | None -> false)
+                               match fieldTypes.TryGetValue fieldName with
+                               | true, fieldType -> isCoercible fieldType fieldName fieldValue usages
+                               | false, _ -> false)
                     | ValueNone -> false
                 | _ -> false
             | VariableName variableName ->
-                usages.Add (struct (variableName, name))
+                // Whether the default value of a variable can be coerced does not depend on how often the value uses it,
+                // whereas every operation checks each variable listed: the diagnostic of each use is left to checkIsCoercible
+                if not (usages.ContainsKey variableName) then
+                    usages.Add (variableName, name)
                 true
 
         member _.Schema = schemaInfo
 
-        member val ErrorCount = 0 with get, set
-
-        member this.IsOverBudget = this.ErrorCount > maxErrors
-
-        /// The variables used in a value, each with the name of the argument or input field it is used in, when the value
-        /// can be coerced to the type apart from them, and nothing when it cannot.
+        /// The variables used in a value, each with the name of the argument or input field it is first used in, when the
+        /// value can be coerced to the type apart from them, and nothing when it cannot.
         member _.TryGetVariableUsages (typeRef : IntrospectionTypeRef, name : string, value : InputValue) =
             let key = struct (value, typeRef)
             match variableUsages.TryGetValue key with
             | true, found -> found
             | false, _ ->
-                let usages = ResizeArray<struct (string * string)> ()
-                let found = if isCoercible typeRef name value usages then ValueSome (List.ofSeq usages) else ValueNone
+                let usages = Dictionary<string, string> (StringComparer.Ordinal)
+                let found = if isCoercible typeRef name value usages then ValueSome usages else ValueNone
                 variableUsages.Add (key, found)
                 found
 
@@ -1593,10 +1729,9 @@ module Ast =
     let private defaultValuesAreCoercible
         (state : InputValueState)
         (variables : IReadOnlyDictionary<string, VariableDefinition>)
-        (usages : struct (string * string) list)
+        (usages : IReadOnlyDictionary<string, string>)
         =
-        usages
-        |> List.forall (fun struct (variableName, name) ->
+        let isCoercible (variableName : string) (name : string) =
             match variables.TryGetValue variableName with
             | true, definition when definition.DefaultValue.IsSome ->
                 match state.Schema.TryGetInputType definition.Type with
@@ -1606,7 +1741,18 @@ module Ast =
                     let usages = state.TryGetVariableUsages (variableType, name, definition.DefaultValue.Value)
                     usages.IsSome
                 | None -> false
-            | _ -> true)
+            | _ -> true
+        // Only a variable that the operation defines and the value uses can have a default value that does not coerce, so
+        // the smaller of the two sets is walked: an operation spreading a fragment that uses thousands of variables would
+        // otherwise walk all of them to find the few it defines
+        if variables.Count <= usages.Count then
+            variables
+            |> Seq.forall (fun (KeyValue (variableName, _)) ->
+                match usages.TryGetValue variableName with
+                | true, name -> isCoercible variableName name
+                | false, _ -> true)
+        else
+            usages |> Seq.forall (fun (KeyValue (variableName, name)) -> isCoercible variableName name)
 
     let private checkInputValue
         (state : InputValueState)
@@ -1621,18 +1767,12 @@ module Ast =
         selection.Field.Arguments
         |> ValidationResult.collect (fun arg ->
             match selection.InputValues |> Array.vtryFind (fun x -> x.Name = arg.Name) with
-            | ValueSome _ when state.IsOverBudget -> Success
             | ValueSome input ->
                 match state.TryGetVariableUsages (input.Type, arg.Name, arg.Value) with
                 | ValueSome usages when defaultValuesAreCoercible state variables usages -> Success
-                | _ ->
-                    // Reports every error of the value in order: run only once the value or the default value of a variable
-                    // used in it is known not to coerce, so that a valid value is walked once per document, not per operation
-                    match checkIsCoercible schemaInfo selection.Path checkVariable input.Type arg.Name arg.Value with
-                    | Success -> Success
-                    | ValidationError errors as result ->
-                        state.ErrorCount <- state.ErrorCount + errors.Length
-                        result
+                // Reports every error of the value in order: run only once the value or the default value of a variable
+                // used in it is known not to coerce, so that a valid value is walked once per document, not per operation
+                | _ -> checkIsCoercible schemaInfo selection.Path checkVariable input.Type arg.Name arg.Value
             | ValueNone -> Success)
 
     /// The variables of an operation by name, the first definition of a name winning as in the rest of validation
@@ -1643,9 +1783,15 @@ module Ast =
                 variables.Add (definition.VariableName, definition)
         variables
 
-    /// The input value rule, stopping once it has found more than the given number of errors.
-    let internal validateInputValuesWithin (maxErrors : int) (ctx : ValidationContext) =
-        let state = InputValueState (ctx.Schema, maxErrors)
+    /// <summary>
+    /// The input value rule.
+    /// </summary>
+    /// <remarks>
+    /// Like every rule, it stops collecting errors once it has found more than <see cref="ErrorLimit"/> allows, however
+    /// the errors are nested in the value that causes them.
+    /// </remarks>
+    let internal validateInputValues (ctx : ValidationContext) =
+        let state = InputValueState ctx.Schema
         let noVariables = variablesByName []
         ctx.Definitions
         |> ValidationResult.collect (fun def ->
@@ -1656,9 +1802,6 @@ module Ast =
             // The variables, and so the outcome of the check, are those of one definition
             selectionSet
             |> ValidationResult.collect (checkOncePerField (checkInputValue state variables)))
-
-    let internal validateInputValues (ctx : ValidationContext) =
-        validateInputValuesWithin DocumentLimitsDefaults.MaxValidationErrors ctx
 
     let rec private getDistinctDirectiveNamesInSelection (path : FieldPath) (selection : Selection) : (FieldPath * Set<string>) list =
         match selection with
@@ -2060,31 +2203,49 @@ module Ast =
                 | _ -> ()
         struct (used, spreads)
 
+    /// Removes the names the set of used names holds from the set of names, enumerating the smaller of the two sets
+    let private removeUsed (names : HashSet<string>) (used : HashSet<string>) =
+        if used.Count < names.Count then
+            names.ExceptWith used
+        else
+            names.RemoveWhere (fun name -> used.Contains name) |> ignore
+
     /// <summary>
-    /// The names of the variables used in the selection set of an operation, following its fragment spreads.
+    /// The defined variables that the selection set of an operation does not use, following its fragment spreads.
     /// </summary>
     /// <remarks>
-    /// Each fragment is followed once, even when it is part of a cycle, without recursion. The variables a fragment uses
-    /// itself are found once per document: walking the values of a fragment for every operation that spreads it is
-    /// multiplicative in the number of operations and the size of the fragment.
+    /// <para>
+    /// Each fragment is followed once, even when it is part of a cycle, without recursion, and only while a variable is
+    /// left to find. The variables a fragment uses itself are found once per document: walking the values of a fragment
+    /// for every operation that spreads it is multiplicative in the number of operations and the size of the fragment.
+    /// </para>
+    /// <para>
+    /// Collecting every variable a fragment uses for each operation that spreads it is multiplicative as well, so each
+    /// fragment is only asked about the variables not found yet.
+    /// </para>
     /// </remarks>
-    let private getUsedVariables
+    let private getUnusedVariables
         (fragmentUsages : string -> struct (HashSet<string> * ResizeArray<string>) voption)
         (selectionSet : Selection list)
+        (variableDefinitions : VariableDefinition list)
         =
+        let unused = HashSet<string> (StringComparer.Ordinal)
+        for definition in variableDefinitions do
+            unused.Add definition.VariableName |> ignore
         let struct (used, spreads) = getOwnVariableUsages [] selectionSet
+        removeUsed unused used
         let followedFragments = HashSet<string> (StringComparer.Ordinal)
         let pendingFragments = Stack<string> (spreads)
-        while pendingFragments.Count > 0 do
+        while unused.Count > 0 && pendingFragments.Count > 0 do
             let name = pendingFragments.Pop ()
             if followedFragments.Add name then
                 match fragmentUsages name with
                 | ValueSome (struct (fragmentUsed, fragmentSpreads)) ->
-                    used.UnionWith fragmentUsed
+                    removeUsed unused fragmentUsed
                     for spread in fragmentSpreads do
                         pendingFragments.Push spread
                 | ValueNone -> ()
-        used
+        unused
 
     let internal validateAllVariablesUsed (ctx : ValidationContext) =
         let fragments =
@@ -2104,17 +2265,21 @@ module Ast =
         ctx.Document.Definitions
         |> ValidationResult.collect (function
             | OperationDefinition def ->
-                let usedVariables = getUsedVariables fragmentUsages def.SelectionSet
-                def.VariableDefinitions
-                |> ValidationResult.collect (fun varDef ->
-                    let isUsed = usedVariables.Contains varDef.VariableName
-                    match def.Name, isUsed with
-                    | _, true -> Success
-                    | ValueSome operationName, _ ->
-                        AstError.AsResult
-                            $"A variable '$%s{varDef.VariableName}' is not used in operation '%s{operationName}'. Every variable must be used."
-                    | ValueNone, _ ->
-                        AstError.AsResult $"A variable '$%s{varDef.VariableName}' is not used in operation. Every variable must be used.")
+                match def.VariableDefinitions with
+                // There is nothing to report, so the selections are not walked
+                | [] -> Success
+                | variableDefinitions ->
+                    let unusedVariables = getUnusedVariables fragmentUsages def.SelectionSet variableDefinitions
+                    variableDefinitions
+                    |> ValidationResult.collect (fun varDef ->
+                        let isUsed = not (unusedVariables.Contains varDef.VariableName)
+                        match def.Name, isUsed with
+                        | _, true -> Success
+                        | ValueSome operationName, _ ->
+                            AstError.AsResult
+                                $"A variable '$%s{varDef.VariableName}' is not used in operation '%s{operationName}'. Every variable must be used."
+                        | ValueNone, _ ->
+                            AstError.AsResult $"A variable '$%s{varDef.VariableName}' is not used in operation. Every variable must be used.")
             | _ -> Success)
 
     let rec private areTypesCompatible (variableTypeRef : IntrospectionTypeRef) (locationTypeRef : IntrospectionTypeRef) =
@@ -2413,8 +2578,8 @@ module Ast =
                 | _ -> Success)
         literalErrors @@ uniquenessErrors
 
-    /// The rules, in the order they run; the rules that can find more errors than the size of the document stop once
-    /// they have found more than <c>maxErrors</c>.
+    /// The rules, in the order they run; the field selection merging rule stops once it has found more than
+    /// <c>maxErrors</c>, and every rule stops collecting errors once it has found more than <see cref="ErrorLimit"/> allows.
     let private allValidations (maxErrors : int) = [
         validateFragmentsMustNotFormCycles
         validateOperationNameUniqueness
@@ -2432,7 +2597,7 @@ module Ast =
         validateFragmentsMustBeUsed
         validateFragmentSpreadTargetDefined
         validateFragmentSpreadIsPossible
-        validateInputValuesWithin maxErrors
+        validateInputValues
         validateDirectivesDefined
         validateDirectivesAreInValidLocations
         validateUniqueDirectivesPerLocation
