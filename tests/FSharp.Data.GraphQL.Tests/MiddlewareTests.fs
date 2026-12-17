@@ -1587,3 +1587,32 @@ let ``Object list filter: Must return the filters of deferred and streamed field
     // A deferred list field
     filtersOf "B (id : 4) { second : subjects (filter : { id : 6 }) @defer { ...Value } }"
     |> equals [ [ box "B"; box "second" ], Equals ({ FieldName = "id"; Value = 6L }, null) ]
+
+[<Fact>]
+let ``Query weight: Fractional weights are added up by the plan, so a request at the threshold up to the rounding passes`` () =
+    // A field weighted 0.1 selects fields weighted 0.2 and 0.3, and the fields of the root have no weight, so it is
+    // selected under a field of the root. Added one after another in selection order the weights make 0.6000000000000001,
+    // but the plan adds the weights of the selected fields to each other first, 0.2 + 0.3, and the result to the weight
+    // of the field itself, which makes 0.6
+    let childType =
+        Define.Object<obj>(
+            "Child",
+            [
+                Define.Field("second", StringType, (fun _ _ -> "2")).WithQueryWeight(0.2)
+                Define.Field("third", StringType, (fun _ _ -> "3")).WithQueryWeight(0.3)
+            ]
+        )
+    let parentType =
+        Define.Object<obj>("Parent", [ Define.Field("first", childType, (fun _ _ -> obj ())).WithQueryWeight(0.1) ])
+    let queryType = Define.Object<obj>("Query", [ Define.Field("parent", parentType, (fun _ _ -> obj ())) ])
+    let executeWithThreshold (threshold : float) =
+        let executor = Executor (Schema queryType, [ Define.QueryWeightMiddleware (threshold, true) ])
+        executor.AsyncExecute ("{ parent { first { second third } } }", getMockInputContext)
+        |> sync
+    let accepted = executeWithThreshold 0.6
+    ensureDirect accepted <| fun _ errors -> empty errors
+    accepted.Metadata.TryFind<float>("queryWeight")
+    |> equals (ValueSome 0.6)
+    // A threshold below the weight still rejects the request
+    let rejected = executeWithThreshold 0.59
+    ensureRequestError rejected <| fun errors -> errors |> equals expectedThresholdErrors

@@ -4,6 +4,7 @@ open System
 open System.Collections.Immutable
 open System.Text
 open System.Text.Json
+open System.Threading
 open Xunit
 
 open FSharp.Data.GraphQL
@@ -377,6 +378,51 @@ let ``Executing fragments deferred conditionally on a variable in the objects of
         |> Seq.map (fun item -> (item :?> Output)["child"])
         |> List.ofSeq
         |> equals (List.replicate 1_000 null)
+
+[<Fact>]
+let ``Inlining a selection set on several threads at once merges it once`` () =
+    // The objects of a list may be executed on several threads, and every thread that asks for the selection set before
+    // the first merge is stored would run its own merge, the expensive part, unless only the stored entry runs it
+    let fields = (planIsolated executor "{ hello }").Fields
+    let cache = Execution.InlinedSelectionSets ()
+    let merges = ref 0
+    let mergeSlowly (fields : ExecutionInfo list) =
+        Interlocked.Increment &merges.contents |> ignore
+        // Long enough for the other threads to ask for the same fields while this merge is still running
+        Thread.Sleep 500
+        fields |> List.map id
+    let threadCount = 8
+    let results = Array.zeroCreate<ExecutionInfo list> threadCount
+    use start = new ManualResetEventSlim ()
+    let threads =
+        [
+            for index in 0 .. threadCount - 1 ->
+                let thread =
+                    Thread(
+                        (fun () ->
+                            start.Wait ()
+                            results[index] <- cache.GetOrInline (fields, mergeSlowly)),
+                        IsBackground = true
+                    )
+                thread.Start ()
+                thread
+        ]
+    start.Set ()
+    for thread in threads do
+        thread.Join ()
+    Assert.Equal (1, merges.Value)
+    for result in results do
+        Assert.Same (results[0], result)
+
+[<Fact>]
+let ``Merging the plans of a field selected under many different concrete types completes quickly`` () =
+    // Each plan holds the fields of another concrete type, as when a field is selected in fragments on thousands of the
+    // implementations of an interface. Looking every type up in every plan again takes time quadratic in their number
+    let count = 40_000
+    let kinds = [ for i in 0 .. count - 1 -> ResolveAbstraction (Map.ofList [ $"T%i{i}", [] ]) ]
+    match runOnSmallStack timeout (fun () -> Planning.PlanMerger().MergeKinds ("node", kinds)) with
+    | ResolveAbstraction typeFields -> typeFields.Count |> equals count
+    | other -> fail $"Expected the plans to merge into the plan of an abstraction, but they merged into %A{other}"
 
 [<Fact>]
 let ``Reused plans keep the deferred fragments of the field reusing them`` () =

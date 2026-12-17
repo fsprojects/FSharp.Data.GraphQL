@@ -360,16 +360,31 @@ let private deferredFragmentEvents
     | ValueNone -> events
 
 /// <summary>
-/// The selection sets of each request with the deferred fragments its variables disable inlined, by the fields of the
+/// The selection sets of one request with the deferred fragments its variables disable inlined, by the fields of the
 /// selection set, compared by reference.
+/// </summary>
+[<Sealed>]
+type internal InlinedSelectionSets () =
+    // Lazy values, because the dictionary may run its factory on several threads that miss at the same time and keeps
+    // only one of the values they make: the merge must run when the value that was kept is forced, which runs it once
+    let inlined = ConcurrentDictionary<ExecutionInfo list, Lazy<ExecutionInfo list>> (HashIdentity.Reference)
+
+    /// <summary>
+    /// The fields inlined by <paramref name="inlineFields"/>, which runs once for the same fields, even when several
+    /// threads ask for them at the same time.
+    /// </summary>
+    member _.GetOrInline (fields : ExecutionInfo list, inlineFields : ExecutionInfo list -> ExecutionInfo list) =
+        inlined.GetOrAdd(fields, fun fields -> lazy (inlineFields fields)).Value
+
+/// <summary>
+/// The selection sets of each request with the deferred fragments its variables disable inlined.
 /// </summary>
 /// <remarks>
 /// Every object of a list resolves the same selection set, and inlining it for each of them would merge the fields of
 /// the fragments once per object: the time would grow with the number of objects times the size of the fragments. The
 /// table holds the inlined selection sets for as long as the execution context of the request is alive.
 /// </remarks>
-let private inlinedSelectionSets =
-    ConditionalWeakTable<ExecutionContext, ConcurrentDictionary<ExecutionInfo list, ExecutionInfo list>> ()
+let private inlinedSelectionSets = ConditionalWeakTable<ExecutionContext, InlinedSelectionSets> ()
 
 /// <summary>
 /// The fields with every deferred fragment whose <c>if</c> argument is <see langword="false"/> with the variables of
@@ -384,9 +399,8 @@ let private inlineDisabledFragments (ctx : ExecutionContext) (fields : Execution
     if not (fields |> List.exists isDisabled) then
         fields
     else
-        let inlined =
-            inlinedSelectionSets.GetValue (ctx, fun _ -> ConcurrentDictionary<ExecutionInfo list, ExecutionInfo list> (HashIdentity.Reference))
-        inlined.GetOrAdd (fields, Planning.inlineDeferredFragments isDisabled)
+        let inlined = inlinedSelectionSets.GetValue (ctx, fun _ -> InlinedSelectionSets ())
+        inlined.GetOrInline (fields, Planning.inlineDeferredFragments isDisabled)
 
 /// The root fields a deferred fragment at the operation's root selects, those of the fragments nested in it included.
 let rec private rootFieldsOfFragment (info : ExecutionInfo) =

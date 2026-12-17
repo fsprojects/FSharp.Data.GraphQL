@@ -262,7 +262,7 @@ let private kindListComparer =
 /// </para>
 /// </remarks>
 [<Sealed>]
-type private PlanMerger () =
+type internal PlanMerger () =
     let mergedKinds = Dictionary<ExecutionInfoKind list, ExecutionInfoKind> (kindListComparer)
 
     /// The first field with the plans of every selection of it merged
@@ -311,10 +311,16 @@ type private PlanMerger () =
                         |> List.map (function
                             | ResolveAbstraction typeFields -> typeFields
                             | other -> cannotMerge other)
-                    typeFields
-                    |> Seq.collect Map.keys
-                    |> Seq.distinct
-                    |> Seq.map (fun typeName -> typeName, this.MergeLists (typeFields |> List.choose (Map.tryFind typeName)))
+                    // Each plan is read once and its fields are collected by type, in the order of the plans: looking every
+                    // type up in every plan again takes time proportional to the number of plans times the number of types
+                    let listsByType = Dictionary<string, ResizeArray<ExecutionInfo list>> (StringComparer.Ordinal)
+                    for fieldsByType in typeFields do
+                        for KeyValue (typeName, fields) in fieldsByType do
+                            match listsByType.TryGetValue typeName with
+                            | true, lists -> lists.Add fields
+                            | false, _ -> listsByType.Add (typeName, ResizeArray [ fields ])
+                    listsByType
+                    |> Seq.map (fun (KeyValue (typeName, lists)) -> typeName, this.MergeLists (List.ofSeq lists))
                     |> Map.ofSeq
                     |> ResolveAbstraction
                 | _ -> cannotMerge (List.item 1 kinds)
