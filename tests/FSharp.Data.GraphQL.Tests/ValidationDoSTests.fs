@@ -113,6 +113,27 @@ let private fragmentChain (operation : string) (length : int) =
     |> ignore
     document.ToString ()
 
+/// <summary>
+/// The operation, followed by a ring of the fragments F0 to F(size - 1) on the type, each wrapping the spread of the next
+/// fragment, and the last one that of the first, in inline fragments nested as deep as <paramref name="nesting"/>.
+/// </summary>
+/// <remarks>
+/// The size of a document is measured without the spreads of fragment cycles, so each fragment is only as deep as its own
+/// wrapping and the ring is within the document limits, yet following its spreads reaches size * nesting levels.
+/// </remarks>
+let private fragmentRing (operation : string) (typeName : string) (size : int) (nesting : int) =
+    let document = StringBuilder ()
+    document.AppendLine operation |> ignore
+    for i in 0 .. size - 1 do
+        document.Append $"fragment F%i{i} on %s{typeName} {{ " |> ignore
+        for _ in 1..nesting do
+            document.Append $"... on %s{typeName} {{ " |> ignore
+        document.Append $"...F%i{(i + 1) % size} " |> ignore
+        for _ in 1..nesting do
+            document.Append "} " |> ignore
+        document.AppendLine "}" |> ignore
+    document.ToString ()
+
 [<Fact>]
 let ``Subscription root field rule terminates on a fragment that spreads itself`` () =
     let actual =
@@ -149,6 +170,29 @@ let ``Subscription root field rule collects a fragment spread twice only once`` 
         AstValidationTests.getContext "subscription S { ...F ...F } fragment F on Subscription { ping }"
         |> validateSubscriptionSingleRootField
     actual |> equals Success
+
+[<Fact>]
+let ``Rules that follow fragment spreads do not overflow the stack on a ring of deeply nested fragments`` () =
+    // The ring is as large as can be without the cycle errors alone exceeding the error limit, which would end validation
+    // before the rules that follow the spreads, and as deeply nested as the document limits allow
+    let size = DocumentLimitsDefaults.MaxValidationErrors - 1
+    let nesting = DocumentLimitsDefaults.MaxNestingDepth - 1
+    let cyclicReferences = [ for i in 0 .. size - 1 -> cyclicReference $"F%i{i}" ]
+    let validateRing operation typeName =
+        runIsolated (fun () ->
+            fragmentRing operation typeName size nesting
+            |> Parser.parse
+            |> validateDocument AstValidationTests.schema.Introspected
+            |> errorMessages)
+    // The subscription root field rule follows the spreads of the operation even when the cycle makes it invalid
+    validateRing "subscription S { ...F0 }" AstValidationTests.Subscription.Name
+    |> equals cyclicReferences
+    // The unused variable rule searches the fragments the operation spreads
+    validateRing "query Q($unused: Int) { ...F0 }" AstValidationTests.Query.Name
+    |> equals [
+        yield! cyclicReferences
+        "A variable '$unused' is not used in operation 'Q'. Every variable must be used."
+    ]
 
 [<Fact>]
 let ``Executor rejects a cyclic fragment in an unselected subscription instead of crashing`` () =

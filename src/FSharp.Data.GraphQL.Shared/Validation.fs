@@ -719,22 +719,31 @@ module Ast =
         |> ValidationResult.collect (function
             | OperationDefinition def when def.OperationType = Subscription ->
                 // As in CollectFields, each fragment is collected once per operation,
-                // which also stops on fragment spread cycles, and fields are grouped by response name
+                // which also stops on fragment spread cycles, and fields are grouped by response name.
+                // The selections are walked depth first with a stack: a ring of fragments that each nest the spread of the
+                // next one deeply is within the document limits, and following its spreads by recursion would nest a call
+                // for every selection of the ring
                 let visitedFragments = HashSet<string> (StringComparer.Ordinal)
                 let responseNames = HashSet<string> (StringComparer.Ordinal)
-                let rec getFieldNames (names : string list) (selectionSet : Selection list) =
-                    (names, selectionSet)
-                    ||> List.fold (fun acc ->
-                        function
-                        | Field field when responseNames.Add field.AliasOrName -> field.AliasOrName :: acc
-                        | Field _ -> acc
-                        | InlineFragment frag -> getFieldNames acc frag.SelectionSet
+                let namesInWalkOrder = ResizeArray<string> ()
+                let pending = Stack<Selection list> ()
+                pending.Push def.SelectionSet
+                while pending.Count > 0 do
+                    match pending.Pop () with
+                    | [] -> ()
+                    | selection :: rest ->
+                        pending.Push rest
+                        match selection with
+                        | Field field when responseNames.Add field.AliasOrName -> namesInWalkOrder.Add field.AliasOrName
+                        | Field _ -> ()
+                        | InlineFragment frag -> pending.Push frag.SelectionSet
                         | FragmentSpread spread when visitedFragments.Add spread.Name ->
                             match fragments.TryGetValue spread.Name with
-                            | true, frag -> getFieldNames acc frag.SelectionSet
-                            | false, _ -> acc
-                        | FragmentSpread _ -> acc)
-                let fieldNames = getFieldNames [] def.SelectionSet
+                            | true, frag -> pending.Push frag.SelectionSet
+                            | false, _ -> ()
+                        | FragmentSpread _ -> ()
+                // The message lists the names last found first
+                let fieldNames = namesInWalkOrder |> Seq.rev |> List.ofSeq
                 if fieldNames.Length <= 1 then
                     Success
                 else
@@ -1603,25 +1612,30 @@ module Ast =
         let usedInDirectives (directives : Directive list) =
             directives
             |> List.exists (fun directive -> argumentsContains name directive.Arguments)
-        let rec usedInSelection =
-            function
-            | Field field ->
-                argumentsContains name field.Arguments
-                || List.exists usedInSelection field.SelectionSet
-                || usedInDirectives field.Directives
-            | InlineFragment frag ->
-                List.exists usedInSelection frag.SelectionSet
-                || usedInDirectives frag.Directives
-            | FragmentSpread spread ->
-                let usedInFragment () =
-                    searchedFragments.Add spread.Name
-                    && (match fragments.TryGetValue spread.Name with
-                        | true, frag ->
-                            List.exists usedInSelection frag.SelectionSet
-                            || usedInDirectives frag.Directives
-                        | false, _ -> false)
-                usedInFragment () || usedInDirectives spread.Directives
-        List.exists usedInSelection selectionSet
+        // The selections are searched with a stack: a ring of fragments that each nest the spread of the next one deeply is
+        // within the document limits, and following its spreads by recursion would nest a call for every selection of the ring
+        let pending = Stack<Selection list> ()
+        pending.Push selectionSet
+        let mutable found = false
+        while not found && pending.Count > 0 do
+            for selection in pending.Pop () do
+                if not found then
+                    match selection with
+                    | Field field ->
+                        found <- argumentsContains name field.Arguments || usedInDirectives field.Directives
+                        pending.Push field.SelectionSet
+                    | InlineFragment frag ->
+                        found <- usedInDirectives frag.Directives
+                        pending.Push frag.SelectionSet
+                    | FragmentSpread spread ->
+                        found <- usedInDirectives spread.Directives
+                        if searchedFragments.Add spread.Name then
+                            match fragments.TryGetValue spread.Name with
+                            | true, frag ->
+                                found <- found || usedInDirectives frag.Directives
+                                pending.Push frag.SelectionSet
+                            | false, _ -> ()
+        found
 
     let internal validateAllVariablesUsed (ctx : ValidationContext) =
         let fragments =
