@@ -246,6 +246,23 @@ module internal RequestBody =
         | :? ArgumentException ->
             Error "The 'map' field contains a string that is not valid Unicode text, such as an unpaired surrogate."
 
+    /// The character that the byte order mark of UTF-8 text, the bytes EF BB BF, decodes to
+    let private byteOrderMark = char 0xFEFF
+
+    /// <summary>
+    /// The text of a form field without the one byte order mark it may start with. The JSON serializer skips one mark at the
+    /// start of a UTF-8 stream, which is how this library read the field before, but rejects it at the start of a string.
+    /// </summary>
+    /// <remarks>
+    /// The reader of a URL-encoded body keeps the mark as the character U+FEFF at the start of a field value, such as in
+    /// <c>operations=%EF%BB%BF{...}</c>. The reader of a multipart part drops the first mark itself.
+    /// </remarks>
+    let private withoutByteOrderMark (text : string) =
+        if text.StartsWith byteOrderMark then
+            text.Substring 1
+        else
+            text
+
     /// Reads the GraphQL request JSON from the operations field of a form request, after checking its map field
     let readOperationsAsync (cancellationToken : CancellationToken) (request : HttpRequest) : Task<Result<string, IResult>> = taskResult {
         let! form = readFormAsync cancellationToken request
@@ -257,7 +274,7 @@ module internal RequestBody =
             | true, values when values.Count > 0 ->
                 match values[0] with
                 | null -> Error (invalidMultipart "The 'operations' field is empty.")
-                | operations -> Ok operations
+                | operations -> Ok (withoutByteOrderMark operations)
             | _ -> Error (invalidMultipart "A form request must carry the GraphQL request as JSON in its 'operations' field.")
 
         do!
@@ -265,7 +282,7 @@ module internal RequestBody =
             | true, values when values.Count > 0 ->
                 match values[0] with
                 | null -> Error (invalidMultipart "The 'map' field is empty.")
-                | map -> validateMap map |> Result.mapError invalidMultipart
+                | map -> validateMap (withoutByteOrderMark map) |> Result.mapError invalidMultipart
             | _ -> Ok ()
 
         return operations
