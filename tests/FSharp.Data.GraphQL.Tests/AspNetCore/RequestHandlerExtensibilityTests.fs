@@ -399,3 +399,40 @@ let ``GET whose extensions do not ask for a persisted query is still answered wi
     Assert.Equal (0, recorder.OperationCalls.Count)
     assertOkResponse outcome
 }
+
+/// A request body that counts the bytes read from it
+type private CountingStream (content : byte array) =
+    inherit MemoryStream (content)
+
+    let mutable bytesRead = 0L
+
+    member _.BytesRead = bytesRead
+
+    // Every other way of reading a derived MemoryStream comes down to this one
+    override _.Read (buffer : byte array, offset : int, count : int) : int =
+        let read = base.Read (buffer, offset, count)
+        bytesRead <- bytesRead + int64 read
+        read
+
+[<Fact>]
+let ``POST operation is deserialized from a single read of its body`` () : Task = task {
+    // A body larger than the buffer of the deserializer, with the extensions after the query
+    let padding = String ('x', 100_000)
+    let json =
+        $"""{{"query":%s{JsonSerializer.Serialize persistedQueryText},"extensions":{{"tracing":"%s{padding}"}}}}"""
+    use body = new CountingStream (Encoding.UTF8.GetBytes json)
+    let struct (handler, recorder, _, scope) =
+        createHandlerFor<RecordingHandler> (fun request ->
+            request.Method <- HttpMethods.Post
+            request.ContentType <- MediaTypeNames.Application.Json
+            request.Body <- body
+            request.ContentLength <- body.Length)
+    use _ = scope
+
+    let! outcome = handler.HandleAsync ()
+
+    let call = Assert.Single recorder.OperationCalls
+    Assert.Equal (persistedQueryText, call.Query)
+    Assert.Equal (body.Length, body.BytesRead)
+    assertOkResponse outcome
+}
