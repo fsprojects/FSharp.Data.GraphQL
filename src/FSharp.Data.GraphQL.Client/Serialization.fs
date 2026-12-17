@@ -13,6 +13,11 @@ open Microsoft.FSharp.Reflection
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Client.ReflectionPatterns
 
+/// Values keyed by names as the schema or the operation declares them, which are sent unchanged. GraphQL names are
+/// case-sensitive, so a name like <c>uRL</c> cannot be rebuilt from the name of a provided property.
+type internal DeclaredNameValues (values : (string * obj) seq) =
+    inherit Dictionary<string, obj> (dict values, StringComparer.Ordinal)
+
 // TODO: Remove and use FSharp.SystemTextJson
 module Serialization =
     let private makeOption t (value : obj) =
@@ -156,6 +161,12 @@ module Serialization =
     let private isoDateFormat = "yyyy-MM-dd"
     let private isoDateTimeFormat = "O"
 
+    /// The name a value of a dictionary is sent under
+    let internal getFieldName (values : IDictionary<string, obj>) (key : string) =
+        match values with
+        | :? DeclaredNameValues -> key
+        | _ -> JsonNamingPolicy.CamelCase.ConvertName key
+
     let rec toJsonValue (x : obj) : JsonValue =
         if isNull x
         then JsonValue.Null
@@ -177,7 +188,7 @@ module Serialization =
                 | :? Upload as u -> JsonValue.String u.Name
                 | :? IDictionary<string, obj> as items ->
                     items
-                    |> Seq.map (fun (KeyValue (k, v)) -> JsonNamingPolicy.CamelCase.ConvertName k, toJsonValue v)
+                    |> Seq.map (fun (KeyValue (k, v)) -> getFieldName items k, toJsonValue v)
                     |> Seq.toArray
                     |> JsonValue.Record
                 | EnumerableValue items ->

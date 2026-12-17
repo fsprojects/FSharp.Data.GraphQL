@@ -141,7 +141,12 @@ module internal Failures =
         failwith $"""Upload type "%s{uploadTypeName}" was found on the schema, but it is not a Scalar or InputObject type. Upload types can only be used if they are defined as scalar or input Object types."""
 
 module internal ProvidedRecord =
-    let ctor = typeof<RecordBase>.GetConstructors().[0]
+    // The constructor which also takes the names the properties have in the schema
+    let ctor =
+        typeof<RecordBase>.GetConstructor [| typeof<string>; typeof<RecordProperty seq>; typeof<string[]> |]
+
+    let private schemaNamesExpr (schemaNames : string list) =
+        Expr.NewArray (typeof<string>, schemaNames |> List.map (fun schemaName -> Expr.Value schemaName))
 
     let makeProvidedType(tdef : ProvidedRecordTypeDefinition, properties : RecordPropertyMetadata list, explicitOptionalParameters: bool) =
         let name = tdef.Name
@@ -184,7 +189,8 @@ module internal ProvidedRecord =
                     |> List.partition (fun (_, t) -> isOption t)
                 if explicitOptionalParameters then
                     let constructorProperties = requiredProperties @ optionalProperties
-                    let propertyNames = constructorProperties |> List.map (fst >> _.FirstCharUpper())
+                    let schemaNames = constructorProperties |> List.map fst
+                    let propertyNames = schemaNames |> List.map _.FirstCharUpper()
                     let constructorPropertyTypes = constructorProperties |> List.map snd
                     let invoker (args : Expr list) =
                         let properties =
@@ -199,7 +205,7 @@ module internal ProvidedRecord =
                                 (propertyNames, coercedArgs)
                                 ||> List.map2 (fun name value -> <@@ { RecordProperty.Name = name; Value = %%value } @@>)
                             Expr.NewArray(typeof<RecordProperty>, baseConstructorArgs)
-                        Expr.NewObject(ctor, [Expr.Value(name); properties])
+                        Expr.NewObject(ctor, [Expr.Value(name); properties; schemaNamesExpr schemaNames])
                     let constructorParams =
                         constructorProperties
                         |> List.map (fun (name, t) -> ProvidedParameter(name, t, ?optionalValue = if isOption t then Some null else None))
@@ -208,7 +214,8 @@ module internal ProvidedRecord =
                     List.combinations optionalProperties
                     |> List.map (fun (optionalProperties, nullValuedProperties) ->
                         let constructorProperties = requiredProperties @ optionalProperties
-                        let propertyNames = (constructorProperties @ nullValuedProperties) |> List.map (fst >> _.FirstCharUpper())
+                        let schemaNames = (constructorProperties @ nullValuedProperties) |> List.map fst
+                        let propertyNames = schemaNames |> List.map _.FirstCharUpper()
                         let constructorPropertyTypes = constructorProperties |> List.map snd
                         let nullValuedPropertyTypes = nullValuedProperties |> List.map snd
                         let invoker (args : Expr list) =
@@ -223,7 +230,7 @@ module internal ProvidedRecord =
                                     (propertyNames, (coercedArgs @ nullValuedArgs))
                                     ||> List.map2 (fun name value -> <@@ { RecordProperty.Name = name; Value = %%value } @@>)
                                 Expr.NewArray(typeof<RecordProperty>, baseConstructorArgs)
-                            Expr.NewObject(ctor, [Expr.Value(name); properties])
+                            Expr.NewObject(ctor, [Expr.Value(name); properties; schemaNamesExpr schemaNames])
                         let constructorParams =
                             constructorProperties
                             |> List.map (fun (name, t) ->

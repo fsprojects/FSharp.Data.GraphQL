@@ -4,6 +4,7 @@
 namespace FSharp.Data.GraphQL
 
 open System
+open System.Collections.Generic
 open System.ComponentModel
 open System.Globalization
 open System.Net.Http
@@ -116,7 +117,14 @@ type RecordProperty = {
 }
 
 /// The base type for all GraphQLProvider provided record types.
-type RecordBase (name : string, properties : RecordProperty seq) =
+type RecordBase
+    /// <summary>Creates a record which knows how the schema spells the names of its properties.</summary>
+    /// <param name="name">The name of the provided record type.</param>
+    /// <param name="properties">The properties of the record.</param>
+    /// <param name="schemaNames">The names of the properties in the schema, empty when they are unknown.</param>
+    [<EditorBrowsable(EditorBrowsableState.Never)>]
+    (name : string, properties : RecordProperty seq, schemaNames : string[])
+    =
     do
         if not (isNull properties) then
             let distinctCount =
@@ -132,6 +140,21 @@ type RecordBase (name : string, properties : RecordProperty seq) =
             properties |> Seq.sortBy _.Name |> Seq.toList
         else
             []
+
+    // Property names start with an upper case letter, which loses how the schema spells names such as uRL or ID
+    let schemaNamesByPropertyName =
+        if Array.isEmpty schemaNames then
+            ValueNone
+        else
+            schemaNames
+            |> Seq.map (fun schemaName -> schemaName.FirstCharUpper (), schemaName)
+            |> dict
+            |> ValueSome
+
+    /// Creates a record whose names in the schema are unknown, as those of the records of a response are.
+    new (name : string, properties : RecordProperty seq) = RecordBase (name, properties, [||])
+
+    member internal _.SchemaNamesByPropertyName = schemaNamesByPropertyName
 
     /// Gets the name of this provided record type.
     member _.GetName () = name
@@ -596,7 +619,20 @@ module VariableMapping =
         | null -> null
         | :? string -> value
         | :? EnumBase as v -> v.GetValue () |> box
-        | :? RecordBase as v -> v.ToDictionary () |> box
+        | :? RecordBase as v -> mapRecordValue v |> box
         | OptionValue v -> v |> Option.map mapVariableValue |> box
         | EnumerableValue v -> v |> Array.map mapVariableValue |> box
         | v -> v
+
+    // A record which knows its schema names is sent under them
+    and private mapRecordValue (record : RecordBase) : IDictionary<string, obj> =
+        match record.SchemaNamesByPropertyName with
+        | ValueNone -> record.ToDictionary ()
+        | ValueSome schemaNames ->
+            record.GetProperties ()
+            |> Seq.choose (fun p ->
+                match p.Value with
+                | null -> None
+                | value -> Some (schemaNames[p.Name], mapVariableValue value))
+            |> DeclaredNameValues
+            :> IDictionary<string, obj>

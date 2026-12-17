@@ -291,3 +291,5 @@
 * Added case-insensitive string comparison support to `ObjectListFilter`, including comparer-aware filter cases and GraphQL filter suffix handling
 * Improved Relay XML documentation comments
 * Changed query planning to throw `MalformedGQLQueryException` for invalid queries, `NotSupportedException` for unsupported type definition implementations and `InvalidOperationException` for internal planning errors instead of `System.Exception`, with messages naming the affected field, type and execution kind
+* Fixed the GraphQL client sending variables and input object fields under other names than the operation and the schema declare, such as `url` instead of `uRL`, including in the paths of the multipart upload map
+* Changed the GraphQL client to name the members of dictionaries and objects supplied as variable values with `JsonNamingPolicy.CamelCase`, so `URL` is sent as `url`

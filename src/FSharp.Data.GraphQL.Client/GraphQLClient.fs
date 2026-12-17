@@ -8,7 +8,6 @@ open System.Collections.Generic
 open System.Collections.Immutable
 open System.Net.Http
 open System.Text
-open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 
@@ -61,7 +60,7 @@ module GraphQLClient =
         let variables =
             match request.Variables with
             | null | [||] -> JsonValue.Null
-            | _ -> Map.ofArray request.Variables |> Serialization.toJsonValue
+            | _ -> Map.ofArray request.Variables |> Map.toSeq |> DeclaredNameValues |> Serialization.toJsonValue
         let operationName =
             match request.OperationName with
             | Some x -> JsonValue.String x
@@ -132,7 +131,7 @@ module GraphQLClient =
                 | :? IDictionary<string, obj> as x ->
                     x
                     |> Seq.collect (fun kvp ->
-                        tryMapFileVariable (name + "." + JsonNamingPolicy.CamelCase.ConvertName kvp.Key, kvp.Value)
+                        tryMapFileVariable (name + "." + Serialization.getFieldName x kvp.Key, kvp.Value)
                         |> Option.defaultValue [||])
                     |> Array.ofSeq
                     |> Some
@@ -153,6 +152,8 @@ module GraphQLClient =
                 | _ ->
                     request.Variables
                     |> Map.ofArray
+                    |> Map.toSeq
+                    |> DeclaredNameValues
                     |> Serialization.toJsonValue
             let operationName =
                 match request.OperationName with
