@@ -18,6 +18,14 @@ open FSharp.Data.GraphQL.Ast.Extensions
 open FSharp.Data.GraphQL.Types
 open FSharp.Data.GraphQL.Types.Patterns
 
+/// <summary>
+/// The number of lists and input objects that a default value may nest, the default nesting limit of
+/// <see cref="T:System.Text.Json.JsonSerializer"/>. A value that references itself has no end to it,
+/// and the stack overflow of printing it would terminate the process.
+/// </summary>
+[<Literal>]
+let private MaxDepth = 64
+
 /// Whether the text is a GraphQL name, /[_A-Za-z][_0-9A-Za-z]*/, which can name an input object field.
 let private isName (text : string) =
     let isNameStart character =
@@ -161,7 +169,14 @@ let private includedValue (fieldValue : objnull) : objnull voption =
             ValueSome value
 
 /// Appends a value of the input type as a GraphQL value, or returns false when the value has no literal.
-let rec private tryAppendValue (jsonOptions : JsonSerializerOptions) (builder : StringBuilder) (typeDef : TypeDef) (value : objnull) =
+/// The depth is the number of lists and input objects that hold the value.
+let rec private tryAppendValue
+    (jsonOptions : JsonSerializerOptions)
+    (builder : StringBuilder)
+    (depth : int)
+    (typeDef : TypeDef)
+    (value : objnull)
+    =
     // A nullable input holds an option, and so may an input object field that is not nullable,
     // when its constructor parameter is optional
     match Helpers.unwrap value with
@@ -170,25 +185,27 @@ let rec private tryAppendValue (jsonOptions : JsonSerializerOptions) (builder : 
         true
     | value ->
         match typeDef with
-        | Nullable innerDef -> tryAppendValue jsonOptions builder innerDef value
+        | Nullable innerDef -> tryAppendValue jsonOptions builder depth innerDef value
         | List itemDef ->
             match value with
             // A string is a sequence of characters, but it is a single list item
-            | :? string -> tryAppendValue jsonOptions builder itemDef value
+            | :? string -> tryAppendValue jsonOptions builder depth itemDef value
+            | :? IEnumerable when depth = MaxDepth -> false
             | :? IEnumerable as items ->
                 builder.Append ('[') |> ignore
                 let printed =
                     items
                     |> Seq.cast<obj>
-                    |> tryAppendSeparated builder (tryAppendValue jsonOptions builder itemDef)
+                    |> tryAppendSeparated builder (tryAppendValue jsonOptions builder (depth + 1) itemDef)
                 builder.Append (']') |> ignore
                 printed
             // Input coercion accepts a single item in place of a list
-            | _ -> tryAppendValue jsonOptions builder itemDef value
+            | _ -> tryAppendValue jsonOptions builder depth itemDef value
         | Enum enumDef ->
             match
                 enumDef.Options
-                |> Array.vtryFind (fun enumValue -> enumValue.Value = value)
+                // Matched the way execution serializes an enum value, which is not the structural equality of F#
+                |> Array.vtryFind (fun enumValue -> Object.Equals (enumValue.Value, value))
             with
             | ValueSome enumValue ->
                 builder.Append (enumValue.Name) |> ignore
@@ -208,7 +225,7 @@ let rec private tryAppendValue (jsonOptions : JsonSerializerOptions) (builder : 
                     tryFindFieldProperty objectType field.Name
                     |> ValueOption.map (fun property -> struct (field, property)))
             // The value of a field without a property is unknown
-            if fieldProperties.Length < objectDef.Fields.Length then
+            if depth = MaxDepth || fieldProperties.Length < objectDef.Fields.Length then
                 false
             else
                 builder.Append ('{') |> ignore
@@ -220,7 +237,7 @@ let rec private tryAppendValue (jsonOptions : JsonSerializerOptions) (builder : 
                         |> ValueOption.map (fun fieldValue -> struct (field, fieldValue)))
                     |> tryAppendSeparated builder (fun struct (field, fieldValue) ->
                         builder.Append(field.Name).Append(": ") |> ignore
-                        tryAppendValue jsonOptions builder field.TypeDef fieldValue)
+                        tryAppendValue jsonOptions builder (depth + 1) field.TypeDef fieldValue)
                 builder.Append ('}') |> ignore
                 printed
         // A custom input type, like the file upload, is printed the way it serializes to JSON
@@ -248,14 +265,15 @@ let rec private tryAppendValue (jsonOptions : JsonSerializerOptions) (builder : 
 /// <param name="value">The value to print.</param>
 /// <returns>
 /// The literal, or <see cref="ValueNone"/> when the value has none: an enum value that is not one of the enum values,
-/// a float that is not a number or is infinite, a value that its scalar cannot serialize, or an input object
-/// that has no property for one of its fields.
+/// a float that is not a number or is infinite, a value that its scalar cannot serialize, an input object
+/// that has no property for one of its fields, or a value that nests more than 64 lists and input objects,
+/// like one that references itself.
 /// </returns>
 let tryPrint (jsonOptions : JsonSerializerOptions) (typeDef : InputDef) (value : objnull) : string voption =
     let builder = StringBuilder ()
     let printed =
         try
-            tryAppendValue jsonOptions builder typeDef value
+            tryAppendValue jsonOptions builder 0 typeDef value
         with _ ->
             // An output coercion, a property getter or a JSON converter of a custom type has thrown
             false
