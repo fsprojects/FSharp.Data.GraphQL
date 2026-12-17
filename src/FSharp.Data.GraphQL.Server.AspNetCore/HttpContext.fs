@@ -5,6 +5,7 @@ open System
 open System.Collections.Generic
 open System.Collections.Immutable
 open System.IO
+open System.Net.Mime
 open System.Runtime.CompilerServices
 open System.Text.Json
 open System.Threading
@@ -275,7 +276,13 @@ module internal RequestBody =
                 match values[0] with
                 | null -> Error (invalidMultipart "The 'operations' field is empty.")
                 | operations -> Ok (withoutByteOrderMark operations)
-            | _ -> Error (invalidMultipart "A form request must carry the GraphQL request as JSON in its 'operations' field.")
+            | _ ->
+                Error (
+                    invalidMultipart (
+                        "A form request must carry the GraphQL request as JSON in its 'operations' field. "
+                        + $"A JSON body is sent with the Content-Type %s{MediaTypeNames.Application.Json}."
+                    )
+                )
 
         do!
             match form.TryGetValue MapField with
