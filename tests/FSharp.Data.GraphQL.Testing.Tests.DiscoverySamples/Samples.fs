@@ -56,6 +56,43 @@ type GenericTestsBase<'T> () =
 type ClosedGenericTests () =
     inherit GenericTestsBase<int> ()
 
+/// The TestContext property MSTest sets before each test.
+[<TestClass>]
+type TestContextTests () =
+
+    /// Public, with a getter.
+    member val TestContext : TestContext | null = null with get, set
+
+    /// Runs.
+    [<TestMethod>]
+    member _.``test with a TestContext`` () = ()
+
+/// A private TestContext property: internal in IL, so MSTest accepts it, although it never sets it.
+[<TestClass>]
+type PrivateTestContextTests () =
+
+    /// Private.
+    member val private TestContext : TestContext | null = null with get, set
+
+    /// Runs.
+    [<TestMethod>]
+    member _.``test with a private TestContext`` () = ()
+
+/// A base class without the TestClass attribute holding a static TestContext property.
+type StaticTestContextBase () =
+
+    /// MSTest checks only the properties a test class declares itself.
+    static member val TestContext : TestContext | null = null with get, set
+
+/// The test class inheriting the static property.
+[<TestClass>]
+type InheritedTestContextTests () =
+    inherit StaticTestContextBase ()
+
+    /// Runs.
+    [<TestMethod>]
+    member _.``test with an inherited static TestContext`` () = ()
+
 /// A public module holding a test class: MSTest discovers nested public classes.
 module NestedTests =
 
@@ -149,6 +186,39 @@ type NonPublicTestMethodTests () =
     /// Internal.
     [<TestMethod>]
     member internal _.``internal test`` () = ()
+
+/// A static TestContext property (UTA031).
+[<TestClass>]
+type StaticTestContextTests () =
+
+    /// Static.
+    static member val TestContext : TestContext | null = null with get, set
+
+    /// Never runs: discovery fails.
+    [<TestMethod>]
+    member _.``test with a static TestContext`` () = ()
+
+/// A TestContext property without a getter (UTA031).
+[<TestClass>]
+type SetOnlyTestContextTests () =
+
+    /// Set only.
+    member _.TestContext
+        with set (_ : TestContext) = ()
+
+/// An abstract TestContext property (UTA031): MSTest checks abstract test classes too.
+[<TestClass; AbstractClass>]
+type AbstractTestContextTests () =
+
+    /// Abstract.
+    abstract TestContext : TestContext | null with get, set
+
+/// A module marked with the TestClass attribute holding a TestContext value, which compiles to a static property (UTA031).
+[<TestClass>]
+module ModuleTestContext =
+
+    /// Static.
+    let mutable TestContext : TestContext | null = null
 
 /// A test class that is not public (UTA001).
 [<TestClass>]

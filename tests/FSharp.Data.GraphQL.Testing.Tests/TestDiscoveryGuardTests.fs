@@ -26,14 +26,18 @@ type TestDiscoveryGuardTests () =
     [<TestMethod>]
     member _.``The guard reports exactly the broken samples`` () =
         let expected = [
+            struct ("AbstractTestContextTests.TestContext", DiscoveryProblemKind.InvalidTestContextProperty)
             struct ("AbstractTests.test in an abstract class nothing derives from", DiscoveryProblemKind.AbstractTestClass)
             struct ("GenericTests`1", DiscoveryProblemKind.GenericTestClass)
             struct ("MissingTestClassTests.test without TestClass", DiscoveryProblemKind.MissingTestClass)
             struct ("ModuleLevelTests.module-level test", DiscoveryProblemKind.ModuleLevelTestMethod)
             struct ("ModuleLevelTests.module-level test with a derived attribute", DiscoveryProblemKind.ModuleLevelTestMethod)
             struct ("ModuleMarkedTestClass.module-level test in a module marked TestClass", DiscoveryProblemKind.ModuleLevelTestMethod)
+            struct ("ModuleTestContext.TestContext", DiscoveryProblemKind.InvalidTestContextProperty)
             struct ("NonPublicTestMethodTests.internal test", DiscoveryProblemKind.NonPublicTestMethod)
             struct ("NonPublicTests", DiscoveryProblemKind.NonPublicTestClass)
+            struct ("SetOnlyTestContextTests.TestContext", DiscoveryProblemKind.InvalidTestContextProperty)
+            struct ("StaticTestContextTests.TestContext", DiscoveryProblemKind.InvalidTestContextProperty)
             struct ("StaticTestMethodTests.static test", DiscoveryProblemKind.StaticTestMethod)
             struct ("StructTests", DiscoveryProblemKind.ValueTypeTestClass)
             struct ("UnsupportedReturnTypeTests.returns Async", DiscoveryProblemKind.UnsupportedReturnType)
@@ -77,6 +81,19 @@ type TestDiscoveryGuardTests () =
         Assert.DoesNotContain (": Task = task {", problem.Message, StringComparison.Ordinal, "A synchronous test needs no Task annotation")
 
     [<TestMethod>]
+    member _.``A TestContext property MSTest rejects is reported with the property and the fix`` () =
+        let problem =
+            problemOf (TestDiscoveryGuard.FindProblems samplesAssembly) "StaticTestContextTests.TestContext"
+        Assert.AreEqual ("TestContext", problem.Member.Name, "The problem must point at the property")
+        Assert.Contains ("UTA031", problem.Message, StringComparison.Ordinal, "The message must name the MSTest error")
+        Assert.Contains (
+            "member val TestContext : TestContext | null = null with get, set",
+            problem.Message,
+            StringComparison.Ordinal,
+            "The message must name the fix"
+        )
+
+    [<TestMethod>]
     member _.``A test method in a class without TestClass is reported with the class`` () =
         let problem =
             problemOf (TestDiscoveryGuard.FindProblems samplesAssembly) "MissingTestClassTests.test without TestClass"
@@ -110,6 +127,10 @@ type TestDiscoveryGuardTests () =
                 typedefof<GenericTestsBase<_>>
                 typeof<ClosedGenericTests>
                 typeof<NestedTests.Nested>
+                typeof<TestContextTests>
+                typeof<PrivateTestContextTests>
+                typeof<StaticTestContextBase>
+                typeof<InheritedTestContextTests>
             ],
             "The guard must accept every test MSTest runs"
         )
@@ -119,7 +140,7 @@ type TestDiscoveryGuardTests () =
         let message =
             failureOf (fun () -> TestDiscoveryGuard.AssertNoProblems (samplesAssembly, "The samples are broken on purpose"))
         Assert.Contains (
-            "TestDiscoveryGuard found 13 test(s) in FSharp.Data.GraphQL.Testing.Tests.DiscoverySamples that MSTest skips or rejects.",
+            "TestDiscoveryGuard found 17 problem(s) in FSharp.Data.GraphQL.Testing.Tests.DiscoverySamples that make MSTest skip or reject tests.",
             message,
             StringComparison.Ordinal,
             "The failure must count the problems and name the assembly"
