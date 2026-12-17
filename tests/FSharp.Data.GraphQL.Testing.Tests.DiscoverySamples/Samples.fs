@@ -56,6 +56,25 @@ type GenericTestsBase<'T> () =
 type ClosedGenericTests () =
     inherit GenericTestsBase<int> ()
 
+/// A generic abstract base whose test returns its type parameter, which each test class closing the base fixes.
+[<AbstractClass>]
+type GenericReturnTestsBase<'T> () =
+
+    /// What the test returns.
+    abstract Create : unit -> 'T
+
+    /// Returns the type argument, so it is a test of the classes closing the base with Task or ValueTask only.
+    [<TestMethod>]
+    member this.``returns the type argument`` () : 'T = this.Create ()
+
+/// The test class closing the generic base with Task: its inherited test returns Task, which MSTest runs.
+[<TestClass>]
+type TaskReturnTests () =
+    inherit GenericReturnTestsBase<Task> ()
+
+    /// A Task that is complete.
+    override _.Create () = Task.CompletedTask
+
 /// The TestContext property MSTest sets before each test.
 [<TestClass>]
 type TestContextTests () =
@@ -170,6 +189,14 @@ type UnsupportedReturnTypeTests () =
     /// Returns int.
     [<TestMethod>]
     member _.``returns int`` () = 42
+
+/// The test class closing the generic base with int: its inherited test returns int (UTA007).
+[<TestClass>]
+type IntReturnTests () =
+    inherit GenericReturnTestsBase<int> ()
+
+    /// An int.
+    override _.Create () = 42
 
 /// A static test method (UTA007).
 [<TestClass>]

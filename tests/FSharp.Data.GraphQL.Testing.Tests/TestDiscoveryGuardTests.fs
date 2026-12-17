@@ -28,6 +28,7 @@ type TestDiscoveryGuardTests () =
         let expected = [
             struct ("AbstractTestContextTests.TestContext", DiscoveryProblemKind.InvalidTestContextProperty)
             struct ("AbstractTests.test in an abstract class nothing derives from", DiscoveryProblemKind.AbstractTestClass)
+            struct ("GenericReturnTestsBase`1.returns the type argument", DiscoveryProblemKind.UnsupportedReturnType)
             struct ("GenericTests`1", DiscoveryProblemKind.GenericTestClass)
             struct ("MissingTestClassTests.test without TestClass", DiscoveryProblemKind.MissingTestClass)
             struct ("ModuleLevelTests.module-level test", DiscoveryProblemKind.ModuleLevelTestMethod)
@@ -135,6 +136,45 @@ type TestDiscoveryGuardTests () =
         Assert.AreEqual (DiscoveryProblemKind.MissingTestClass, problem.Kind, "The base itself has no TestClass attribute")
 
     [<TestMethod>]
+    member _.``A test returning a type parameter is judged by the closure a test class derives from`` () =
+        Assert.IsEmpty (
+            TestDiscoveryGuard.FindProblems [ typedefof<GenericReturnTestsBase<_>>; typeof<TaskReturnTests> ],
+            "A test returning a type parameter that the test class closes with Task is a test MSTest runs"
+        )
+        let problem =
+            Assert.ContainsSingle (
+                TestDiscoveryGuard.FindProblems [
+                    typedefof<GenericReturnTestsBase<_>>
+                    typeof<TaskReturnTests>
+                    typeof<IntReturnTests>
+                ],
+                "The closure with int must be reported once, although another closure of the base is run"
+            )
+        Assert.AreEqual (
+            DiscoveryProblemKind.UnsupportedReturnType,
+            problem.Kind,
+            "What the closure makes of the return type is what MSTest rejects"
+        )
+        Assert.Contains (
+            "returns Int32 in GenericReturnTestsBase<Int32>",
+            problem.Message,
+            StringComparison.Ordinal,
+            "The message must name the return type of the closure and the closure"
+        )
+        Assert.Contains (
+            "Close the type parameter it returns with Task or ValueTask",
+            problem.Message,
+            StringComparison.Ordinal,
+            "The message must name the fix of a return type that is a type parameter"
+        )
+        let orphan =
+            Assert.ContainsSingle (
+                TestDiscoveryGuard.FindProblems [ typedefof<GenericReturnTestsBase<_>> ],
+                "A generic base no test class derives from has no return type to check, so only its missing test class is reported"
+            )
+        Assert.AreEqual (DiscoveryProblemKind.MissingTestClass, orphan.Kind, "The base itself has no TestClass attribute")
+
+    [<TestMethod>]
     member _.``Valid tests produce no problems`` () =
         Assert.IsEmpty (
             TestDiscoveryGuard.FindProblems [
@@ -143,6 +183,8 @@ type TestDiscoveryGuardTests () =
                 typeof<InheritedTests>
                 typedefof<GenericTestsBase<_>>
                 typeof<ClosedGenericTests>
+                typedefof<GenericReturnTestsBase<_>>
+                typeof<TaskReturnTests>
                 typeof<NestedTests.Nested>
                 typeof<TestContextTests>
                 typeof<PrivateTestContextTests>
@@ -157,7 +199,7 @@ type TestDiscoveryGuardTests () =
         let message =
             failureOf (fun () -> TestDiscoveryGuard.AssertNoProblems (samplesAssembly, "The samples are broken on purpose"))
         Assert.Contains (
-            "TestDiscoveryGuard found 17 problem(s) in FSharp.Data.GraphQL.Testing.Tests.DiscoverySamples that make MSTest skip or reject tests.",
+            "TestDiscoveryGuard found 18 problem(s) in FSharp.Data.GraphQL.Testing.Tests.DiscoverySamples that make MSTest skip or reject tests.",
             message,
             StringComparison.Ordinal,
             "The failure must count the problems and name the assembly"
