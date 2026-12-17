@@ -159,12 +159,12 @@ module internal ReflectionHelper =
         else ty
 
     /// <summary>
-    /// The type of the items of a collection type: the element type of an array, or the type argument
+    /// The type of the items of a collection type: the element type of a vector, or the type argument
     /// of the <see cref="T:System.Collections.Generic.IEnumerable`1"/> it is or implements.
-    /// A string is a sequence of characters, but not a collection a GraphQL list builds.
+    /// Neither a string, which is a sequence of characters, nor a rectangular array is a collection a GraphQL list builds.
     /// </summary>
     let tryGetItemType (collectionType : Type) : Type voption =
-        if collectionType.IsArray then
+        if collectionType.IsSZArray then
             ValueSome (collectionType.GetElementType ())
         elif Type.(=) (collectionType, typeof<string>) then
             ValueNone
@@ -280,7 +280,7 @@ module internal ReflectionHelper =
     /// Creates the function that builds a collection of the type from the coerced items of a GraphQL list.
     /// </summary>
     /// <remarks>
-    /// It supports, in this order: arrays; the types an F# list is assignable to, such as
+    /// It supports, in this order: vectors; the types an F# list is assignable to, such as
     /// <see cref="T:System.Collections.Generic.IReadOnlyList`1"/>, which get an F# list; types with a collection builder,
     /// such as the immutable collections and their interfaces; interfaces that
     /// <see cref="T:System.Collections.Generic.List`1"/>, <see cref="T:System.Collections.Generic.HashSet`1"/>
@@ -295,7 +295,8 @@ module internal ReflectionHelper =
         | ValueNone -> ValueNone
         | ValueSome itemType ->
             let toArray (values : obj list) = ReflectionHelper.arrayOfList itemType values
-            if collectionType.IsArray then
+            // The array that it builds is a vector, so a rectangular array or an array with another lower bound is not built
+            if collectionType.IsSZArray then
                 ValueSome toArray
             elif collectionType.IsAssignableFrom (typedefof<_ list>.MakeGenericType itemType) then
                 let cons, nil = ReflectionHelper.listOfType itemType

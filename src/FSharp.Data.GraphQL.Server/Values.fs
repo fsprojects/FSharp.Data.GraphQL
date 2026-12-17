@@ -9,6 +9,7 @@ open System.Collections.Generic
 open System.Collections.Immutable
 open System.Diagnostics
 open System.Linq
+open System.Reflection
 open System.Text.Json
 open FsToolkit.ErrorHandling
 
@@ -79,6 +80,63 @@ let private createListCollection (listType : Type) (itemType : Type) : obj list 
         let cons, nil = ReflectionHelper.listOfType itemType
         fun items -> List.foldBack cons items nil
 
+/// Builds a collection, and returns the reason it cannot be built instead of throwing when the collection type refuses
+/// the items, as a dictionary does a repeated key. Reflection reports the failure of a constructor, a builder or
+/// an Add method as a TargetInvocationException, which says nothing of what has failed.
+let private tryBuild (build : 'Input -> obj) (input : 'Input) : Result<obj, string> =
+    try
+        Ok (build input)
+    with :? TargetInvocationException as error ->
+        Error (
+            match error.InnerException with
+            | null -> error.Message
+            | inner -> inner.Message
+        )
+
+/// The message about a list whose collection type refuses its items, with the reason the type gives.
+let private describeCollectionFailure (reason : string) = $"The items of the list cannot be collected: %s{reason}"
+
+/// Creates the error of a list whose collection type refuses its items.
+let private createCollectionError
+    (inputSource : InputSource)
+    (path : FieldPath)
+    (fieldErrorDetails : ObjectFieldErrorDetails voption)
+    (reason : string)
+    : IGQLError list =
+    [
+        {
+            CoercionError.InputSource = inputSource
+            CoercionError.Message = describeCollectionFailure reason
+            CoercionError.ErrorKind = InputCoercion
+            CoercionError.Path = path
+            CoercionError.FieldErrorDetails = fieldErrorDetails
+        }
+        :> IGQLError
+    ]
+
+/// Creates the function that copies a collection into the collection type, and the collections it holds
+/// into the collection types of their own, down to the innermost one.
+let rec private tryCreateCollectionCopier (collectionType : Type) : (obj -> obj) voption =
+    ReflectionHelper.tryCreateCollectionFactory collectionType
+    |> ValueOption.map (fun create ->
+        let copyItem =
+            match ReflectionHelper.tryGetItemType collectionType with
+            | ValueSome itemType -> createItemCopier itemType
+            | ValueNone -> id
+        fun value ->
+            match value with
+            | null -> null
+            | value when collectionType.IsInstanceOfType value -> value
+            | :? System.Collections.IEnumerable as items -> items |> Seq.cast<obj> |> Seq.map copyItem |> Seq.toList |> create
+            | value -> value)
+
+/// Creates the function that prepares an item of a list that a variable holds for the list it is passed to. The variable
+/// coerces every list it nests to an F# list, and wraps a missing item of a nullable list into an option.
+and private createItemCopier (itemType : Type) : obj -> obj =
+    match tryCreateCollectionCopier (ReflectionHelper.unwrapOptions itemType) with
+    | ValueSome copy -> fun item -> normalizeOptional itemType (copy (Helpers.unwrap item))
+    | ValueNone -> normalizeOptional itemType
+
 /// Creates the function that copies the collection a GraphQL list field builds into the collection type
 /// of the constructor parameter that the field is bound to, when the parameter has another collection type.
 let private createCollectionConverter (fieldType : Type) (parameterType : Type) : obj -> obj =
@@ -96,7 +154,8 @@ let private createCollectionConverter (fieldType : Type) (parameterType : Type) 
         | ValueNone -> id
         | ValueSome create ->
             fun value ->
-                match value with
+                // The default value of a nullable list is an option, which the parameter gets wrapped again afterwards
+                match Helpers.unwrap value with
                 | null -> null
                 | value when targetType.IsInstanceOfType value -> value
                 | :? System.Collections.IEnumerable as items -> create (items |> Seq.cast<obj> |> Seq.toList)
@@ -244,6 +303,16 @@ let rec internal compileByType
                 |> Result.mapError (fun errs -> errs |> List.map mapFieldError)
             | _ -> result
 
+        // The collection type of the parameter may refuse the items of the list that the field has built
+        let convertFieldCollection inputSource path objDef (fieldDef : InputFieldDef) convertCollection value =
+            tryBuild convertCollection value
+            |> Result.mapError (
+                createCollectionError
+                    inputSource
+                    ((box fieldDef.Name) :: path)
+                    (ValueSome { ObjectDef = objDef; FieldDef = ValueSome fieldDef })
+            )
+
         let mapInputObjectError inputSource inputObjectPath objectType (err : IGQLError) : IGQLError = {
             InputSource = inputSource
             InnerError = err
@@ -270,6 +339,7 @@ let rec internal compileByType
                                 let! value =
                                     field.ExecuteInput getInputContext prop variables
                                     |> attachErrorExtensionsIfScalar inputSource inputObjectPath originalInputDef field
+                                let! value = convertFieldCollection inputSource inputObjectPath originalInputDef field convertCollection value
                                 if field.IsSkippable then
                                     let innerType = param.ParameterType.GenericTypeArguments[0]
                                     if
@@ -281,9 +351,9 @@ let rec internal compileByType
                                         return Activator.CreateInstance param.ParameterType
                                     else
                                         let ``include``, _ = ReflectionHelper.ofSkippable param.ParameterType
-                                        return normalizeOptional innerType (convertCollection value) |> ``include``
+                                        return normalizeOptional innerType value |> ``include``
                                 else
-                                    return normalizeOptional param.ParameterType (convertCollection value)
+                                    return normalizeOptional param.ParameterType value
                           }
                         | ValueNone -> Ok <| wrapOptionalNone param.ParameterType typeof<obj>)
                     |> Seq.toList
@@ -315,6 +385,7 @@ let rec internal compileByType
                                         field.ExecuteInput getInputContext (VariableName field.Name) objectFields
                                         // TODO: Take into account variable name
                                         |> attachErrorExtensionsIfScalar inputSource inputObjectPath originalInputDef field
+                                    let! value = convertFieldCollection inputSource inputObjectPath originalInputDef field convertCollection value
                                     if field.IsSkippable then
                                         let innerType = param.ParameterType.GenericTypeArguments[0]
                                         if not (ReflectionHelper.isTypeOptional innerType) &&
@@ -322,11 +393,11 @@ let rec internal compileByType
                                         then
                                             return Activator.CreateInstance param.ParameterType
                                         else
-                                            let normalizedValue = normalizeOptional innerType (convertCollection value)
+                                            let normalizedValue = normalizeOptional innerType value
                                             let ``include``, _ = ReflectionHelper.ofSkippable param.ParameterType
                                             return ``include`` normalizedValue
                                     else
-                                        return normalizeOptional param.ParameterType (convertCollection value)
+                                        return normalizeOptional param.ParameterType value
                                 | ValueNone -> return wrapOptionalNone param.ParameterType typeof<obj>
                             })
                             |> Seq.toList
@@ -370,6 +441,11 @@ let rec internal compileByType
         | _ -> ()
 
         let createCollection = createListCollection inputDef.Type innerDef.Type
+        let copyItem = createItemCopier innerDef.Type
+        let copyItems (items : System.Collections.IEnumerable) : obj =
+            items |> Seq.cast<obj> |> Seq.map copyItem |> Seq.toList |> createCollection
+        // The collection type of the list may refuse its items
+        let reportCollectionError = createCollectionError inputSource inputObjectPath ValueNone
         // TODO: Improve creation of inner
         let inner index = compileByType ((box index) :: inputObjectPath) inputSource (innerDef, innerDef) getInputContext
 
@@ -386,20 +462,14 @@ let rec internal compileByType
                     |> Seq.map (normalizeOptional innerDef.Type)
                     |> Seq.toList
 
-                return createCollection mappedValues
+                return! tryBuild createCollection mappedValues |> Result.mapError reportCollectionError
               }
             | VariableName variableName ->
                 // The variable is coerced by its own type, so its list gets the collection type of this one
                 match variables[variableName] with
                 | null -> Ok null
                 | value when inputDef.Type.IsInstanceOfType value -> Ok value
-                | :? System.Collections.IEnumerable as items ->
-                    items
-                    |> Seq.cast<obj>
-                    |> Seq.map (normalizeOptional innerDef.Type)
-                    |> Seq.toList
-                    |> createCollection
-                    |> Ok
+                | :? System.Collections.IEnumerable as items -> tryBuild copyItems items |> Result.mapError reportCollectionError
                 | value -> Ok value
             | _ -> result {
                 // try to construct a list from single element
@@ -408,7 +478,9 @@ let rec internal compileByType
                 if single = null then
                     return null
                 else
-                    return createCollection [ single ]
+                    return!
+                        tryBuild createCollection [ normalizeOptional innerDef.Type single ]
+                        |> Result.mapError reportCollectionError
               }
 
     | Nullable (Input innerDef) ->
@@ -612,7 +684,10 @@ let rec internal coerceVariableValue (ctx : CoerceVariableContext, inputContext 
                             return [ single ]
                     }
 
-            return createCollection items
+            // The collection type of the variable, which an input object field gives it, may refuse its items
+            match tryBuild createCollection items with
+            | Ok collection -> return collection
+            | Error reason -> return! createVariableCoercionError (describeCollectionFailure reason)
           }
     | InputObject objDef ->
         coerceVariableInputObject ({
