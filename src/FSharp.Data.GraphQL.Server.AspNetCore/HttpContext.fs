@@ -102,6 +102,13 @@ module internal RequestBody =
         problem request ex.StatusCode title (quote ex.Message)
 
     /// <summary>
+    /// The message of the exception the multipart reader throws when the rest of a delimiter line is longer than the 100
+    /// characters it allows there
+    /// </summary>
+    [<Literal>]
+    let private DelimiterLineTooLongMessage = "Line length limit 100 exceeded."
+
+    /// <summary>
     /// The beginnings of the messages with which the form reader reports a body over a size limit of
     /// <see cref="Microsoft.AspNetCore.Http.Features.FormOptions"/>; each goes on with the limit and ends with
     /// <c>" exceeded."</c>.
@@ -112,17 +119,23 @@ module internal RequestBody =
     /// body with, so only the message tells them apart. ASP.NET Core does not localize these messages.
     /// </para>
     /// <para>
+    /// <c>Line length limit</c> is how the multipart reader reports a part header line over what is left of
+    /// <see cref="Microsoft.AspNetCore.Http.Features.FormOptions.MultipartHeadersLengthLimit"/> when that is less than it
+    /// buffers at a time. It reports a delimiter line followed by too much other text the same way, which is about a
+    /// malformed request, so the message with the limit of that line is excluded.
+    /// </para>
+    /// <para>
     /// Only the limits on the size of the body are listed. The other limit messages are about a malformed request:
-    /// <c>Multipart boundary length limit</c> is on a parameter of the <c>Content-Type</c> header, <c>Line length limit</c>
-    /// is also reported for a delimiter line followed by other text, and <c>Multipart header length limit</c> for a body
-    /// that does not start with its boundary. The messages that quote the body, such as the one of a malformed part
-    /// header, never start with one of these.
+    /// <c>Multipart boundary length limit</c> is on a parameter of the <c>Content-Type</c> header, and
+    /// <c>Multipart header length limit</c> is for a body that does not start with its boundary. The messages that quote
+    /// the body, such as the one of a malformed part header, never start with one of these.
     /// </para>
     /// </remarks>
     let private sizeLimitMessagePrefixes = [|
         "Multipart body length limit "
         "Multipart headers length limit "
         "Multipart headers count limit "
+        "Line length limit "
         "Form value count limit "
         "Form key length limit "
         "Form value length limit "
@@ -133,6 +146,7 @@ module internal RequestBody =
     let private isFormSizeLimitExceeded (ex : InvalidDataException) =
         let message = ex.Message
         message.EndsWith (" exceeded.", StringComparison.Ordinal)
+        && not (String.Equals (message, DelimiterLineTooLongMessage, StringComparison.Ordinal))
         && sizeLimitMessagePrefixes
            |> Array.exists (fun prefix -> message.StartsWith (prefix, StringComparison.Ordinal))
 

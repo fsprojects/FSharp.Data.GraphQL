@@ -8,6 +8,7 @@ open System.Text.Json
 open System.Threading.Tasks
 open Microsoft.AspNetCore.Http
 open Microsoft.AspNetCore.Http.Features
+open Microsoft.AspNetCore.WebUtilities
 open Microsoft.Net.Http.Headers
 open Xunit
 
@@ -174,6 +175,11 @@ let private assertProblem (expectedStatus : int) (expectedTitle : string) (respo
     if status <> expectedStatus then
         fail $"Expected the problem status %d{expectedStatus}, but it is %d{status} in:\n%s{response.Body}"
 
+/// The detail of a problem details response
+let private problemDetail (response : WrittenResponse) : string =
+    use document = JsonDocument.Parse response.Body
+    document.RootElement.GetProperty("detail").GetString () |> nonNull
+
 let private assertDoesNotEcho (text : string) (response : WrittenResponse) =
     if response.Body.Contains (text, StringComparison.Ordinal) then
         fail $"Expected the response not to repeat '%s{text}' from the request body, but it does:\n%s{response.Body}"
@@ -197,6 +203,7 @@ let ``Multipart request without an operations part is answered with 400`` () : T
 
     response
     |> assertProblem StatusCodes.Status400BadRequest RequestBody.InvalidMultipartTitle
+    Assert.Contains ($"'%s{RequestBody.OperationsField}'", problemDetail response, StringComparison.Ordinal)
     response |> assertDoesNotEcho Marker
 }
 
@@ -330,6 +337,34 @@ let ``Multipart request with text after a delimiter on its line is answered with
     |> assertProblem StatusCodes.Status400BadRequest RequestBody.UnreadableBodyTitle
 }
 
+// One header line over the limit, or lines within it that are over it together. The form reader reports them as headers
+// over their length limit, or, when what is left of the limit is smaller than its buffer, as a line over a length limit
+[<Theory>]
+[<InlineData(200, 1)>]
+[<InlineData(200, 3)>]
+[<InlineData(MultipartReader.DefaultHeadersLengthLimit, 1)>]
+[<InlineData(MultipartReader.DefaultHeadersLengthLimit, 8)>]
+let ``Multipart request with part headers over the form headers length limit is answered with 413``
+    (headersLengthLimit : int, lineCount : int)
+    : Task =
+    task {
+        let headerValue = String ('x', headersLengthLimit / lineCount)
+        let headers = String.Concat (seq { for line in 1..lineCount -> $"X-Long-%i{line}: %s{headerValue}\r\n" })
+        let body =
+            multipartBody [
+                formPart RequestBody.OperationsField ValidOperations
+                $"--%s{Boundary}\r\n%s{headers}\r\ncontent\r\n"
+            ]
+
+        let! response =
+            postAsync MultipartContentType (bodyStream body) (fun ctx ->
+                (ctx :?> DefaultHttpContext).FormOptions <- FormOptions (MultipartHeadersLengthLimit = headersLengthLimit))
+
+        response
+        |> assertProblem StatusCodes.Status413PayloadTooLarge RequestBody.BodyTooLargeTitle
+        response |> assertDoesNotEcho headerValue
+    }
+
 [<Fact>]
 let ``Multipart request with a malformed part header reading like a limit message is answered with 400`` () : Task = task {
     // The form reader quotes a malformed header line, so text of the client must not decide the status code
@@ -421,7 +456,10 @@ let ``Multipart request with a malformed part header quotes at most a short exce
     response
     |> assertProblem StatusCodes.Status400BadRequest RequestBody.UnreadableBodyTitle
     response |> assertDoesNotEcho longHeaderLine
-    Assert.Contains (Marker, response.Body, StringComparison.Ordinal)
+    let detail = problemDetail response
+    Assert.Contains (Marker, detail, StringComparison.Ordinal)
+    // The excerpt, followed by the ellipsis that marks it as cut
+    Assert.InRange (detail.Length, Marker.Length, RequestBody.MaxQuotedReasonLength + "...".Length)
 }
 
 [<Theory>]
