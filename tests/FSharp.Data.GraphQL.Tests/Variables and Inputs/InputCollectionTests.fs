@@ -6,11 +6,13 @@ open System.Collections.Generic
 open System.Collections.Immutable
 open System.Collections.ObjectModel
 open System.Text.Json
+open System.Text.Json.Serialization
 open Xunit
 
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Parser
 open FSharp.Data.GraphQL.Types
+open ErrorHelpers
 
 /// A collection that only a collection initializer builds
 type Bag () =
@@ -51,6 +53,14 @@ type Collections = {
     Immutable : ImmutableArray<int>
     Optional : ResizeArray<int> option
 }
+
+/// Its only list is optional and has a default that is an option too
+type Defaulted = { Items : ResizeArray<int> option }
+
+/// Its list has the dictionary type of the parameter itself
+type DeclaredDictionaries = { Entries : SortedDictionary<int, string> }
+
+type Grid = { Cells : int[,] }
 
 /// Describes a collection as the name of its type and its items
 let private describe (collection : IEnumerable) =
@@ -259,6 +269,12 @@ let private dictionariesType =
         ]
     )
 
+let private declaredDictionariesType =
+    Define.InputObject<DeclaredDictionaries>(
+        "DeclaredDictionaries",
+        [ Define.Input ("entries", (ListOf entryType : InputDef<SortedDictionary<int, string>>)) ]
+    )
+
 // Lazy so that a dictionary type that cannot be built fails only the tests of dictionaries
 let private dictionarySchema =
     lazy
@@ -281,6 +297,13 @@ let private dictionarySchema =
                         fun ctx _ ->
                             let input = ctx.Arg<Dictionaries> "input"
                             String.Join (" | ", [ describe input.Immutable; describe input.Sorted; describe input.ReadOnly ])
+                    )
+                    Define.Field (
+                        "declaredDictionaries",
+                        StringType,
+                        "",
+                        [ Define.Input ("input", declaredDictionariesType) ],
+                        fun ctx _ -> describe (ctx.Arg<DeclaredDictionaries> "input").Entries
                     )
                 ]
             )
@@ -353,6 +376,102 @@ let ``Input object fields must be copied into the dictionary types of their para
                 ]
         )
 
+/// Two entries that repeat the key, which no dictionary can hold
+let private repeatedEntries = """[{ key: 1, value: "a" }, { key: 1, value: "b" }]"""
+
+let private dictionaryFields =
+    [
+        "immutableDictionary"
+        "immutableSortedDictionary"
+        "iImmutableDictionary"
+        "sortedDictionary"
+        "sortedList"
+        "iDictionary"
+        "iReadOnlyDictionary"
+    ]
+
+/// Ensures that an error reports a list that its collection type refused, with the reason the type gives
+let private ensureCollectionError (path : FieldPath) (error : GQLProblemDetails) =
+    Assert.StartsWith ("The items of the list cannot be collected: ", error.Message)
+    // The dictionary types word the reason differently, but all of them name the key
+    Assert.Contains ("same key", error.Message)
+    match error.Extensions with
+    | Skip -> fail "Expected extensions to be present"
+    | Include extensions ->
+        equals InputCoercion (unbox extensions[CustomErrorFields.Kind])
+        if not path.IsEmpty then
+            equals path (unbox extensions[CustomErrorFields.Path])
+
+/// Ensures that an error reports a refused list, and names the argument or the variable that it is about
+let private ensureCollectionErrorFrom (errorSource : ErrorSource) (path : FieldPath) (error : GQLProblemDetails) =
+    ensureCollectionError path error
+    match error.Extensions with
+    | Skip -> fail "Expected extensions to be present"
+    | Include extensions ->
+        match errorSource with
+        | Variable name -> equals name (unbox extensions[CustomErrorFields.VariableName])
+        | Argument name -> equals name (unbox extensions[CustomErrorFields.ArgumentName])
+
+/// Ensures that an error names the input object and the type of the field it is about
+let private ensureFieldDetails (objectType : string) (fieldType : string) (error : GQLProblemDetails) =
+    match error.Extensions with
+    | Skip -> fail "Expected extensions to be present"
+    | Include extensions ->
+        equals objectType (unbox extensions[CustomErrorFields.ObjectType])
+        equals fieldType (unbox extensions[CustomErrorFields.FieldType])
+
+[<Fact>]
+let ``Repeated key of a literal list of entries must be reported with the argument`` () =
+    for field in dictionaryFields do
+        let query = $"{{ %s{field}(entries: %s{repeatedEntries}) }}"
+        ensureRequestError (executeOn dictionarySchema.Value query "{}")
+        <| fun errors -> Assert.Single errors |> ensureCollectionErrorFrom (Argument "entries") []
+
+[<Fact>]
+let ``Repeated key of a variable list of entries must be reported with the argument`` () =
+    let variables = """{ "entries": [{ "key": 1, "value": "a" }, { "key": 1, "value": "b" }] }"""
+    for field in dictionaryFields do
+        let query = $"query Dictionaries($entries: [Entry!]!) {{ %s{field}(entries: $entries) }}"
+        ensureRequestError (executeOn dictionarySchema.Value query variables)
+        <| fun errors -> Assert.Single errors |> ensureCollectionErrorFrom (Argument "entries") []
+
+[<Fact>]
+let ``Repeated key of an input object field must be reported with the field from literals`` () =
+    let query =
+        $"""{{ dictionaries(input: {{ immutable: [], sorted: %s{repeatedEntries}, readOnly: [] }}) }}"""
+    ensureRequestError (executeOn dictionarySchema.Value query "{}")
+    <| fun errors ->
+        let error = Assert.Single errors
+        ensureCollectionErrorFrom (Argument "input") [ box "sorted" ] error
+        ensureFieldDetails "Dictionaries!" "[Entry!]!" error
+
+[<Fact>]
+let ``Repeated key of an input object field must be reported with the field from variables`` () =
+    let query = "query Dictionaries($input: Dictionaries!) { dictionaries(input: $input) }"
+    let variables =
+        """{ "input": { "immutable": [], "sorted": [{ "key": 1, "value": "a" }, { "key": 1, "value": "b" }], "readOnly": [] } }"""
+    ensureRequestError (executeOn dictionarySchema.Value query variables)
+    <| fun errors ->
+        let error = Assert.Single errors
+        ensureCollectionErrorFrom (Variable "input") [ box "sorted" ] error
+        ensureFieldDetails "Dictionaries!" "[Entry!]!" error
+
+[<Fact>]
+let ``Repeated key of an input object field of a dictionary type must be reported with the field`` () =
+    let literals = $"""{{ declaredDictionaries(input: {{ entries: %s{repeatedEntries} }}) }}"""
+    ensureRequestError (executeOn dictionarySchema.Value literals "{}")
+    // The input object field is compiled without an argument, so the error of a literal names the field only
+    <| fun errors -> Assert.Single errors |> ensureCollectionError [ box "entries" ]
+    let variables =
+        """{ "input": { "entries": [{ "key": 1, "value": "a" }, { "key": 1, "value": "b" }] } }"""
+    ensureRequestError (
+        executeOn
+            dictionarySchema.Value
+            "query Dictionaries($input: DeclaredDictionaries!) { declaredDictionaries(input: $input) }"
+            variables
+    )
+    <| fun errors -> Assert.Single errors |> ensureCollectionErrorFrom (Variable "input") [ box "entries" ]
+
 [<Fact>]
 let ``Collection factory must refuse a type whose only Add is static`` () =
     Assert.True ((ReflectionHelper.tryCreateCollectionFactory typeof<StaticBag>).IsNone, "a static Add fills no collection")
@@ -368,3 +487,116 @@ let ``Collection factory must refuse types it cannot build`` () =
         (ReflectionHelper.tryCreateCollectionFactory typeof<ImmutableBag>).IsNone,
         "an Add that returns a new collection does not fill the one it is called on"
     )
+
+[<Fact>]
+let ``Collection factory must refuse an array that is not a vector`` () =
+    Assert.True (
+        (ReflectionHelper.tryCreateCollectionFactory typeof<int[,]>).IsNone,
+        "a factory builds vectors, which are not rectangular arrays"
+    )
+    Assert.False (
+        ReflectionHelper.isAssignableWithUnwrap typeof<int list> typeof<int[,]>,
+        "a list cannot be copied into a rectangular array"
+    )
+
+[<Fact>]
+let ``Input object with a rectangular array must be rejected when the schema is created`` () =
+    let gridType =
+        Define.InputObject<Grid>("Grid", [ Define.Input ("cells", (ListOf IntType : ListOfDef<int, int list>)) ])
+    let root =
+        Define.Object ("Query", [ Define.Field ("grid", StringType, "", [ Define.Input ("input", gridType) ], fun _ _ -> "") ])
+    let error = throws<InvalidInputTypeException> (fun () -> Executor (Schema (root)) |> ignore)
+    Assert.Contains ("Parameter 'cells'", error.Message)
+
+let private defaultedType =
+    Define.InputObject<Defaulted>(
+        "Defaulted",
+        [ Define.Input ("items", Nullable (ListOf IntType : ListOfDef<int, int list>), defaultValue = Some [ 1 ]) ]
+    )
+
+// Lazy so that a type that cannot be converted fails only the tests of conversions
+let private conversionSchema =
+    lazy
+        Schema (
+            Define.Object<unit>(
+                "Query",
+                [
+                    Define.Field (
+                        "defaulted",
+                        StringType,
+                        "",
+                        [ Define.Input ("input", defaultedType) ],
+                        fun ctx _ ->
+                            match (ctx.Arg<Defaulted> "input").Items with
+                            | Some items -> describe items
+                            | None -> "None"
+                    )
+                    Define.Field (
+                        "jagged",
+                        StringType,
+                        "",
+                        [ Define.Input ("values", (ListOf (ListOf IntType : ListOfDef<int, int[]>) : ListOfDef<int[], int[][]>)) ],
+                        fun ctx _ ->
+                            let values = ctx.Arg<int[][]> "values"
+                            $"""%s{values.GetType().Name}: %s{String.Join (" | ", values |> Seq.map describe)}"""
+                    )
+                    Define.Field (
+                        "nullableJagged",
+                        StringType,
+                        "",
+                        [
+                            Define.Input (
+                                "values",
+                                (ListOf (Nullable (ListOf IntType : ListOfDef<int, int[]>)) : ListOfDef<int[] option, int[] option[]>)
+                            )
+                        ],
+                        fun ctx _ ->
+                            let values = ctx.Arg<int[] option[]> "values"
+                            let items = values |> Seq.map (Option.map describe >> Option.defaultValue "null")
+                            $"""%s{values.GetType().Name}: %s{String.Join (" | ", items)}"""
+                    )
+                ]
+            )
+        )
+
+[<Fact>]
+let ``Omitted optional list with a default that is an option must be copied into the collection type of its parameter`` () =
+    let query = "query Defaults($input: Defaulted!) { defaulted(input: $input) }"
+    ensureDirect (executeOn conversionSchema.Value query """{ "input": {} }""")
+    <| fun data errors ->
+        empty errors
+        data |> equals (upcast NameValueLookup.ofList [ "defaulted", upcast "List`1: 1" ])
+
+[<Fact>]
+let ``Nested lists must be built as the collection types of their definitions from literals and variables`` () =
+    let expected = NameValueLookup.ofList [ "jagged", upcast "Int32[][]: Int32[]: 1, 2 | Int32[]: 3" ]
+    let variables = "query Nested($values: [[Int!]!]!) { jagged(values: $values) }"
+    for result in
+        [
+            executeOn conversionSchema.Value "{ jagged(values: [[1, 2], [3]]) }" "{}"
+            executeOn conversionSchema.Value variables """{ "values": [[1, 2], [3]] }"""
+        ] do
+        ensureDirect result
+        <| fun data errors ->
+            empty errors
+            data |> equals (upcast expected)
+
+[<Fact>]
+let ``Nested lists of nullable lists must be built as the collection types of their definitions from variables`` () =
+    let query = "query Nested($values: [[Int!]]!) { nullableJagged(values: $values) }"
+    ensureDirect (executeOn conversionSchema.Value query """{ "values": [[1, 2], null, [3]] }""")
+    <| fun data errors ->
+        empty errors
+        data
+        |> equals (upcast NameValueLookup.ofList [ "nullableJagged", upcast "FSharpOption`1[]: Int32[]: 1, 2 | null | Int32[]: 3" ])
+
+[<Fact>]
+let ``Single literal must be normalized into the nullable items of its collection`` () =
+    // Validation rejects a single value in place of a list, so the compiled input is run without it
+    let listDef =
+        (ListOf (Nullable IntType) : ListOfDef<int option, ResizeArray<int option>>) :> InputDef
+    let executeInput = Values.compileByType [] InputSource.Unknown (listDef, listDef) getMockInputContext
+    match executeInput getMockInputContext (Ast.IntValue 3L) ImmutableDictionary.Empty with
+    | Ok (:? IEnumerable as collection) -> equals "List`1: Some(3)" (describe collection)
+    | Ok value -> fail $"Expected a collection but got '%A{value}'"
+    | Error errors -> fail $"Expected a collection but got\n%A{errors}"
