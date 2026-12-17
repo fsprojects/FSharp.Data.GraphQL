@@ -1649,13 +1649,17 @@ module Ast =
         |> List.collect (function
             | Field field -> usagesOf field.Directives [ box field.AliasOrName ]
             | InlineFragment fragment ->
-                usagesOf fragment.Directives []
-                @ rootIncrementalDirectiveUsages fragmentDefinitions visitedFragments fragment.SelectionSet
+                [
+                    yield! usagesOf fragment.Directives []
+                    yield! rootIncrementalDirectiveUsages fragmentDefinitions visitedFragments fragment.SelectionSet
+                ]
             | FragmentSpread spread when not (visitedFragments |> List.contains spread.Name) ->
                 match fragmentDefinitions |> List.tryFind (fun fragment -> fragment.Name = ValueSome spread.Name) with
                 | Some fragment ->
-                    usagesOf spread.Directives []
-                    @ rootIncrementalDirectiveUsages fragmentDefinitions (spread.Name :: visitedFragments) fragment.SelectionSet
+                    [
+                        yield! usagesOf spread.Directives []
+                        yield! rootIncrementalDirectiveUsages fragmentDefinitions (spread.Name :: visitedFragments) fragment.SelectionSet
+                    ]
                 | None -> usagesOf spread.Directives []
             | FragmentSpread spread -> usagesOf spread.Directives [])
 
