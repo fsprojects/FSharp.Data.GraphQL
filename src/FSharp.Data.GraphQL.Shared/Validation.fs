@@ -2000,6 +2000,10 @@ module Ast =
         | Success ->
             let schemaInfo = SchemaInfo.FromIntrospectionSchema (schema)
             let context = getValidationContext schemaInfo ast
+            // A rule stops collecting errors once it has found more than are reported, so that it does not build
+            // the thousands of errors that a small document can cause, as in a field with many unknown arguments
+            // selected by many fragment spreads
+            use _ = ErrorLimit.within maxErrors
             let errors = ResizeArray<GQLProblemDetails> ()
             let mutable failed = false
             let mutable validations = allValidations
