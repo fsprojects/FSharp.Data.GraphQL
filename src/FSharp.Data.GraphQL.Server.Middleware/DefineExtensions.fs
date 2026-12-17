@@ -32,6 +32,11 @@ module DefineExtensions =
         /// 0.6000000000000001. Use integral weights, or a margin below the threshold, when a query has to be rejected
         /// exactly at it.
         /// </para>
+        /// <para>
+        /// A rejected request reports the weight that the query reaches at the first field that takes it over the
+        /// threshold, added up in the same way as when the query is checked, so the reported weight always exceeds the
+        /// threshold, and is not the weight of the whole query.
+        /// </para>
         /// </remarks>
         static member QueryWeightMiddleware(threshold : float, [<Struct>] ?reportToMetadata : bool) : IExecutorMiddleware =
             let reportToMetadata = defaultValueArg reportToMetadata false

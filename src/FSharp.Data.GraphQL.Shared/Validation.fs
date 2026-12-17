@@ -1021,6 +1021,14 @@ module Ast =
     /// Comparing a field with every earlier field instead takes time quadratic in the number of fields, even when the
     /// fields with other arguments are selected under different object types, and so cannot conflict.
     /// </para>
+    /// <para>
+    /// The index does not make every document linear: a field selected under an interface or a union at an inner level can
+    /// be of the same object as the fields under any object type of that level, so finding its conflict visits all their
+    /// nodes that hold a field with another signature. A lookup can thus visit the nodes of all the earlier fields, and a
+    /// document with thousands of earlier fields and thousands of such lookups makes millions of visits. The selections that
+    /// a document may have, see <see cref="DocumentLimitsDefaults.MaxRecursiveSelections"/>, bound them to a fraction of a
+    /// second.
+    /// </para>
     /// </remarks>
     [<Sealed>]
     type private EarlierFields () =
@@ -1504,111 +1512,6 @@ module Ast =
     /// The scalar types a string literal cannot be coerced to
     let private nonStringScalars = [| "Int"; "Float"; "Boolean" |]
 
-    let private canNotCoerce (path : FieldPath) (argName : string) =
-        AstError.AsResult (
-            $"Argument field or value named '%s{argName}' can not be coerced. It does not match a valid literal representation for the type.",
-            path
-        )
-
-    /// <summary>
-    /// Checks that the value can be coerced to the type, passing each variable that it references to
-    /// <paramref name="checkVariable"/> along with the name of the argument or input field that takes the variable.
-    /// </summary>
-    let private checkIsCoercible
-        (schemaInfo : SchemaInfo)
-        (path : FieldPath)
-        (checkVariable : string -> string -> ValidationResult<GQLProblemDetails>)
-        =
-        let rec check (tref : IntrospectionTypeRef) (argName : string) (value : InputValue) =
-            match value with
-            | NullValue when tref.Kind = TypeKind.NON_NULL ->
-                AstError.AsResult (
-                    $"Argument '%s{argName}' value can not be coerced. It's type is non-nullable but the argument has a null value.",
-                    path
-                )
-            | NullValue -> Success
-            | _ when tref.Kind = TypeKind.NON_NULL -> check tref.OfType.Value argName value
-            | IntValue _ ->
-                match tref.Name, tref.Kind with
-                | ValueSome ("ID" | "Int" | "Long" | "Float"), TypeKind.SCALAR -> Success
-                | _ -> canNotCoerce path argName
-            | FloatValue _ ->
-                match tref.Name, tref.Kind with
-                | ValueSome "Float", TypeKind.SCALAR -> Success
-                | _ -> canNotCoerce path argName
-            | BooleanValue _ ->
-                match tref.Name, tref.Kind with
-                | ValueSome "Boolean", TypeKind.SCALAR -> Success
-                | _ -> canNotCoerce path argName
-            | StringValue _ ->
-                match tref.Name, tref.Kind with
-                | (ValueSome x, TypeKind.SCALAR) when not (Array.contains x nonStringScalars) -> Success
-                | (ValueSome x, TypeKind.INPUT_OBJECT) when x = FileType.Name -> Success
-                | _ -> canNotCoerce path argName
-            | EnumValue _ ->
-                match tref.Kind with
-                | TypeKind.ENUM -> Success
-                | _ -> canNotCoerce path argName
-            | ListValue values ->
-                match tref.Kind with
-                | TypeKind.LIST when tref.OfType.IsSome ->
-                    values
-                    |> ValidationResult.collect (check tref.OfType.Value argName)
-                | _ -> canNotCoerce path argName
-            | ObjectValue props ->
-                match tref.Kind with
-                | TypeKind.OBJECT
-                | TypeKind.INTERFACE
-                | TypeKind.UNION
-                | TypeKind.INPUT_OBJECT when tref.Name.IsSome ->
-                    match schemaInfo.TryGetTypeByRef (tref) with
-                    | ValueSome itype ->
-                        let fieldMap =
-                            itype.InputFields
-                            |> ValueOption.defaultValue [||]
-                            |> Array.fold (fun acc inputVal -> Map.add inputVal.Name inputVal.Type acc) Map.empty
-                        let canCoerceFields =
-                            fieldMap
-                            |> ValidationResult.collect (fun kvp ->
-                                if
-                                    kvp.Value.Kind = TypeKind.NON_NULL
-                                    && not (props.ContainsKey (kvp.Key))
-                                then
-                                    AstError.AsResult (
-                                        $"Can not coerce argument '%s{argName}'. Argument definition '%s{tref.Name.Value}' have a required field '%s{kvp.Key}', but that field does not exist in the literal value for the argument.",
-                                        path
-                                    )
-                                else
-                                    Success)
-                        let canCoerceProps =
-                            props
-                            |> ValidationResult.collect (fun kvp ->
-                                match Map.tryFind kvp.Key fieldMap with
-                                | Some fieldTypeRef -> check fieldTypeRef kvp.Key kvp.Value
-                                | None ->
-                                    AstError.AsResult (
-                                        $"Can not coerce argument '%s{argName}'. The field '%s{kvp.Key}' is not a valid field in the argument definition.",
-                                        path
-                                    ))
-                        canCoerceFields @@ canCoerceProps
-                    | ValueNone -> canNotCoerce path argName
-                | _ -> canNotCoerce path argName
-            | VariableName varName -> checkVariable argName varName
-        check
-
-    /// <summary>
-    /// Checks the default value of the variable against its declared type. A default value is a constant, so a variable in
-    /// one is reported by <see cref="validateVariableDefaultValuesAreConstant"/> and never followed: following it would
-    /// never end for a default that refers to its own variable.
-    /// </summary>
-    let private checkVariableDefault (schemaInfo : SchemaInfo) (path : FieldPath) (argName : string) (variable : VariableDefinition) =
-        match variable.DefaultValue with
-        | None -> Success
-        | Some defaultValue ->
-            match schemaInfo.TryGetInputType (variable.Type) with
-            | Some typeRef -> checkIsCoercible schemaInfo path (fun _ _ -> Success) typeRef argName defaultValue
-            | None -> canNotCoerce path argName
-
     /// Compares the value of an argument by reference, so that it is looked up without being walked, and its type structurally.
     let private valueTypeComparer =
         { new IEqualityComparer<struct (InputValue * IntrospectionTypeRef)> with
@@ -1621,15 +1524,111 @@ module Ast =
                 (LanguagePrimitives.PhysicalHash value * 397) ^^^ typeRef.GetHashCode ()
         }
 
+    /// What is wrong with a part of a value that is coerced to a type
+    [<RequireQualifiedAccess; Struct>]
+    type private DiagnosticKind =
+        /// The part is null, but its type does not allow null
+        | NullForNonNull
+        /// The part does not match a valid literal representation for its type
+        | NotCoercible
+        /// An input object lacks a field that its type requires
+        | MissingField
+        /// An input object has a field that its type does not have
+        | UnknownField
+        /// The part is a variable, whose default value must be coerced to the type of the part as well
+        | VariableUse
+
     /// <summary>
-    /// The state of the input value rule for one document: the values already found coercible, and the input fields of
-    /// the types met so far.
+    /// What is wrong with a part of a value, or a use of a variable in it, found without the selection or the operation
+    /// that the value is used in.
+    /// </summary>
+    [<Struct; NoComparison; NoEquality>]
+    type private Diagnostic = {
+        Kind : DiagnosticKind
+        /// <summary>
+        /// The argument or input field that the part belongs to, or <see langword="null"/> for the argument that the walk of
+        /// the value started at: the argument is not known until the diagnostics are reported, as a default value is used by
+        /// as many arguments as there are uses of its variable.
+        /// </summary>
+        Name : string | null
+        /// The input type that lacks a field, or an empty string
+        TypeName : string
+        /// The field that is missing or unknown, or the variable that is used, or an empty string
+        FieldName : string
+    }
+
+    /// Everything that is wrong with a value coerced to a type, in the order in which its errors are reported
+    type private ValueDiagnostics = {
+        /// All the diagnostics in order
+        Events : Diagnostic[]
+        /// The positions of the events that are errors, that is, all but the uses of variables
+        Reasons : int[]
+        /// The positions of the uses of each variable in the events, so that the uses of the variables that cause errors
+        /// are found without going through the others
+        Uses : Dictionary<string, int[]>
+    }
+
+    let private noDiagnostics = {
+        Events = [||]
+        Reasons = [||]
+        Uses = Dictionary<string, int[]> (StringComparer.Ordinal)
+    }
+
+    /// Collects the diagnostics that the walk of a value finds
+    [<Sealed>]
+    type private DiagnosticsBuilder
+        /// <param name="limit">The number of errors beyond which no more are reported, so the rest of the value is not walked.</param>
+        (limit : int) =
+
+        let events = ResizeArray<Diagnostic> ()
+        let reasons = ResizeArray<int> ()
+        let uses = Dictionary<string, ResizeArray<int>> (StringComparer.Ordinal)
+
+        /// Whether more errors are found than are reported
+        member _.IsFull = reasons.Count > limit
+
+        /// Adds what is wrong with the part of the value that has the name
+        member _.AddReason (kind : DiagnosticKind, name : string | null, typeName : string, fieldName : string) =
+            reasons.Add events.Count
+            events.Add { Kind = kind; Name = name; TypeName = typeName; FieldName = fieldName }
+
+        /// Adds the use of a variable in the part of the value that has the name
+        member _.AddUse (variableName : string, name : string | null) =
+            let position = events.Count
+            events.Add { Kind = DiagnosticKind.VariableUse; Name = name; TypeName = ""; FieldName = variableName }
+            match uses.TryGetValue variableName with
+            | true, positions -> positions.Add position
+            | false, _ -> uses.Add (variableName, ResizeArray [ position ])
+
+        /// The diagnostics collected
+        member _.Build () =
+            if events.Count = 0 then
+                noDiagnostics
+            else
+                let usesByVariable = Dictionary<string, int[]> (uses.Count, StringComparer.Ordinal)
+                for KeyValue (variableName, positions) in uses do
+                    usesByVariable.Add (variableName, positions.ToArray ())
+                {
+                    Events = events.ToArray ()
+                    Reasons = reasons.ToArray ()
+                    Uses = usesByVariable
+                }
+
+    /// <summary>
+    /// The state of the input value rule for one document: the values already found coercible, what is wrong with the
+    /// others, and the input fields of the types met so far.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// Every operation checks the argument values of the fragments it spreads, so the values of a fragment spread by
     /// thousands of operations would be checked thousands of times. Whether a value can be coerced does not depend on
     /// the operation, except through the default values of the variables used in it, so each value is checked once,
     /// and each operation checks only the variables it defines that the value uses.
+    /// </para>
+    /// <para>
+    /// The same goes for the value that can not be coerced: what is wrong with it is found once, and each operation that
+    /// reports it reads that again with its own path, instead of walking the whole value again.
+    /// </para>
     /// </remarks>
     [<Sealed>]
     type private InputValueState
@@ -1639,10 +1638,15 @@ module Ast =
         let variableUsages =
             Dictionary<struct (InputValue * IntrospectionTypeRef), Dictionary<string, string> voption> (valueTypeComparer)
 
+        let literalDiagnostics = Dictionary<struct (InputValue * IntrospectionTypeRef), ValueDiagnostics> (valueTypeComparer)
+
+        let defaultValueDiagnostics = Dictionary<struct (InputValue * IntrospectionTypeRef), ValueDiagnostics> (valueTypeComparer)
+
         let inputFields = Dictionary<string, struct (Dictionary<string, IntrospectionTypeRef> * string[])> (StringComparer.Ordinal)
 
-        // The input fields of a type by name, and the names of those that must be given, found once for every type:
-        // finding them for every object value would take time proportional to the fields of the type for each value
+        // The input fields of a type by name, and the names of those that must be given in the order of the names, found
+        // once for every type: finding them for every object value would take time proportional to the fields of the type
+        // for each value
         let getInputFields (inputType : IntrospectionType) =
             match inputFields.TryGetValue inputType.Name with
             | true, found -> found
@@ -1650,14 +1654,14 @@ module Ast =
                 let fields = inputType.InputFields |> ValueOption.defaultValue [||]
                 let types = Dictionary<string, IntrospectionTypeRef> (fields.Length, StringComparer.Ordinal)
                 for field in fields do
-                    // The first field of a name wins, as when the fields are searched by name
-                    if not (types.ContainsKey field.Name) then
-                        types.Add (field.Name, field.Type)
+                    // The last field of a name wins, which is how the fields of a type were found when each value built a map
+                    types[field.Name] <- field.Type
                 let required = [|
-                    for field in fields do
-                        if field.Type.Kind = TypeKind.NON_NULL then
-                            field.Name
+                    for KeyValue (name, fieldType) in types do
+                        if fieldType.Kind = TypeKind.NON_NULL then
+                            name
                 |]
+                Array.Sort (required, StringComparer.Ordinal)
                 let found = struct (types, required)
                 inputFields.Add (inputType.Name, found)
                 found
@@ -1705,10 +1709,83 @@ module Ast =
                 | _ -> false
             | VariableName variableName ->
                 // Whether the default value of a variable can be coerced does not depend on how often the value uses it,
-                // whereas every operation checks each variable listed: the diagnostic of each use is left to checkIsCoercible
+                // whereas every operation checks each variable listed: the diagnostic of each use is left to walk
                 if not (usages.ContainsKey variableName) then
                     usages.Add (variableName, name)
                 true
+
+        // Finds in order what is wrong with the value, as the errors of the value are reported, and the variables used in it:
+        // the rest of the value is not walked once more errors are found than are reported
+        let rec walk
+            (inDefaultValue : bool)
+            (typeRef : IntrospectionTypeRef)
+            (name : string | null)
+            (value : InputValue)
+            (builder : DiagnosticsBuilder)
+            : unit =
+            let notCoercible () = builder.AddReason (DiagnosticKind.NotCoercible, name, "", "")
+            match value with
+            | NullValue when typeRef.Kind = TypeKind.NON_NULL -> builder.AddReason (DiagnosticKind.NullForNonNull, name, "", "")
+            | NullValue -> ()
+            | _ when typeRef.Kind = TypeKind.NON_NULL -> walk inDefaultValue typeRef.OfType.Value name value builder
+            | IntValue _ ->
+                match typeRef.Name, typeRef.Kind with
+                | ValueSome ("ID" | "Int" | "Long" | "Float"), TypeKind.SCALAR -> ()
+                | _ -> notCoercible ()
+            | FloatValue _ ->
+                match typeRef.Name, typeRef.Kind with
+                | ValueSome "Float", TypeKind.SCALAR -> ()
+                | _ -> notCoercible ()
+            | BooleanValue _ ->
+                match typeRef.Name, typeRef.Kind with
+                | ValueSome "Boolean", TypeKind.SCALAR -> ()
+                | _ -> notCoercible ()
+            | StringValue _ ->
+                match typeRef.Name, typeRef.Kind with
+                | ValueSome typeName, TypeKind.SCALAR when not (Array.contains typeName nonStringScalars) -> ()
+                | ValueSome typeName, TypeKind.INPUT_OBJECT when typeName = FileType.Name -> ()
+                | _ -> notCoercible ()
+            | EnumValue _ ->
+                match typeRef.Kind with
+                | TypeKind.ENUM -> ()
+                | _ -> notCoercible ()
+            | ListValue values ->
+                match typeRef.Kind with
+                | TypeKind.LIST when typeRef.OfType.IsSome ->
+                    let itemType = typeRef.OfType.Value
+                    let mutable rest = values
+                    while not builder.IsFull && not rest.IsEmpty do
+                        walk inDefaultValue itemType name rest.Head builder
+                        rest <- rest.Tail
+                | _ -> notCoercible ()
+            | ObjectValue props ->
+                match typeRef.Kind with
+                | TypeKind.OBJECT
+                | TypeKind.INTERFACE
+                | TypeKind.UNION
+                | TypeKind.INPUT_OBJECT when typeRef.Name.IsSome ->
+                    match schemaInfo.TryGetTypeByRef typeRef with
+                    | ValueSome inputType ->
+                        let struct (fieldTypes, requiredFields) = getInputFields inputType
+                        // The fields that are missing come before the fields given, each in the order of the names
+                        let mutable index = 0
+                        while not builder.IsFull && index < requiredFields.Length do
+                            let field = requiredFields[index]
+                            if not (props.ContainsKey field) then
+                                builder.AddReason (DiagnosticKind.MissingField, name, typeRef.Name.Value, field)
+                            index <- index + 1
+                        use fields = (props :> seq<KeyValuePair<string, InputValue>>).GetEnumerator ()
+                        while not builder.IsFull && fields.MoveNext () do
+                            let (KeyValue (fieldName, fieldValue)) = fields.Current
+                            match fieldTypes.TryGetValue fieldName with
+                            | true, fieldType -> walk inDefaultValue fieldType fieldName fieldValue builder
+                            | false, _ -> builder.AddReason (DiagnosticKind.UnknownField, name, "", fieldName)
+                    | ValueNone -> notCoercible ()
+                | _ -> notCoercible ()
+            // A default value must be a constant, so a variable in it is reported by validateVariableDefaultValuesAreConstant
+            // instead of followed: following it could loop forever, as in query ($a: Int = $a)
+            | VariableName _ when inDefaultValue -> ()
+            | VariableName variableName -> builder.AddUse (variableName, name)
 
         member _.Schema = schemaInfo
 
@@ -1722,6 +1799,26 @@ module Ast =
                 let usages = Dictionary<string, string> (StringComparer.Ordinal)
                 let found = if isCoercible typeRef name value usages then ValueSome usages else ValueNone
                 variableUsages.Add (key, found)
+                found
+
+        /// <summary>
+        /// What is wrong with the value, apart from the default values of the variables used in it, which are reported
+        /// where the variables are used.
+        /// </summary>
+        /// <remarks>
+        /// The value is walked once for each type that it is coerced to, whichever arguments use it: the errors are made
+        /// up of the diagnostics when they are reported, as a default value is coerced for the arguments using its variable.
+        /// </remarks>
+        member _.GetDiagnostics (inDefaultValue : bool, typeRef : IntrospectionTypeRef, value : InputValue) =
+            let cache = if inDefaultValue then defaultValueDiagnostics else literalDiagnostics
+            let key = struct (value, typeRef)
+            match cache.TryGetValue key with
+            | true, found -> found
+            | false, _ ->
+                let builder = DiagnosticsBuilder (ErrorLimit.current ())
+                walk inDefaultValue typeRef null value builder
+                let found = builder.Build ()
+                cache.Add (key, found)
                 found
 
     /// Whether the default value of every variable used in a value can be coerced to the type of the variable, apart from
@@ -1754,25 +1851,109 @@ module Ast =
         else
             usages |> Seq.forall (fun (KeyValue (variableName, name)) -> isCoercible variableName name)
 
+    /// The message of the error that a diagnostic is reported as, for the argument that the walk of the value started at
+    let private describe (argumentName : string) (diagnostic : Diagnostic) =
+        let name =
+            match diagnostic.Name with
+            | null -> argumentName
+            | name -> name
+        match diagnostic.Kind with
+        | DiagnosticKind.NullForNonNull ->
+            $"Argument '%s{name}' value can not be coerced. It's type is non-nullable but the argument has a null value."
+        | DiagnosticKind.MissingField ->
+            $"Can not coerce argument '%s{name}'. Argument definition '%s{diagnostic.TypeName}' have a required field '%s{diagnostic.FieldName}', but that field does not exist in the literal value for the argument."
+        | DiagnosticKind.UnknownField ->
+            $"Can not coerce argument '%s{name}'. The field '%s{diagnostic.FieldName}' is not a valid field in the argument definition."
+        // The use of a variable is only an error when the type of the variable is not known, and then the value can not
+        // be coerced like any other
+        | DiagnosticKind.NotCoercible
+        | DiagnosticKind.VariableUse ->
+            $"Argument field or value named '%s{name}' can not be coerced. It does not match a valid literal representation for the type."
+
+    /// What the uses of a variable in a value add to the errors of the value in an operation that defines the variable
+    type private VariableErrors =
+        /// The default value of the variable can not be coerced to the type of the variable, so each use is an error for
+        /// everything that is wrong with it
+        | InvalidDefaultValue of ValueDiagnostics
+        /// The type of the variable is not an input type that the schema defines, so each use is an error
+        | UnknownType
+
     let private checkInputValue
         (state : InputValueState)
         (variables : IReadOnlyDictionary<string, VariableDefinition>)
         (selection : SelectionInfo)
         =
         let schemaInfo = state.Schema
-        let checkVariable (argName : string) (varName : string) =
-            match variables.TryGetValue varName with
-            | true, variable -> checkVariableDefault schemaInfo selection.Path argName variable
-            | false, _ -> Success
+        let report (message : string) = AstError.AsResult (message, selection.Path)
+        // Reports every error of the value in order, from what was found in the value once: run only once the value or the
+        // default value of a variable used in it is known not to coerce, so that a valid value is walked once per document
+        // instead of once per operation, and an invalid value is walked once instead of once per operation reporting it
+        let reportDiagnostics (argumentName : string) (diagnostics : ValueDiagnostics) =
+            let limit = ErrorLimit.current ()
+            // Only the uses of a variable that the operation defines can be errors, and only if the default value of the
+            // variable can not be coerced or the type of the variable is not known: the others are not gone through
+            let failing = Dictionary<string, VariableErrors> (StringComparer.Ordinal)
+            let positions = ResizeArray<int> ()
+            let consider (variableName : string) (uses : int[]) (definition : VariableDefinition) =
+                match definition.DefaultValue with
+                | Some defaultValue ->
+                    let errors =
+                        match schemaInfo.TryGetInputType definition.Type with
+                        | Some variableType ->
+                            let defaults = state.GetDiagnostics (true, variableType, defaultValue)
+                            if defaults.Reasons.Length > 0 then ValueSome (InvalidDefaultValue defaults) else ValueNone
+                        | None -> ValueSome UnknownType
+                    match errors with
+                    | ValueSome errors ->
+                        failing.Add (variableName, errors)
+                        // Every use is an error, so those beyond the limit are never reported
+                        let count = if limit = Int32.MaxValue then uses.Length else min uses.Length (limit + 1)
+                        for index in 0 .. count - 1 do
+                            positions.Add uses[index]
+                    | ValueNone -> ()
+                | None -> ()
+            // The smaller of the variables of the operation and those of the value is walked, as in defaultValuesAreCoercible
+            let uses = diagnostics.Uses
+            if variables.Count <= uses.Count then
+                for KeyValue (variableName, definition) in variables do
+                    match uses.TryGetValue variableName with
+                    | true, usePositions -> consider variableName usePositions definition
+                    | false, _ -> ()
+            else
+                for KeyValue (variableName, usePositions) in uses do
+                    match variables.TryGetValue variableName with
+                    | true, definition -> consider variableName usePositions definition
+                    | false, _ -> ()
+            let ordered =
+                if positions.Count = 0 then
+                    diagnostics.Reasons
+                else
+                    positions.AddRange diagnostics.Reasons
+                    positions.Sort ()
+                    positions.ToArray ()
+            ordered
+            |> ValidationResult.collect (fun position ->
+                let diagnostic = diagnostics.Events[position]
+                match diagnostic.Kind with
+                | DiagnosticKind.VariableUse ->
+                    match failing[diagnostic.FieldName] with
+                    | InvalidDefaultValue defaults ->
+                        // The default value is reported for the argument or input field that uses the variable
+                        let useName =
+                            match diagnostic.Name with
+                            | null -> argumentName
+                            | useName -> useName
+                        defaults.Events
+                        |> ValidationResult.collect (fun reason -> report (describe useName reason))
+                    | UnknownType -> report (describe argumentName diagnostic)
+                | _ -> report (describe argumentName diagnostic))
         selection.Field.Arguments
         |> ValidationResult.collect (fun arg ->
             match selection.InputValues |> Array.vtryFind (fun x -> x.Name = arg.Name) with
             | ValueSome input ->
                 match state.TryGetVariableUsages (input.Type, arg.Name, arg.Value) with
                 | ValueSome usages when defaultValuesAreCoercible state variables usages -> Success
-                // Reports every error of the value in order: run only once the value or the default value of a variable
-                // used in it is known not to coerce, so that a valid value is walked once per document, not per operation
-                | _ -> checkIsCoercible schemaInfo selection.Path checkVariable input.Type arg.Name arg.Value
+                | _ -> reportDiagnostics arg.Name (state.GetDiagnostics (false, input.Type, arg.Value))
             | ValueNone -> Success)
 
     /// The variables of an operation by name, the first definition of a name winning as in the rest of validation

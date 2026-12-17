@@ -2,6 +2,7 @@ module FSharp.Data.GraphQL.Tests.PlanningDoSTests
 
 open System
 open System.Collections.Immutable
+open System.Diagnostics
 open System.Text
 open System.Text.Json
 open System.Threading
@@ -346,6 +347,27 @@ let ``Object list filter middleware reports the first filter of a list field fil
     |> equals [ [ "node"; "child"; "items" ], Equals ({ FieldName = "id"; Value = 1L }, null) ]
 
 [<Fact>]
+let ``Object list filter middleware reports no filter for a variable that is null or omitted`` () =
+    // A nullable variable that the request omits or sets to null holds null, which is no filter, and must not take the
+    // place of the filter that the list field has under another type, as the field has the same path under both
+    let filtersOf (query : string) (variables : ImmutableDictionary<string, JsonElement>) =
+        let executor = Executor (nodeSchema (), [ Define.ObjectListFilterMiddleware<Node, Node>(true) ])
+        let result = executeIsolated executor (planIsolated executor query) variables
+        ensureDirect result <| fun _ errors -> empty errors
+        result.Metadata.TryFind<ObjectListFilters> "filters"
+        |> wantValueSome
+        |> Seq.map (fun (KeyValue (path, filter)) -> path |> List.map string, filter)
+        |> List.ofSeq
+    let nullVariable = noVariables.Add ("f", JsonDocument.Parse("null").RootElement)
+    for variables in [ noVariables; nullVariable ] do
+        filtersOf "query ($f: ObjectListFilter) { node { ... on A { items(filter: $f) { id } } } }" variables
+        |> equals []
+        filtersOf
+            "query ($f: ObjectListFilter) { node { ... on A { items(filter: $f) { id } } ... on B { items(filter: { id: 2 }) { id } } } }"
+            variables
+        |> equals [ [ "node"; "items" ], Equals ({ FieldName = "id"; Value = 2L }, null) ]
+
+[<Fact>]
 let ``Object list filter middleware accepts a deferred fragment at the root`` () =
     // The entry of a deferred fragment at the root has no field of the document, whose name the middleware read
     let executor = Executor (nodeSchema (), [ Define.ObjectListFilterMiddleware<Node, Node>(true) ])
@@ -408,8 +430,16 @@ let ``Inlining a selection set on several threads at once merges it once`` () =
                 thread
         ]
     start.Set ()
-    for thread in threads do
-        thread.Join ()
+    // One deadline for all of the workers, so that a deadlock fails the test, and says which workers it holds, instead of
+    // hanging the test run
+    let deadline = Stopwatch.StartNew ()
+    let unfinished = [
+        for index in 0 .. threadCount - 1 do
+            if not (threads[index].Join (max TimeSpan.Zero (timeout - deadline.Elapsed))) then
+                index
+    ]
+    if not unfinished.IsEmpty then
+        fail $"Workers %A{unfinished} of %i{threadCount} did not finish within %O{timeout}, so GetOrInline is deadlocked or too slow."
     Assert.Equal (1, merges.Value)
     for result in results do
         Assert.Same (results[0], result)

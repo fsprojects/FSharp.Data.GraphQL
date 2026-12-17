@@ -5,6 +5,7 @@ module FSharp.Data.GraphQL.Tests.ValidationDoSTests
 
 open System
 open System.Text
+open System.Text.Json.Serialization
 open Xunit
 
 open FSharp.Data.GraphQL
@@ -1033,6 +1034,230 @@ let ``Input value rule stops after the error limit in a value using an invalid d
     errors
     |> List.length
     |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
+
+/// The input object that the lists of the queries of the tests below are made of: walking a value of it takes memory, so
+/// that walking a list of them again and again is told from walking it once by the memory it takes
+let private itemType =
+    Define.InputObject<obj> ("Item", [ for name in [ "a"; "b"; "c"; "d"; "e" ] -> Define.Input (name, Nullable IntType) ])
+
+/// A query with a field that takes a list of items, and a field that takes a hundred and fifty of them
+let private itemSchema =
+    let items (name : string) = Define.Input (name, Nullable (ListOf (Nullable itemType)))
+    Schema (
+        Define.Object<obj>(
+            "Query",
+            [
+                Define.Field ("one", StringType, [ items "items" ], (fun _ _ -> ""))
+                Define.Field ("many", StringType, [ for i in 0..149 -> items $"items%i{i}" ], (fun _ _ -> ""))
+            ]
+        )
+    )
+
+/// The text of the given number of valid items of a list
+let private validItems (count : int) = String.Join (", ", Seq.replicate count "{ a: 1, b: 2, c: 3, d: 4, e: 5 }")
+
+let private cannotCoerce (name : string) =
+    $"Argument field or value named '%s{name}' can not be coerced. It does not match a valid literal representation for the type."
+
+let private nullForNonNull (name : string) =
+    $"Argument '%s{name}' value can not be coerced. It's type is non-nullable but the argument has a null value."
+
+let private missingField (name : string) (typeName : string) (field : string) =
+    $"Can not coerce argument '%s{name}'. Argument definition '%s{typeName}' have a required field '%s{field}', but that field does not exist in the literal value for the argument."
+
+let private unknownField (name : string) (field : string) =
+    $"Can not coerce argument '%s{name}'. The field '%s{field}' is not a valid field in the argument definition."
+
+/// The path of an error as the names of its segments
+let private errorPath (error : GQLProblemDetails) =
+    match error.Path with
+    | Include path -> path |> List.map string
+    | Skip -> []
+
+let private errorsOf (result : ValidationResult<GQLProblemDetails>) =
+    match result with
+    | ValidationError errors -> errors
+    | Success ->
+        fail "Expected validation errors, but the document is valid."
+        []
+
+[<Fact>]
+let ``Input value rule finds what is wrong with a value of a fragment once for all the operations spreading it`` () =
+    // Each operation spreading the fragment reports the invalid item at the end of the list again, up to the error limit,
+    // and finding it takes walking all the valid items before it
+    let document = StringBuilder ()
+    for i in 0..299 do
+        document.AppendLine $"query Q%i{i} {{ ...B }}" |> ignore
+    document.AppendLine $"fragment B on Query {{ one(items: [%s{validItems 3_000}, \"s\"]) }}"
+    |> ignore
+    let context = getContextIn itemSchema (document.ToString ())
+    let struct (result, allocated) =
+        runIsolated (fun () ->
+            use _ = ErrorLimit.within DocumentLimitsDefaults.MaxValidationErrors
+            allocatedBy (fun () -> validateInputValues context))
+    let errors = errorsOf result
+    errors
+    |> List.map _.Message
+    |> equals (List.replicate (DocumentLimitsDefaults.MaxValidationErrors + 1) (cannotCoerce "items"))
+    // Each is reported at the selection that uses the value: the fragment first, then the operations in order
+    errors
+    |> List.take 3
+    |> List.map errorPath
+    |> equals [ [ "B"; "one" ]; [ "Q0"; "one" ]; [ "Q1"; "one" ] ]
+    Assert.InRange (allocated, 0L, allocationBudget)
+
+[<Fact>]
+let ``Input value rule finds what is wrong with a default value once however many arguments use it`` () =
+    // The errors of the default value name the argument that uses the variable, but what is wrong with the value does not
+    // depend on the argument: walking it again for each argument, up to the error limit, takes time and memory for each
+    let uses = String.Join (", ", Seq.init 150 (fun i -> $"items%i{i}: $v"))
+    let context = getContextIn itemSchema $"query Q($v: [Item] = [%s{validItems 3_000}, \"s\"]) {{ many(%s{uses}) }}"
+    let struct (result, allocated) =
+        runIsolated (fun () ->
+            use _ = ErrorLimit.within DocumentLimitsDefaults.MaxValidationErrors
+            allocatedBy (fun () -> validateInputValues context))
+    result
+    |> errorsOf
+    |> List.map _.Message
+    |> equals [ for i in 0 .. DocumentLimitsDefaults.MaxValidationErrors -> cannotCoerce $"items%i{i}" ]
+    Assert.InRange (allocated, 0L, allocationBudget)
+
+[<Fact>]
+let ``Input value rule does not go through the variables of an invalid value for every operation reporting it`` () =
+    // The fragment uses a hundred thousand variables and one invalid item, and each operation defines only the first
+    // variable: reporting the invalid item for each of them must not go through all the variables again
+    let usages = String.Join (", ", Seq.init 100_000 (fun i -> $"$v%i{i}"))
+    let document = StringBuilder ()
+    for i in 0..299 do
+        document.AppendLine $"query Q%i{i}($v0: Int = 1) {{ ...B }}" |> ignore
+    document.AppendLine $"fragment B on Query {{ values(list: [\"s\", %s{usages}]) }}"
+    |> ignore
+    let context = getContext (document.ToString ())
+    let struct (result, allocated) =
+        runIsolated (fun () ->
+            use _ = ErrorLimit.within DocumentLimitsDefaults.MaxValidationErrors
+            allocatedBy (fun () -> validateInputValues context))
+    result
+    |> errorsOf
+    |> List.map _.Message
+    |> equals (List.replicate (DocumentLimitsDefaults.MaxValidationErrors + 1) (cannotCoerce "list"))
+    Assert.InRange (allocated, 0L, allocationBudget)
+
+[<Fact>]
+let ``Input value rule does not go through the variables of a value for every operation defining one with an invalid default value`` () =
+    // The value is right, and each operation defines the first of the hundred thousand variables that it uses with a default
+    // value that is not: the use of that variable is found without going through the others for each of the operations
+    let usages = String.Join (", ", Seq.init 100_000 (fun i -> $"$v%i{i}"))
+    let document = StringBuilder ()
+    for i in 0..299 do
+        document.AppendLine $"query Q%i{i}($v0: Int = \"s\") {{ ...B }}" |> ignore
+    document.AppendLine $"fragment B on Query {{ values(list: [%s{usages}]) }}"
+    |> ignore
+    let context = getContext (document.ToString ())
+    let struct (result, allocated) =
+        runIsolated (fun () ->
+            use _ = ErrorLimit.within DocumentLimitsDefaults.MaxValidationErrors
+            allocatedBy (fun () -> validateInputValues context))
+    let errors = errorsOf result
+    errors
+    |> List.map _.Message
+    |> equals (List.replicate (DocumentLimitsDefaults.MaxValidationErrors + 1) (cannotCoerce "list"))
+    // The fragment has no variables, so only the operations report the default value, each in order
+    errors
+    |> List.take 2
+    |> List.map errorPath
+    |> equals [ [ "Q0"; "values" ]; [ "Q1"; "values" ] ]
+    Assert.InRange (allocated, 0L, allocationBudget)
+
+/// A query with a field whose arguments are an input object with required and optional fields, a list of them, and a
+/// number that must be given
+let private shapeSchema =
+    let point =
+        Define.InputObject<obj> (
+            "Point",
+            [
+                Define.Input ("x", IntType)
+                Define.Input ("y", IntType)
+                Define.Input ("label", Nullable StringType)
+            ]
+        )
+    Schema (
+        Define.Object<obj>(
+            "Query",
+            [
+                Define.Field (
+                    "shape",
+                    StringType,
+                    [
+                        Define.Input ("point", Nullable point)
+                        Define.Input ("points", Nullable (ListOf point))
+                        Define.Input ("id", IntType)
+                    ],
+                    (fun _ _ -> "")
+                )
+            ]
+        )
+    )
+
+[<Fact>]
+let ``Input value rule reports every error of a value in order for each operation spreading it`` () =
+    // The fragment is wrong in every way a value can be, and uses variables whose default values are wrong in the
+    // operations in other ways: the errors of each use are reported at the path of the operation that spreads the fragment,
+    // in the order of the value, and the errors of a default value are reported where the variable is used
+    let context =
+        getContextIn
+            shapeSchema
+            """fragment F on Query {
+  shape(point: { x: $x, label: 1, extra: 2 }, points: [{ x: 1, y: $y }, $p, null, "s", $p], id: null)
+}
+query Q1($x: Int = "bad", $y: Int = 1.5, $p: Point = { x: "no" }) { ...F }
+query Q2($x: Int = 1, $p: Point = { x: 1, y: 2 }) { ...F }
+query Q3 { ...F }
+query Q4($x: Nope = 1, $y: Int = 1) { ...F }"""
+    // What is wrong with the value, apart from the variables in it
+    let wrongValue = [
+        missingField "point" "Point" "y"
+        unknownField "point" "extra"
+        cannotCoerce "label"
+    ]
+    let wrongItems = [ nullForNonNull "points"; cannotCoerce "points"; nullForNonNull "id" ]
+    let expected = [
+        // The fragment is checked without the variables of an operation
+        yield! [ for message in wrongValue -> "F>shape", message ]
+        yield! [ for message in wrongItems -> "F>shape", message ]
+        // The default values of all the variables are wrong: the first is used in an input object, the second in an item
+        // of a list, and the third twice in the list, where it is an input object whose default value lacks a field
+        yield! [ for message in wrongValue -> "Q1>shape", message ]
+        yield! [
+            "Q1>shape", cannotCoerce "x"
+            "Q1>shape", cannotCoerce "y"
+            "Q1>shape", missingField "points" "Point" "y"
+            "Q1>shape", cannotCoerce "x"
+            "Q1>shape", nullForNonNull "points"
+            "Q1>shape", cannotCoerce "points"
+            "Q1>shape", missingField "points" "Point" "y"
+            "Q1>shape", cannotCoerce "x"
+            "Q1>shape", nullForNonNull "id"
+        ]
+        // The default values of the variables defined are right
+        yield! [ for message in wrongValue -> "Q2>shape", message ]
+        yield! [ for message in wrongItems -> "Q2>shape", message ]
+        // There are no variables
+        yield! [ for message in wrongValue -> "Q3>shape", message ]
+        yield! [ for message in wrongItems -> "Q3>shape", message ]
+        // The type of a variable that is not an input type, which no default value can match
+        yield! [ for message in wrongValue -> "Q4>shape", message ]
+        yield! [
+            "Q4>shape", cannotCoerce "x"
+            "Q4>shape", nullForNonNull "points"
+            "Q4>shape", cannotCoerce "points"
+            "Q4>shape", nullForNonNull "id"
+        ]
+    ]
+    let errors = runIsolated (fun () -> validateInputValues context |> errorsOf)
+    errors
+    |> List.map (fun error -> String.Join (">", errorPath error), error.Message)
+    |> equals expected
 
 [<Fact>]
 let ``Unused variable rule does not follow the fragments of an operation without variables`` () =
