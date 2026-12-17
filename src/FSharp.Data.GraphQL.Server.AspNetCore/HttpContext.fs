@@ -208,7 +208,8 @@ module internal RequestBody =
         && value.GetArrayLength () > 0
         && value.EnumerateArray ()
            |> Seq.forall (fun path ->
-               // GetString throws for any kind but String and Null, so the kind is checked first
+               // GetString throws for any kind but String and Null, so the kind is checked first; it also throws for a string that
+               // does not decode, which validateMap answers
                path.ValueKind = JsonValueKind.String
                && (match path.GetString () with
                    | null -> false
@@ -236,8 +237,14 @@ module internal RequestBody =
             else
                 Error
                     """The 'map' field must be a JSON object whose values are non-empty arrays of variable paths, such as { "0": ["variables.file"] }."""
-        with :? JsonException ->
-            Error "The 'map' field is not valid JSON."
+        with
+        | :? JsonException -> Error "The 'map' field is not valid JSON."
+        // Text that parses can still fail to decode, which is not a JsonException: GetString throws InvalidOperationException
+        // for an escape sequence that is half of a surrogate pair, such as "\uD800", and Parse throws ArgumentException for such
+        // a character in the text itself, which the form readers never produce, as they replace what they cannot decode
+        | :? InvalidOperationException
+        | :? ArgumentException ->
+            Error "The 'map' field contains a string that is not valid Unicode text, such as an unpaired surrogate."
 
     /// Reads the GraphQL request JSON from the operations field of a form request, after checking its map field
     let readOperationsAsync (cancellationToken : CancellationToken) (request : HttpRequest) : Task<Result<string, IResult>> = taskResult {
