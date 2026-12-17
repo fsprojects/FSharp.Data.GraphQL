@@ -119,15 +119,19 @@ let private createCollectionError
 let rec private tryCreateCollectionCopier (collectionType : Type) : (obj -> obj) voption =
     ReflectionHelper.tryCreateCollectionFactory collectionType
     |> ValueOption.map (fun create ->
+        // Created when a collection that is not of the type has to be copied: a collection of its own items, such as
+        // a type that inherits ResizeArray of itself, would build the copier of its items, which is its own, forever,
+        // while a collection of the type is returned as it is and never needs the copier of its items
         let copyItem =
-            match ReflectionHelper.tryGetItemType collectionType with
-            | ValueSome itemType -> createItemCopier itemType
-            | ValueNone -> id
+            lazy
+                (match ReflectionHelper.tryGetItemType collectionType with
+                 | ValueSome itemType -> createItemCopier itemType
+                 | ValueNone -> id)
         fun value ->
             match value with
             | null -> null
             | value when collectionType.IsInstanceOfType value -> value
-            | :? System.Collections.IEnumerable as items -> items |> Seq.cast<obj> |> Seq.map copyItem |> Seq.toList |> create
+            | :? System.Collections.IEnumerable as items -> items |> Seq.cast<obj> |> Seq.map copyItem.Value |> Seq.toList |> create
             | value -> value)
 
 /// Creates the function that prepares an item of a list that a variable holds for the list it is passed to. The variable
