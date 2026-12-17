@@ -18,6 +18,7 @@
     <Content Include="integration-introspection.json" />
     <Content Include="reserved_scalar_input_date_introspection.json" />
     <Content Include="reserved_scalar_object_date_introspection.json" />
+    <Content Include="client_field_names_introspection.json" />
     <None Include="operation.graphql">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
@@ -32,6 +33,7 @@
     <Compile Include="SwapiLocalProviderTests.fs" />
     <Compile Include="SwapiRemoteProviderTests.fs" />
     <Compile Include="WebSocketTests.fs" />
+    <Compile Include="ClientFieldNameTests.fs" />
   </ItemGroup>
 
   <ItemGroup>
