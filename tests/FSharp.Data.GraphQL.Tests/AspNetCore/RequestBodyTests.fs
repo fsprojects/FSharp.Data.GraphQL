@@ -271,6 +271,49 @@ let ``Multipart request with a map that is not an object of variable paths is an
     |> assertProblem StatusCodes.Status400BadRequest RequestBody.InvalidMultipartTitle
 }
 
+// The JSON parser accepts an escape sequence that is half of a surrogate pair, and the string only fails to decode when a path
+// is read from it: the decoder throws InvalidOperationException, which is not a JsonException
+[<Theory>]
+[<InlineData("""{"0":["variables.\uD800"]}""")>]
+[<InlineData("""{"0":["variables.\uDC00"]}""")>]
+[<InlineData("""{"0":["variables.\uD800x"]}""")>]
+[<InlineData("""{"0":["variables.\uD800\u0041"]}""")>]
+[<InlineData("""{"0":["variables.file"],"1":["variables.\uD800"]}""")>]
+let ``Multipart request with a map path that has an unpaired surrogate is answered with 400`` (map : string) : Task = task {
+    let body = multipartBody (clientStyleParts map)
+
+    let! response = postTextAsync MultipartContentType body
+
+    response
+    |> assertProblem StatusCodes.Status400BadRequest RequestBody.InvalidMultipartTitle
+    Assert.Contains ($"'%s{RequestBody.MapField}'", problemDetail response, StringComparison.Ordinal)
+}
+
+[<Fact>]
+let ``URL-encoded request with a map path that has an unpaired surrogate is answered with 400`` () : Task = task {
+    let map = """{"0":["variables.\uD800"]}"""
+    let form =
+        $"%s{RequestBody.OperationsField}=%s{Uri.EscapeDataString ValidOperations}&%s{RequestBody.MapField}=%s{Uri.EscapeDataString map}"
+
+    let! response = postTextAsync MediaTypeNames.Application.FormUrlEncoded form
+
+    response
+    |> assertProblem StatusCodes.Status400BadRequest RequestBody.InvalidMultipartTitle
+    Assert.Contains ($"'%s{RequestBody.MapField}'", problemDetail response, StringComparison.Ordinal)
+}
+
+// The form readers replace what they cannot decode, so the handler never gets such a string, but the validation takes any string.
+// The inline data holds the code unit instead of the character, since a lone surrogate cannot be written into a test report.
+[<Theory>]
+[<InlineData(0xD800)>]
+[<InlineData(0xDC00)>]
+let ``Map text with an unpaired surrogate character is invalid`` (codeUnit : int) =
+    let map = String.Concat ("""{"0":["variables.""", string (char codeUnit), """"]}""")
+
+    match RequestBody.validateMap map with
+    | Error detail -> Assert.Contains ($"'%s{RequestBody.MapField}'", detail, StringComparison.Ordinal)
+    | Ok () -> fail $"Expected a map holding the unpaired surrogate U+%04X{codeUnit} to be invalid, but it is valid"
+
 [<Fact>]
 let ``Multipart request over the form body length limit is answered with 413`` () : Task = task {
     let body = multipartBody (clientStyleParts """{"0":["variables.file"]}""")
