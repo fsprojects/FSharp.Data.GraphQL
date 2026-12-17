@@ -63,6 +63,10 @@ module internal PersistedQueries =
     [<Literal>]
     let ExtensionsParameterName = "extensions"
 
+    /// The member of a request body carrying the request extensions
+    [<Literal>]
+    let ExtensionsMemberName = "extensions"
+
     /// Forbids caching the answer, so that the full query the client sends next is not answered from a cache
     let notSupportedCacheControl = StringValues "private, no-cache, must-revalidate"
 
@@ -137,41 +141,69 @@ and [<Sealed>] internal PersistedQueryRequestConverter () =
             | false, _ -> true
         | _ -> false
 
+    /// <summary>
+    /// Whether the member <paramref name="path"/> leads to from the JSON value the reader is at is truthy in JavaScript,
+    /// leaving the reader at the end of that value. With duplicate members the last one counts, as in JSON.parse.
+    /// </summary>
+    static member IsTruthyAt (reader : byref<Utf8JsonReader>, path : string list) : bool =
+        match path with
+        | [] -> PersistedQueryRequestConverter.IsTruthy (&reader)
+        | name :: rest ->
+            let mutable isTruthy = false
+            if reader.TokenType = JsonTokenType.StartObject then
+                // Each property name is followed by its value
+                while reader.Read () && reader.TokenType <> JsonTokenType.EndObject do
+                    let isNext = reader.ValueTextEquals name
+                    reader.Read () |> ignore
+                    if isNext then
+                        isTruthy <- PersistedQueryRequestConverter.IsTruthyAt (&reader, rest)
+                    else
+                        reader.Skip ()
+            else
+                // A value that is not an object holds no member
+                reader.Skip ()
+            isTruthy
+
     override _.Read (reader, _, _) =
-        let mutable isRequested = false
-        if reader.TokenType = JsonTokenType.StartObject then
-            // Each property name is followed by its value; with duplicate members the last one counts, as in JSON.parse
-            while reader.Read () && reader.TokenType <> JsonTokenType.EndObject do
-                let isPersistedQuery = reader.ValueTextEquals PersistedQueries.ExtensionName
-                reader.Read () |> ignore
-                if isPersistedQuery then
-                    isRequested <- PersistedQueryRequestConverter.IsTruthy (&reader)
-                else
-                    reader.Skip ()
-        else
-            // Extensions that are not an object ask for nothing, as they hold no persistedQuery member
-            reader.Skip ()
-        PersistedQueryRequest isRequested
+        PersistedQueryRequest (PersistedQueryRequestConverter.IsTruthyAt (&reader, [ PersistedQueries.ExtensionName ]))
 
     override _.Write (_, _, _) = raise (NotSupportedException "Persisted query requests are only read.")
 
 /// <summary>
-/// The members of a GraphQL over HTTP request body that <see cref="GQLRequestContent"/> does not carry.
+/// A GraphQL over HTTP request body as the request handler reads it: a <see cref="GQLRequestContent"/>, unless its
+/// <c>extensions</c> ask for a persisted query, which leaves out the query <see cref="GQLRequestContent"/> requires.
 /// </summary>
 /// <remarks>
-/// Only the request handler reads it, alongside <see cref="GQLRequestContent"/>, so the public request type stays unchanged.
+/// <para>It lets the handler deserialize a request once and leaves the public request type unchanged.</para>
+/// <para>It is a struct rather than a union for the reason <see cref="PersistedQueryRequest"/> is not a record.</para>
 /// </remarks>
-[<Struct>]
-type internal GQLRequestEnvelope = {
-    /// <summary>
-    /// Whether the <c>extensions</c> member of the request asks for a persisted query, the only extension the handler reads.
-    /// </summary>
-    /// <remarks>
-    /// <see cref="Skippable{T}"/>, as the optional members of <see cref="GQLRequestContent"/>, because the configured
-    /// FSharp.SystemTextJson converter rejects a body that leaves out a value option member.
-    /// </remarks>
-    Extensions : PersistedQueryRequest Skippable
-}
+[<Struct; JsonConverter(typeof<GQLRequestEnvelopeConverter>)>]
+type internal GQLRequestEnvelope
+    /// <param name="request">The request, or <see cref="ValueNone"/> when it asks for a persisted query.</param>
+    (request : GQLRequestContent voption) =
+
+    /// The request, or ValueNone when it asks for a persisted query
+    member _.Request = request
+
+/// <summary>Reads a <see cref="GQLRequestEnvelope"/> from the body of a request.</summary>
+and [<Sealed>] internal GQLRequestEnvelopeConverter () =
+    inherit JsonConverter<GQLRequestEnvelope> ()
+
+    let persistedQueryHashPath = [ PersistedQueries.ExtensionsMemberName; PersistedQueries.ExtensionName ]
+
+    // A null body goes to the deserializer of GQLRequestContent too, which reports it as any other value but an object
+    override _.HandleNull = true
+
+    override _.Read (reader, _, options) =
+        // A copy of the reader looks ahead for the persisted query hash, so that the request is deserialized only once
+        let mutable lookahead = reader
+        if PersistedQueryRequestConverter.IsTruthyAt (&lookahead, persistedQueryHashPath) then
+            reader.Skip ()
+            GQLRequestEnvelope ValueNone
+        else
+            GQLRequestEnvelope (ValueSome (JsonSerializer.Deserialize<GQLRequestContent> (&reader, options)))
+
+    override _.Write (_, _, _) = raise (NotSupportedException "GraphQL request envelopes are only read.")
 
 /// Handles GraphQL requests using a provided root schema.
 type DefaultGraphQLRequestHandler<'Root>
@@ -360,20 +392,10 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
     member _.CheckOperationType () = taskResult {
 
         let checkAnonymousFieldsOnly (ctx : HttpContext) = taskResult {
-            // Read ahead of the request itself, which cannot be bound without the query a persisted query request leaves out
             let! envelope = ctx.TryBindJsonAsync<GQLRequestEnvelope>(GQLRequestContent.expectedJSON)
-            do!
-                envelope.Extensions
-                |> Skippable.toValueOption
-                |> ValueOption.exists _.IsRequested
-                |> ensureNotPersistedQuery
-
-            // Binding the envelope read a JSON body to its end, while a form's operations field is read again from the parsed form
-            let body = ctx.Request.Body
-            if body.CanSeek then
-                body.Seek (0L, SeekOrigin.Begin) |> ignore
-
-            let! gqlRequest = ctx.TryBindJsonAsync<GQLRequestContent>(GQLRequestContent.expectedJSON)
+            // The envelope carries no request when it asks for a persisted query
+            do! ensureNotPersistedQuery envelope.Request.IsNone
+            let gqlRequest = envelope.Request.Value
             let! ast = Parser.parseOrIResult ctx.Request.Path.Value gqlRequest.Query
             let operationName = gqlRequest.OperationName |> Skippable.toValueOption
 
