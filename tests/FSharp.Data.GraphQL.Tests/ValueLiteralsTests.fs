@@ -20,6 +20,9 @@ type Meeting = { Title : string; Host : Attendee }
 
 type Draft = { Title : string; Note : string Skippable }
 
+/// Its flag is the CLR type of an enum, not an option around it
+type Toggle = { Flag : int voption }
+
 /// Receives the user ID through its constructor, but exposes it under another name
 type Anonymous (userId : string) =
     member _.Id = userId
@@ -156,6 +159,42 @@ let ``Enum values that are options themselves must be matched as they are`` () =
     print flagType (ValueNone : int voption)
     |> equals (ValueSome "UNSET")
     print flagType (ValueSome 1) |> equals (ValueSome "SET")
+
+[<Fact>]
+let ``Enum values that are options must be matched in nullable input object fields`` () =
+    let flagType =
+        Define.Enum<int voption>("Flag", [ Define.EnumValue ("UNSET", ValueNone); Define.EnumValue ("SET", ValueSome 1) ])
+    let toggleType = Define.InputObject<Toggle>("Toggle", [ Define.Input ("flag", Nullable flagType) ])
+    print toggleType { Flag = ValueSome 1 }
+    |> equals (ValueSome "{flag: SET}")
+    print toggleType { Flag = ValueNone }
+    |> equals (ValueSome "{flag: UNSET}")
+
+[<Fact>]
+let ``Enum values that are null must be printed as their names`` () =
+    let versionType =
+        Define.Enum<int option>("OptionalVersion", [ Define.EnumValue ("UNSET", None); Define.EnumValue ("FIRST", Some 1) ])
+    print versionType (None : int option)
+    |> equals (ValueSome "UNSET")
+    // A present option with nothing in it wraps the null that the enum maps to a value
+    print (Nullable versionType) (Some (None : int option))
+    |> equals (ValueSome "UNSET")
+    print (Nullable versionType) (Some (Some 1))
+    |> equals (ValueSome "FIRST")
+    // While a missing option is a null itself
+    print (Nullable versionType) (None : int option option)
+    |> equals (ValueSome "null")
+
+[<Fact>]
+let ``Scalar values that serialize to null must have no literal`` () =
+    let emptyType : ScalarDefinition<int option> =
+        Define.Scalar ("Empty", (fun _ -> Error "Not used"), (fun _ -> Some None))
+    print emptyType (Some 1) |> equals ValueNone
+    print (ListOf emptyType) [ Some 1 ] |> equals ValueNone
+    // The JSON converters of F# write an empty value option as a null
+    let convertedType : ScalarDefinition<int voption> =
+        Define.Scalar ("Converted", (fun _ -> Error "Not used"), (fun _ -> Some ValueNone))
+    print convertedType (ValueSome 1) |> equals ValueNone
 
 [<Fact>]
 let ``Scalar values that are options themselves must be serialized as they are`` () =
