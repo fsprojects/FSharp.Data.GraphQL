@@ -339,6 +339,26 @@ module Ast =
     let private tryFindInArrayOption (finder : 'T -> bool) = ValueOption.bind (Array.vtryFind finder)
 
     /// <summary>
+    /// Compares fields of the document along with the types that they are selected on. Selections with the same identity
+    /// pass or fail a check alike, however many fragment spreads bring the field into them.
+    /// </summary>
+    /// <remarks>
+    /// The field is compared by reference, as equal fields written twice are two selections of the document. The type is
+    /// part of the identity because a document built in code may select one field object on different types.
+    /// </remarks>
+    let private selectedFieldComparer =
+        HashIdentity.FromFunctions<struct (Field * string * bool)>
+            (fun struct (field, typeName, inFragment) ->
+                HashCode.Combine (LanguagePrimitives.PhysicalHash field, StringComparer.Ordinal.GetHashCode typeName, inFragment))
+            (fun struct (field, typeName, inFragment) struct (otherField, otherTypeName, otherInFragment) ->
+                LanguagePrimitives.PhysicalEquality field otherField
+                && inFragment = otherInFragment
+                && String.Equals (typeName, otherTypeName, StringComparison.Ordinal))
+
+    let private selectedField (selection : SelectionInfo) =
+        struct (selection.Field, selection.FragmentOrParentType.Name, selection.FragmentType.IsSome)
+
+    /// <summary>
     /// Makes a check of a selected field run only once for a field that passes it.
     /// </summary>
     /// <remarks>
@@ -347,20 +367,20 @@ module Ast =
     /// spreads times the size of a field, such as that of its arguments, and the document limits do not bound that product.
     /// </para>
     /// <para>
-    /// A field has one place in the document, and so one type that it is selected on. Its selections pass or fail alike and
-    /// differ only in the path, which a failure reports, so a failing field is checked wherever it is selected.
+    /// The selections of a field on one type pass or fail alike and differ only in the path, which a failure reports, so
+    /// a failing field is checked wherever it is selected.
     /// </para>
     /// </remarks>
     let private checkOncePerField (check : SelectionInfo -> ValidationResult<GQLProblemDetails>) =
-        // Equal fields written twice are still two selections of the document
-        let passedFields = HashSet<Field> (HashIdentity.Reference)
+        let passedFields = HashSet<struct (Field * string * bool)> (selectedFieldComparer)
         fun (selection : SelectionInfo) ->
-            if passedFields.Contains selection.Field then
+            let field = selectedField selection
+            if passedFields.Contains field then
                 Success
             else
                 let result = check selection
                 if result.IsSuccess then
-                    passedFields.Add selection.Field |> ignore
+                    passedFields.Add field |> ignore
                 result
 
     let private onAllSelections (ctx : ValidationContext) (onSelection : SelectionInfo -> ValidationResult<GQLProblemDetails>) =
@@ -482,7 +502,7 @@ module Ast =
     /// The size of a selection set before its fragment spreads are inlined.
     [<Struct>]
     type private SelectionSetShape = {
-        /// The number of fields, inline fragments and fragment spreads, nested ones included.
+        /// The number of fields, inline fragments and fragment spreads, nested ones included, and of their directives.
         Selections : int64
         /// The deepest nesting level; the selection set itself is level 1, and each field selection set, inline fragment and fragment spread adds one.
         Depth : int
@@ -502,12 +522,18 @@ module Ast =
             if not selectionSet.IsEmpty && level > depth then
                 depth <- level
             for selection in selectionSet do
-                selections <- selections + 1L
+                // The directives of a selection are validated wherever a spread brings it, so they count along with it
                 match selection with
-                | Field field when not field.SelectionSet.IsEmpty -> pending.Push (struct (field.SelectionSet, level + 1))
-                | Field _ -> ()
-                | InlineFragment fragment -> pending.Push (struct (fragment.SelectionSet, level + 1))
-                | FragmentSpread spread -> spreads.Add (struct (spread.Name, level))
+                | Field field ->
+                    selections <- selections + 1L + int64 field.Directives.Length
+                    if not field.SelectionSet.IsEmpty then
+                        pending.Push (struct (field.SelectionSet, level + 1))
+                | InlineFragment fragment ->
+                    selections <- selections + 1L + int64 fragment.Directives.Length
+                    pending.Push (struct (fragment.SelectionSet, level + 1))
+                | FragmentSpread spread ->
+                    selections <- selections + 1L + int64 spread.Directives.Length
+                    spreads.Add (struct (spread.Name, level))
         { Selections = selections; Depth = depth; Spreads = spreads.ToArray () }
 
     let private getFragmentShapes (fragments : Dictionary<string, FragmentDefinition>) =
@@ -600,7 +626,8 @@ module Ast =
             |> List.filter (fun fragment -> not (cyclic.Contains fragment.Name.Value))
 
     /// <summary>
-    /// The number of selections and the nesting depth that validating the document inlines, saturated at <paramref name="selectionCap"/>.
+    /// The number of selections, counting their directives, and the nesting depth that validating the document inlines, the
+    /// number saturated at <paramref name="selectionCap"/>.
     /// </summary>
     /// <remarks>
     /// <para>
@@ -1188,50 +1215,58 @@ module Ast =
             |> getFragmentAndParentTypes
             |> ValidationResult.collect (checkFragmentSpreadIsPossibleInSelection))
 
-    let private checkInputValue (schemaInfo : SchemaInfo) (variables : VariableDefinition list voption) (selection : SelectionInfo) =
-        let rec checkIsCoercible (tref : IntrospectionTypeRef) (argName : string) (value : InputValue) =
-            // A function, so that no error is built for the values that are valid
-            let canNotCoerce () =
-                AstError.AsResult (
-                    $"Argument field or value named '%s{argName}' can not be coerced. It does not match a valid literal representation for the type.",
-                    selection.Path
-                )
+    let private canNotCoerce (path : FieldPath) (argName : string) =
+        AstError.AsResult (
+            $"Argument field or value named '%s{argName}' can not be coerced. It does not match a valid literal representation for the type.",
+            path
+        )
+
+    /// <summary>
+    /// Checks that the value can be coerced to the type, passing each variable that it references to
+    /// <paramref name="checkVariable"/> along with the name of the argument or input field that takes the variable.
+    /// </summary>
+    let private checkIsCoercible
+        (schemaInfo : SchemaInfo)
+        (path : FieldPath)
+        (checkVariable : string -> string -> ValidationResult<GQLProblemDetails>)
+        =
+        let rec check (tref : IntrospectionTypeRef) (argName : string) (value : InputValue) =
             match value with
             | NullValue when tref.Kind = TypeKind.NON_NULL ->
                 AstError.AsResult (
                     $"Argument '%s{argName}' value can not be coerced. It's type is non-nullable but the argument has a null value.",
-                    selection.Path
+                    path
                 )
             | NullValue -> Success
-            | _ when tref.Kind = TypeKind.NON_NULL -> checkIsCoercible tref.OfType.Value argName value
+            | _ when tref.Kind = TypeKind.NON_NULL -> check tref.OfType.Value argName value
             | IntValue _ ->
                 match tref.Name, tref.Kind with
                 | ValueSome ("ID" | "Int" | "Long" | "Float"), TypeKind.SCALAR -> Success
-                | _ -> canNotCoerce ()
+                | _ -> canNotCoerce path argName
             | FloatValue _ ->
                 match tref.Name, tref.Kind with
                 | ValueSome "Float", TypeKind.SCALAR -> Success
-                | _ -> canNotCoerce ()
+                | _ -> canNotCoerce path argName
             | BooleanValue _ ->
                 match tref.Name, tref.Kind with
                 | ValueSome "Boolean", TypeKind.SCALAR -> Success
-                | _ -> canNotCoerce ()
+                | _ -> canNotCoerce path argName
             | StringValue _ ->
                 let invalidScalars = [| "Int"; "Float"; "Boolean" |]
                 match tref.Name, tref.Kind with
                 | (ValueSome x, TypeKind.SCALAR) when not (Array.contains x invalidScalars) -> Success
                 | (ValueSome x, TypeKind.INPUT_OBJECT) when x = FileType.Name -> Success
-                | _ -> canNotCoerce ()
+                | _ -> canNotCoerce path argName
             | EnumValue _ ->
                 match tref.Kind with
                 | TypeKind.ENUM -> Success
-                | _ -> canNotCoerce ()
+                | _ -> canNotCoerce path argName
             | ListValue values ->
                 match tref.Kind with
                 | TypeKind.LIST when tref.OfType.IsSome ->
                     values
-                    |> ValidationResult.collect (checkIsCoercible tref.OfType.Value argName)
-                | _ -> canNotCoerce ()
+                    |> ValidationResult.collect (check tref.OfType.Value argName)
+                | _ -> canNotCoerce path argName
             | ObjectValue props ->
                 match tref.Kind with
                 | TypeKind.OBJECT
@@ -1253,7 +1288,7 @@ module Ast =
                                 then
                                     AstError.AsResult (
                                         $"Can not coerce argument '%s{argName}'. Argument definition '%s{tref.Name.Value}' have a required field '%s{kvp.Key}', but that field does not exist in the literal value for the argument.",
-                                        selection.Path
+                                        path
                                     )
                                 else
                                     Success)
@@ -1261,47 +1296,84 @@ module Ast =
                             props
                             |> ValidationResult.collect (fun kvp ->
                                 match Map.tryFind kvp.Key fieldMap with
-                                | Some fieldTypeRef -> checkIsCoercible fieldTypeRef kvp.Key kvp.Value
+                                | Some fieldTypeRef -> check fieldTypeRef kvp.Key kvp.Value
                                 | None ->
                                     AstError.AsResult (
                                         $"Can not coerce argument '%s{argName}'. The field '%s{kvp.Key}' is not a valid field in the argument definition.",
-                                        selection.Path
+                                        path
                                     ))
                         canCoerceFields @@ canCoerceProps
-                    | ValueNone -> canNotCoerce ()
-                | _ -> canNotCoerce ()
-            | VariableName varName ->
-                let variableDefinition =
-                    variables
-                    |> ValueOption.defaultValue []
-                    |> List.vtryPick (fun v ->
-                        if v.VariableName = varName then
-                            ValueSome (v, schemaInfo.TryGetInputType (v.Type))
-                        else
-                            ValueNone)
-                match variableDefinition with
-                | ValueSome (vdef, Some vtype) when vdef.DefaultValue.IsSome -> checkIsCoercible vtype argName vdef.DefaultValue.Value
-                | ValueSome (vdef, None) when vdef.DefaultValue.IsSome -> canNotCoerce ()
-                | _ -> Success
+                    | ValueNone -> canNotCoerce path argName
+                | _ -> canNotCoerce path argName
+            | VariableName varName -> checkVariable argName varName
+        check
+
+    /// <summary>
+    /// Checks the default value of the variable against its declared type. A default value is a constant, so a variable in
+    /// one can not be coerced: following it would never end for a default that refers to its own variable.
+    /// </summary>
+    let private checkVariableDefault (schemaInfo : SchemaInfo) (path : FieldPath) (argName : string) (variable : VariableDefinition) =
+        match variable.DefaultValue with
+        | None -> Success
+        | Some defaultValue ->
+            match schemaInfo.TryGetInputType (variable.Type) with
+            | Some typeRef -> checkIsCoercible schemaInfo path (fun name _ -> canNotCoerce path name) typeRef argName defaultValue
+            | None -> canNotCoerce path argName
+
+    /// The variables of a definition whose default values do not match their types. The first definition of a name wins.
+    let private getVariablesWithInvalidDefaults (schemaInfo : SchemaInfo) (variables : VariableDefinition list) =
+        let names = HashSet<string> (StringComparer.Ordinal)
+        let invalid = Dictionary<string, VariableDefinition> (StringComparer.Ordinal)
+        for variable in variables do
+            if
+                names.Add variable.VariableName
+                && not (checkVariableDefault schemaInfo [] variable.VariableName variable).IsSuccess
+            then
+                invalid.Add (variable.VariableName, variable)
+        invalid
+
+    /// Checks the argument values of the selected field and records the names of the variables that they reference.
+    let private checkInputValue
+        (schemaInfo : SchemaInfo)
+        (invalidDefaults : Dictionary<string, VariableDefinition>)
+        (usedVariables : HashSet<string>)
+        (selection : SelectionInfo)
+        =
+        let checkVariable (argName : string) (varName : string) =
+            usedVariables.Add varName |> ignore
+            match invalidDefaults.TryGetValue varName with
+            | true, variable -> checkVariableDefault schemaInfo selection.Path argName variable
+            | false, _ -> Success
         selection.Field.Arguments
         |> ValidationResult.collect (fun arg ->
-            let argumentTypeRef =
-                selection.InputValues
-                |> Array.tryPick (fun x -> if x.Name = arg.Name then Some x.Type else None)
-            match argumentTypeRef with
-            | Some argumentTypeRef -> checkIsCoercible argumentTypeRef arg.Name arg.Value
-            | None -> Success)
+            match selection.InputValues |> Array.vtryFind (fun x -> x.Name = arg.Name) with
+            | ValueSome input -> checkIsCoercible schemaInfo selection.Path checkVariable input.Type arg.Name arg.Value
+            | ValueNone -> Success)
 
     let internal validateInputValues (ctx : ValidationContext) =
+        // The values of a field that passes this check pass it in every definition, apart from the defaults of the
+        // variables that they reference. So a field that passed is checked again only for a definition where the default
+        // of one of those variables is invalid, instead of again for every definition that spreads its fragment
+        let passedFields = Dictionary<struct (Field * string * bool), HashSet<string>> (selectedFieldComparer)
         ctx.Definitions
         |> ValidationResult.collect (fun def ->
-            let struct (vars, selectionSet) =
+            let struct (variables, selectionSet) =
                 match def with
-                | OperationDefinitionInfo odef -> struct (ValueSome odef.Definition.VariableDefinitions, odef.SelectionSet)
-                | FragmentDefinitionInfo fdef -> struct (ValueNone, fdef.SelectionSet)
-            // The variables, and so the outcome of the check, are those of one definition
+                | OperationDefinitionInfo odef -> struct (odef.Definition.VariableDefinitions, odef.SelectionSet)
+                | FragmentDefinitionInfo fdef -> struct ([], fdef.SelectionSet)
+            let invalidDefaults = getVariablesWithInvalidDefaults ctx.Schema variables
             selectionSet
-            |> ValidationResult.collect (checkOncePerField (checkInputValue ctx.Schema vars)))
+            |> ValidationResult.collect (fun selection ->
+                let field = selectedField selection
+                match passedFields.TryGetValue field with
+                | true, usedVariables when invalidDefaults.Count = 0 || not (invalidDefaults.Keys |> Seq.exists usedVariables.Contains) ->
+                    Success
+                | _ ->
+                    let usedVariables = HashSet<string> (StringComparer.Ordinal)
+                    let result = checkInputValue ctx.Schema invalidDefaults usedVariables selection
+                    if result.IsSuccess then
+                        passedFields.TryAdd (field, usedVariables) |> ignore
+                    result))
 
     let rec private getDistinctDirectiveNamesInSelection (path : FieldPath) (selection : Selection) : (FieldPath * Set<string>) list =
         match selection with

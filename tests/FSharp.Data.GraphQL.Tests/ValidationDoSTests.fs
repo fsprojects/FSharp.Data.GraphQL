@@ -10,9 +10,14 @@ open System.Threading.Tasks
 open Xunit
 
 open FSharp.Data.GraphQL
+open FSharp.Data.GraphQL.Ast
 open FSharp.Data.GraphQL.Types
 open FSharp.Data.GraphQL.Validation
 open FSharp.Data.GraphQL.Validation.Ast
+
+type Item = { Name : string }
+
+let private ItemType = Define.InputObject<Item> ("Item", [ Define.Input ("name", StringType) ])
 
 #nowarn "40"
 
@@ -43,6 +48,7 @@ and QueryType : ObjectDef<obj> =
                 for name in [ "a"; "b"; "c"; "d"; "e" ] do
                     Define.Field (name, StringType, (fun _ _ -> ""))
                 Define.Field ("list", StringType, [ Define.Input ("x", ListOf IntType) ], (fun _ _ -> ""))
+                Define.Field ("items", StringType, [ Define.Input ("x", ListOf ItemType) ], (fun _ _ -> ""))
             ]
     )
 
@@ -532,13 +538,63 @@ let ``Validation reports a failing field for every selection of it`` () =
     |> errorMessages
     |> equals (List.replicate 4 "Field 'zz' is not defined in schema type 'Query'.")
 
+let private canNotCoerce name =
+    $"Argument field or value named '%s{name}' can not be coerced. It does not match a valid literal representation for the type."
+
 [<Fact>]
 let ``Validation checks the field of a fragment against the variables of each operation spreading it`` () =
     validate """query A($v: Int) { ...F } query B($v: Int = "text") { ...F } fragment F on Query { list(x: [$v]) }"""
     |> errorMessages
-    |> equals [
-        "Argument field or value named 'x' can not be coerced. It does not match a valid literal representation for the type."
-    ]
+    |> equals [ canNotCoerce "x" ]
+
+[<Fact>]
+let ``Validation of a list argument selected by many operations checks its literals once`` () =
+    // Checking the items again in each of the operations builds the fields of the input type for each of a million items
+    let items = String.Join (", ", Seq.replicate 1_000 """{ name: "x" }""")
+    let operations = String.Join (" ", Seq.init 1_000 (fun i -> $"query Q%i{i} {{ ...F }}"))
+    let document = Parser.parse $"%s{operations} fragment F on Query {{ items(x: [%s{items}]) }}"
+    let struct (result, allocated) =
+        runIsolated (fun () -> allocatedBy (fun () -> validateDocument introspectionSchema document))
+    result |> equals Success
+    Assert.InRange (allocated, 0L, 64L * 1024L * 1024L)
+
+[<Theory>]
+[<InlineData("query($a: Int = $a) { list(x: [$a]) }", 1)>]
+[<InlineData("query($a: Int = $b, $b: Int = $a) { list(x: [$a, $b]) }", 2)>]
+let ``Validation of a variable default that refers to a variable terminates`` (document : string) (errorCount : int) =
+    runIsolated (fun () -> validate document |> errorMessages)
+    |> equals (List.replicate errorCount (canNotCoerce "x"))
+
+[<Fact>]
+let ``Validation checks a field that a document built in code reuses on another type`` () =
+    let document =
+        match (Parser.parse "{ me { id } }").Definitions with
+        | [ OperationDefinition ({ SelectionSet = [ Field me ] } as operation) ] ->
+            // The selection of `id` is one object, selected on the type of `me` and again on the query type
+            { Definitions = [ OperationDefinition { operation with SelectionSet = [ Field me; yield! me.SelectionSet ] } ] }
+        | _ -> failwith "Unexpected document"
+    validateDocument introspectionSchema document
+    |> errorMessages
+    |> equals [ "Field 'id' is not defined in schema type 'Query'." ]
+
+[<Fact>]
+let ``Document size counts the directives of selections`` () =
+    let document =
+        "{ a @include(if: true) @skip(if: false) ... @include(if: true) { b } ...F @include(if: true) } \
+         fragment F on Query { c @include(if: true) }"
+    let struct (selections, _) = measureDocument Int64.MaxValue (Parser.parse document)
+    // The operation: a with two directives, the inline fragment with one and its b, the spread with one and the c with one
+    // that it inlines. The fragment definition: c with one directive
+    selections |> equals 12L
+
+[<Fact>]
+let ``Directives of a fragment spread many times are rejected`` () =
+    // Validation reports duplicate directives once, yet expands those of a fragment once for each spread of it
+    let directives = String.replicate 1_000 " @defer"
+    let spreads = String.Join (" ", Seq.replicate 5_000 "...F")
+    let document = Parser.parse $"{{ %s{spreads} }} fragment F on Query {{ ... on Query%s{directives} {{ a }} }}"
+    runIsolated (fun () -> validateDocument introspectionSchema document |> errorMessages)
+    |> equals [ tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections ]
 
 [<Fact>]
 let ``Validation reporting fifty thousand errors completes quickly`` () =

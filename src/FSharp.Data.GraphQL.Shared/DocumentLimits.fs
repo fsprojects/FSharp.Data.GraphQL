@@ -16,8 +16,8 @@ module DocumentLimitsDefaults =
     /// <summary>
     /// The maximum number of selections that the validation of a document may inline.
     /// <para>
-    /// Fields, inline fragments and fragment spreads are counted after fragment spreads are inlined, over all the
-    /// operations and fragment definitions of the document.
+    /// Fields, inline fragments, fragment spreads and the directives of each of them are counted after fragment spreads are
+    /// inlined, over all the operations and fragment definitions of the document.
     /// </para>
     /// <para>
     /// Validation and planning take time in proportion to this number, so a higher limit lets a small document
