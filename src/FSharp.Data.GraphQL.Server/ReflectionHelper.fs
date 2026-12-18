@@ -223,9 +223,13 @@ module internal ReflectionHelper =
             builderType.GetMethods (BindingFlags.Public ||| BindingFlags.Static)
             |> Array.where (fun method ->
                 String.Equals (method.Name, "CreateRange", StringComparison.Ordinal)
-                && method.IsGenericMethodDefinition
                 && method.GetParameters().Length = 1)
-            |> Array.vchoose (tryCloseOverItems itemType)
+            // The builder of one collection type, unlike one of a generic collection type, has a method that is not generic
+            |> Array.vchoose (fun method ->
+                if method.IsGenericMethodDefinition then
+                    tryCloseOverItems itemType method
+                else
+                    ValueSome method)
             |> Array.vtryFind (fun method ->
                 Type.(=) (method.GetParameters().[0].ParameterType, itemsType)
                 && collectionType.IsAssignableFrom method.ReturnType))
