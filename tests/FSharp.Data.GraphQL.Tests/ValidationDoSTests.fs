@@ -789,6 +789,51 @@ let ``Field merging rule reports as many errors as validation is asked for`` () 
     |> List.last
     |> equals "Too many validation errors, error limit reached. Validation aborted."
 
+/// <summary>
+/// The context of the document in a schema whose field items returns the interface Item, implemented by the object types
+/// T0 to T5, whose field value has a type of its own each: Int, Long, Boolean, Float, String and ID.
+/// </summary>
+let private getValueTypesContext (document : string) =
+    let itemType = Define.Interface<obj> ("Item", [ Define.Field ("id", StringType) ])
+    let implementation (name : string) (value : FieldDef<obj>) =
+        Define.Object<obj>(
+            name,
+            [ Define.Field ("id", StringType, (fun _ _ -> "")); value ],
+            interfaces = [ itemType ],
+            isTypeOf = (fun _ -> false)
+        )
+    let types = [
+        implementation "T0" (Define.Field ("value", IntType, (fun _ _ -> 0)))
+        implementation "T1" (Define.Field ("value", LongType, (fun _ _ -> 0L)))
+        implementation "T2" (Define.Field ("value", BooleanType, (fun _ _ -> false)))
+        implementation "T3" (Define.Field ("value", FloatType, (fun _ _ -> 0.0)))
+        implementation "T4" (Define.Field ("value", StringType, (fun _ _ -> "")))
+        implementation "T5" (Define.Field ("value", IDType, (fun _ _ -> "")))
+    ]
+    let queryType =
+        Define.Object<obj>("Query", [ Define.Field ("items", Nullable itemType, (fun _ _ -> Option<obj>.None)) ])
+    let config = { SchemaConfig.Default with Types = List.ofSeq (Seq.cast<NamedDef> types) }
+    getContextIn (Schema (queryType, config = config)) document
+
+let private differentReturnTypes (responseName : string) =
+    $"Field name or alias '%s{responseName}' appears two times, but they do not have the same return types in the scope of the parent type."
+
+[<Fact>]
+let ``Field merging rule counts the errors of all the response names against the error limit`` () =
+    // The six object types give each response name six types of fields, which makes five errors of their own, and the error
+    // limit is five: the first response name uses the whole of it, so the second one can report one error more at most,
+    // instead of the five errors that it would report alone
+    let limit = 5
+    let selectionsOf (responseName : string) =
+        String.Join (" ", Seq.init 6 (fun i -> $"... on T%i{i} {{ %s{responseName}: value }}"))
+    let first = selectionsOf "first"
+    let second = selectionsOf "second"
+    let context = getValueTypesContext $"fragment F on Item {{ %s{first} %s{second} }}"
+    let errors =
+        runIsolated (fun () -> validateFieldSelectionMergingWithin limit context |> errorMessages)
+    errors
+    |> equals [ yield! List.replicate limit (differentReturnTypes "first"); differentReturnTypes "second" ]
+
 [<Fact>]
 let ``Field merging of many fields with the same response name completes quickly`` () =
     // Comparing every pair of these fields would take hundreds of millions of comparisons
@@ -1199,21 +1244,22 @@ let private shapeSchema =
         )
     )
 
-[<Fact>]
-let ``Input value rule reports every error of a value in order for each operation spreading it`` () =
-    // The fragment is wrong in every way a value can be, and uses variables whose default values are wrong in the
-    // operations in other ways: the errors of each use are reported at the path of the operation that spreads the fragment,
-    // in the order of the value, and the errors of a default value are reported where the variable is used
-    let context =
-        getContextIn
-            shapeSchema
-            """fragment F on Query {
+/// The fragment is wrong in every way a value can be, and uses variables whose default values are wrong in the operations
+/// in other ways
+let private wrongValueDocument =
+    """fragment F on Query {
   shape(point: { x: $x, label: 1, extra: 2 }, points: [{ x: 1, y: $y }, $p, null, "s", $p], id: null)
 }
 query Q1($x: Int = "bad", $y: Int = 1.5, $p: Point = { x: "no" }) { ...F }
 query Q2($x: Int = 1, $p: Point = { x: 1, y: 2 }) { ...F }
 query Q3 { ...F }
 query Q4($x: Nope = 1, $y: Int = 1) { ...F }"""
+
+[<Fact>]
+let ``Input value rule reports every error of a value in order for each operation spreading it`` () =
+    // The errors of each use are reported at the path of the operation that spreads the fragment, in the order of the
+    // value, and the errors of a default value are reported where the variable is used
+    let context = getContextIn shapeSchema wrongValueDocument
     // What is wrong with the value, apart from the variables in it
     let wrongValue = [
         missingField "point" "Point" "y"
@@ -1258,6 +1304,67 @@ query Q4($x: Nope = 1, $y: Int = 1) { ...F }"""
     errors
     |> List.map (fun error -> String.Join (">", errorPath error), error.Message)
     |> equals expected
+
+[<Fact>]
+let ``Input value rule reports the same first errors of a value in order whatever the error limit is`` () =
+    // Whichever error the limit stops at, the errors up to it are those that are reported without a limit, which keeps the
+    // positions of the uses of the variables and of the errors of the values merged in order
+    let context = getContextIn shapeSchema wrongValueDocument
+    let reported () =
+        validateInputValues context
+        |> errorsOf
+        |> List.map (fun error -> errorPath error, error.Message)
+    let allErrors = runIsolated reported
+    Assert.NotEmpty allErrors
+    for limit in 0 .. allErrors.Length do
+        let limited =
+            runIsolated (fun () ->
+                use _ = ErrorLimit.within limit
+                reported ())
+        // One error beyond the limit is enough to know that validation reports too many
+        equals (limit, List.truncate (limit + 1) allErrors) (limit, List.truncate (limit + 1) limited)
+
+/// The errors, up to the error limit, of a query whose variable $p has a default value with three errors, each of which
+/// every use of the variable reports for the argument that uses it
+let private reportedWithDefaultValueErrors (limit : int) (selection : string) =
+    let context = getContextIn shapeSchema $"query Q($p: Point = {{ extra: 1 }}) {{ %s{selection} }}"
+    runIsolated (fun () ->
+        use _ = ErrorLimit.within limit
+        validateInputValues context |> errorsOf)
+
+[<Fact>]
+let ``Input value rule stops at the error limit within the errors of the second use of a default value`` () =
+    let limit = 3
+    let errors = reportedWithDefaultValueErrors limit "shape(points: [$p, $p], id: 1)"
+    // The first use of the variable reports its three errors, and the second one the error beyond the limit, not all three
+    errors
+    |> List.map _.Message
+    |> equals [
+        missingField "points" "Point" "x"
+        missingField "points" "Point" "y"
+        unknownField "points" "extra"
+        missingField "points" "Point" "x"
+    ]
+    errors
+    |> List.map errorPath
+    |> equals (List.replicate (limit + 1) [ "Q"; "shape" ])
+
+[<Fact>]
+let ``Input value rule stops at the error limit within the errors of a use of a default value that follows other errors`` () =
+    let limit = 3
+    let errors = reportedWithDefaultValueErrors limit "shape(points: [1, 2, $p], id: 1)"
+    // The two items that are not input objects are errors, so the use of the variable reports two of its three errors
+    errors
+    |> List.map _.Message
+    |> equals [
+        cannotCoerce "points"
+        cannotCoerce "points"
+        missingField "points" "Point" "x"
+        missingField "points" "Point" "y"
+    ]
+    errors
+    |> List.map errorPath
+    |> equals (List.replicate (limit + 1) [ "Q"; "shape" ])
 
 [<Fact>]
 let ``Unused variable rule does not follow the fragments of an operation without variables`` () =

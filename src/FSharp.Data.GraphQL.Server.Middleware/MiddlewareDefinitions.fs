@@ -34,14 +34,23 @@ type internal QueryWeightMiddleware (threshold : float, reportToMetadata : bool)
             // would visit a shared plan once for every path to it: exponentially often with the nesting of abstract
             // fields. Each plan is therefore measured once, as the weight it adds and the highest the sum gets while
             // adding it, both from the sum before it.
+            //
+            // The sum of the fields of the operation is the sum of the plan, whereas the sum of the fields of a plan below them
+            // is relative to the sum before that plan, and a weight can be negative, so a relative sum over the threshold does
+            // not make the sum of the plan exceed it. Only the fields of the operation are therefore measured up to the first
+            // field that takes the sum over the threshold, as the plan is rejected at that field whatever follows it. The
+            // plans below the fields are still measured in full, each once.
             let measures = Dictionary<ExecutionInfoKind, struct (float * float)> (HashIdentity.Reference)
-            let rec measureFields (fields : ExecutionInfo list) =
+            let rec measureFields (stopOverThreshold : bool) (fields : ExecutionInfo list) =
                 let mutable total = 0.0
                 let mutable peak = -infinity
-                for field in fields do
-                    let struct (fieldTotal, fieldPeak) = measureField field
+                let mutable remaining = fields
+                // A peak that is not a number is over the threshold too, as it is not within it
+                while not remaining.IsEmpty && (not stopOverThreshold || peak <= threshold) do
+                    let struct (fieldTotal, fieldPeak) = measureField remaining.Head
                     peak <- max peak (total + fieldPeak)
                     total <- total + fieldTotal
+                    remaining <- remaining.Tail
                 struct (total, peak)
             and measureField (field : ExecutionInfo) =
                 let weight = getWeight field
@@ -61,8 +70,8 @@ type internal QueryWeightMiddleware (threshold : float, reportToMetadata : bool)
                         match kind with
                         | ResolveValue -> struct (0.0, -infinity)
                         | SelectFields fields
-                        | ResolveDeferredFragment (_, _, _, fields) -> measureFields fields
-                        | ResolveAbstraction typeFields -> typeFields |> Map.toList |> List.collect snd |> measureFields
+                        | ResolveDeferredFragment (_, _, _, fields) -> measureFields false fields
+                        | ResolveAbstraction typeFields -> typeFields |> Map.toList |> List.collect snd |> measureFields false
                         | ResolveCollection item
                         | ResolveDeferred item
                         | ResolveStreamed (item, _)
@@ -116,7 +125,7 @@ type internal QueryWeightMiddleware (threshold : float, reportToMetadata : bool)
                     | ResolveDeferred item
                     | ResolveStreamed (item, _)
                     | ResolveLive item -> exceedingWeight below 0.0 [ item ]
-            let struct (total, peak) = measureFields fields
+            let struct (total, peak) = measureFields true fields
             if peak <= threshold then
                 (true, total)
             else

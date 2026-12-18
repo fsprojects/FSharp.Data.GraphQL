@@ -1073,6 +1073,15 @@ module Ast =
             this.ErrorCount <- this.ErrorCount + 1
             AstError.AsResult (message, path)
 
+        /// <summary>
+        /// The items, up to the one after which the rule is over the budget: the items after it are not enumerated.
+        /// </summary>
+        /// <remarks>
+        /// <see cref="ValidationResult.collect"/> counts the errors of the items it is given only, whereas the budget is
+        /// that of the rule: the groups of fields that precede a group may have used it up, or nearly.
+        /// </remarks>
+        member this.WithinBudget (items : 'T seq) = items |> Seq.takeWhile (fun _ -> not this.IsOverBudget)
+
         /// The path of a field selected under the field with the parent path
         member _.PathOf (parent : ObjectTypePath voption, selection : SelectionInfo) =
             let parentType = selection.FragmentOrParentType
@@ -1122,8 +1131,9 @@ module Ast =
             let kinds = HashSet<struct (ObjectTypePath * int)> ()
             let earlier = EarlierFields ()
             Seq.zip fields signatures
+            |> state.WithinBudget
             |> ValidationResult.collect (fun (struct (field, path), signature) ->
-                if state.IsOverBudget || not (kinds.Add (struct (path, signature))) then
+                if not (kinds.Add (struct (path, signature))) then
                     Success
                 else
                     let conflicting = earlier.FindConflict (path, signature)
@@ -1145,8 +1155,15 @@ module Ast =
     /// Checks fields that share a response name, and then the fields they select, all together.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// Checking them as one group covers every pair of them, and every field of the document is in one group only, so the
     /// rule does not revisit the fields however deep fields with the same response name are nested.
+    /// </para>
+    /// <para>
+    /// The groups are checked one after another, and the errors of all of them count against the number that the rule
+    /// reports: a group reports no more once its errors and those of the groups before it are more than that number, rather
+    /// than as many as it would report on its own.
+    /// </para>
     /// </remarks>
     let rec private fieldsCanMerge (state : FieldMergingState) (fields : struct (SelectionInfo * ObjectTypePath)[]) =
         if state.IsOverBudget then
@@ -1158,6 +1175,7 @@ module Ast =
             let sameShape =
                 fieldsByType
                 |> Seq.skip 1
+                |> state.WithinBudget
                 |> ValidationResult.collect (fun _ ->
                     state.Report (
                         $"Field name or alias '%s{first.AliasOrName}' appears two times, but they do not have the same return types in the scope of the parent type.",
@@ -1167,6 +1185,7 @@ module Ast =
             sameShape
             @@ identical
             @@ (fieldsByType
+                |> state.WithinBudget
                 |> ValidationResult.collect (fun fieldsOfType ->
                     seq {
                         for struct (field, path) in fieldsOfType do
@@ -1878,6 +1897,34 @@ module Ast =
         /// The type of the variable is not an input type that the schema defines, so each use is an error
         | UnknownType
 
+    /// <summary>
+    /// A cursor over the positions, in order, of the events of a value that are errors in an operation: either the errors of
+    /// the value apart from the variables in it, or the uses of a single variable.
+    /// </summary>
+    [<Sealed>]
+    type private ErrorPositions
+        /// <param name="positions">The positions in the events of the value, in order, of at least one event.</param>
+        /// <param name="variable">The definition of the variable whose uses the positions are, or nothing for the errors of the value.</param>
+        (positions : int[], variable : VariableDefinition voption) =
+
+        let mutable index = 0
+
+        /// The variable whose uses the positions are, or nothing for the errors of the value apart from the variables in it
+        member _.Variable = variable
+
+        /// The position of the event that is next
+        member _.Current = positions[index]
+
+        /// Moves on to the next event, and whether there is one
+        member _.MoveNext () =
+            index <- index + 1
+            index < positions.Length
+
+    /// Orders the cursors by the position each is at. No two are at the same position, as an event is an error of the value
+    /// or a use of one variable, so a sorted set of them keeps every one.
+    let private byCurrentPosition =
+        Comparer<ErrorPositions>.Create (fun first second -> first.Current.CompareTo second.Current)
+
     let private checkInputValue
         (state : InputValueState)
         (variables : IReadOnlyDictionary<string, VariableDefinition>)
@@ -1885,68 +1932,65 @@ module Ast =
         =
         let schemaInfo = state.Schema
         let report (message : string) = AstError.AsResult (message, selection.Path)
+        // What the uses of the variable are in an operation that defines it with a default value, which is nothing when the
+        // default value can be coerced
+        let variableErrors (definition : VariableDefinition) =
+            match schemaInfo.TryGetInputType definition.Type with
+            | Some variableType ->
+                let defaults = state.GetDiagnostics (true, variableType, definition.DefaultValue.Value)
+                if defaults.Reasons.Length > 0 then ValueSome (InvalidDefaultValue defaults) else ValueNone
+            | None -> ValueSome UnknownType
         // Reports every error of the value in order, from what was found in the value once: run only once the value or the
         // default value of a variable used in it is known not to coerce, so that a valid value is walked once per document
         // instead of once per operation, and an invalid value is walked once instead of once per operation reporting it
         let reportDiagnostics (argumentName : string) (diagnostics : ValueDiagnostics) =
-            let limit = ErrorLimit.current ()
-            // Only the uses of a variable that the operation defines can be errors, and only if the default value of the
-            // variable can not be coerced or the type of the variable is not known: the others are not gone through
-            let failing = Dictionary<string, VariableErrors> (StringComparer.Ordinal)
-            let positions = ResizeArray<int> ()
-            let consider (variableName : string) (uses : int[]) (definition : VariableDefinition) =
-                match definition.DefaultValue with
-                | Some defaultValue ->
-                    let errors =
-                        match schemaInfo.TryGetInputType definition.Type with
-                        | Some variableType ->
-                            let defaults = state.GetDiagnostics (true, variableType, defaultValue)
-                            if defaults.Reasons.Length > 0 then ValueSome (InvalidDefaultValue defaults) else ValueNone
-                        | None -> ValueSome UnknownType
-                    match errors with
-                    | ValueSome errors ->
-                        failing.Add (variableName, errors)
-                        // Every use is an error, so those beyond the limit are never reported
-                        let count = if limit = Int32.MaxValue then uses.Length else min uses.Length (limit + 1)
-                        for index in 0 .. count - 1 do
-                            positions.Add uses[index]
-                    | ValueNone -> ()
-                | None -> ()
+            // The errors of the value apart from the variables in it, and the uses of the variables that the operation
+            // defines with a default value: the others are not errors, and so not gone through. All the uses of a variable are
+            // errors when its default value can not be coerced or its type is not known, and none otherwise, which is found
+            // when a use of the variable is reached: the default value is coerced once for the document, so every use after
+            // the first finds that again at once.
+            let pending = SortedSet<ErrorPositions> (byCurrentPosition)
+            if diagnostics.Reasons.Length > 0 then
+                pending.Add (ErrorPositions (diagnostics.Reasons, ValueNone)) |> ignore
+            let consider (usePositions : int[]) (definition : VariableDefinition) =
+                if definition.DefaultValue.IsSome then
+                    pending.Add (ErrorPositions (usePositions, ValueSome definition)) |> ignore
             // The smaller of the variables of the operation and those of the value is walked, as in defaultValuesAreCoercible
             let uses = diagnostics.Uses
             if variables.Count <= uses.Count then
                 for KeyValue (variableName, definition) in variables do
                     match uses.TryGetValue variableName with
-                    | true, usePositions -> consider variableName usePositions definition
+                    | true, usePositions -> consider usePositions definition
                     | false, _ -> ()
             else
                 for KeyValue (variableName, usePositions) in uses do
                     match variables.TryGetValue variableName with
-                    | true, definition -> consider variableName usePositions definition
+                    | true, definition -> consider usePositions definition
                     | false, _ -> ()
-            let ordered =
-                if positions.Count = 0 then
-                    diagnostics.Reasons
-                else
-                    positions.AddRange diagnostics.Reasons
-                    positions.Sort ()
-                    positions.ToArray ()
-            ordered
-            |> ValidationResult.collect (fun position ->
-                let diagnostic = diagnostics.Events[position]
-                match diagnostic.Kind with
-                | DiagnosticKind.VariableUse ->
-                    match failing[diagnostic.FieldName] with
-                    | InvalidDefaultValue defaults ->
-                        // The default value is reported for the argument or input field that uses the variable
-                        let useName =
-                            match diagnostic.Name with
-                            | null -> argumentName
-                            | useName -> useName
-                        defaults.Events
-                        |> ValidationResult.collect (fun reason -> report (describe useName reason))
-                    | UnknownType -> report (describe argumentName diagnostic)
-                | _ -> report (describe argumentName diagnostic))
+            // The errors are made one at a time, in the order of the value, and handed to a single collector, so the replay
+            // stops at the limit even when a single use of a variable adds more errors than that, and neither the uses that
+            // follow nor the default values of the variables that are used after them are looked at.
+            seq {
+                while pending.Count > 0 do
+                    let source = pending.Min
+                    pending.Remove source |> ignore
+                    let diagnostic = diagnostics.Events[source.Current]
+                    let failure = source.Variable |> ValueOption.bind variableErrors
+                    if source.Variable.IsNone || failure.IsSome then
+                        if source.MoveNext () then
+                            pending.Add source |> ignore
+                        match failure with
+                        | ValueSome (InvalidDefaultValue defaults) ->
+                            // The default value is reported for the argument or input field that uses the variable
+                            let useName =
+                                match diagnostic.Name with
+                                | null -> argumentName
+                                | useName -> useName
+                            for reason in defaults.Events do
+                                yield report (describe useName reason)
+                        | _ -> yield report (describe argumentName diagnostic)
+            }
+            |> ValidationResult.collect id
         selection.Field.Arguments
         |> ValidationResult.collect (fun arg ->
             match selection.InputValues |> Array.vtryFind (fun x -> x.Name = arg.Name) with

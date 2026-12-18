@@ -1780,7 +1780,8 @@ let ``Query weight: Randomized queries are rejected and weighed like the sums th
     let random = Random 20_261_217
     for _ in 1..300 do
         let selections = [
-            for root in 0 .. random.Next (0, 2) -> {
+            // Several fields of the operation, as the sum of the weights of the fields before a field is that of the plan
+            for root in 0 .. random.Next (0, 4) -> {
                 Alias = $"r{root}"
                 Field = "root"
                 Selection = generateSelections random 1 $"r{root}_"
@@ -1821,6 +1822,57 @@ let ``Query weight: Randomized queries are rejected and weighed like the sums th
                     fail $"Expected the request to be accepted or rejected for its weight, but got%s{Environment.NewLine}%A{result.Content}"
                     false
             equals expected (describe rejected (result.Metadata.TryFind<float>("queryWeight")))
+
+/// The plan of a query with two fields of the same type: the first selects a field of the weight, and the second selects a
+/// field that can not be measured, as its definition is missing, so that reading its weight fails
+let private planWithUnmeasurableSecondField (heavyWeight : float) =
+    let childType =
+        Define.Object<obj>(
+            "Child",
+            [
+                Define.Field("heavy", StringType, (fun _ _ -> "h")).WithQueryWeight(heavyWeight)
+                Define.Field("light", StringType, (fun _ _ -> "l")).WithQueryWeight(0.5)
+            ]
+        )
+    let queryType = Define.Object<obj>("Query", [ Define.Field("child", childType, (fun _ _ -> obj ())) ])
+    let executor = Executor (Schema queryType)
+    let plan =
+        match executor.CreateExecutionPlan "{ first: child { heavy } second: child { light } }" with
+        | Ok plan -> plan
+        | Error (struct (_, errors)) -> failwith $"Expected an execution plan, but the query was rejected:%s{Environment.NewLine}%A{errors}"
+    match plan.Fields with
+    | [ first; second ] ->
+        match second.Kind with
+        | SelectFields [ light ] ->
+            let unmeasurable = { light with Definition = Unchecked.defaultof<_> }
+            { plan with Fields = [ first; { second with Kind = SelectFields [ unmeasurable ] } ] }
+        | kind -> failwith $"Expected the second field to select a field, but it is %A{kind}"
+    | fields -> failwith $"Expected two fields, but got %i{fields.Length}"
+
+[<Fact>]
+let ``Query weight: A rejected request is not measured past the first field of the operation that exceeds the threshold`` () =
+    // The weight below the first field of the operation takes the sum over the threshold, so the request is rejected with
+    // that weight, whatever the fields after it weigh: the weight of the field below the second field can not even be read
+    let plan = planWithUnmeasurableSecondField 5.0
+    let result = applyQueryWeightMiddleware plan 1.0
+    match result with
+    | RequestError errors -> errors |> equals expectedThresholdErrors
+    | _ -> fail $"Expected the request to be rejected for its weight, but got%s{Environment.NewLine}%A{result.Content}"
+    result.Metadata.TryFind<float>("queryWeight")
+    |> equals (ValueSome 5.0)
+
+[<Fact>]
+let ``Query weight: A weight that is not a number takes the sum over the threshold, so the fields after it are not measured`` () =
+    // A number that is not one is not within the threshold, so the request is rejected where the weight is found, as it is
+    // for a weight that is higher than the threshold
+    let plan = planWithUnmeasurableSecondField nan
+    let result = applyQueryWeightMiddleware plan 1.0
+    match result with
+    | RequestError errors -> errors |> equals expectedThresholdErrors
+    | _ -> fail $"Expected the request to be rejected for its weight, but got%s{Environment.NewLine}%A{result.Content}"
+    result.Metadata.TryFind<float>("queryWeight")
+    |> ValueOption.map roundTrip
+    |> equals (ValueSome "NaN")
 
 [<Fact>]
 let ``Object list filter: Must not read a filter argument of another type as an object list filter`` () =
