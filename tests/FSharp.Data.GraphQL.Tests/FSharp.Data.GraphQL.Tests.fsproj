@@ -39,6 +39,7 @@
     <Compile Include="Helpers and Extensions\AsyncValTests.fs" />
     <Compile Include="Helpers and Extensions\NameValueLookupTests.fs" />
     <Compile Include="Helpers and Extensions\ObservableExtensionsTests.fs" />
+    <Compile Include="Helpers and Extensions\ReflectionHelperTests.fs" />
     <Compile Include="PropertyTrackingTests.fs" />
     <Compile Include="AbstractionTests.fs" />
     <Compile Include="TypeValidationTests.fs" />
@@ -105,7 +106,6 @@
     <Compile Include="AspNetCore/WebSocketConnectionTests.fs" />
     <Compile Include="TaskSeqFieldTests.fs" />
     <Compile Include="AssemblyInfo.fs" />
-    <Compile Include="Helpers and Extensions\ReflectionHelperTests.fs" />
   </ItemGroup>
 
   <ItemGroup>
