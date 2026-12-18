@@ -1,6 +1,9 @@
 namespace FSharp.Data.GraphQL.Testing.Tests
 
 open System
+open System.Reflection
+open System.Reflection.Emit
+open System.Threading.Tasks
 open Microsoft.VisualStudio.TestTools.UnitTesting
 open FSharp.Data.GraphQL.Testing
 open FSharp.Data.GraphQL.Testing.Tests.DiscoverySamples
@@ -12,12 +15,31 @@ type TestDiscoveryGuardTests () =
 
     static let samplesNamespace = "FSharp.Data.GraphQL.Testing.Tests.DiscoverySamples."
 
+    // What the message says about the closure MSTest rejects: the type the closure makes the inherited test return, and the closure
+    static let intClosure = "returns Int32 in GenericReturnTestsBase<Int32>"
+
     static let problemOf (problems : DiscoveryProblem list) (memberName : string) =
         Assert.ContainsSingle (
             (fun (problem : DiscoveryProblem) -> String.Equals (problem.MemberName, samplesNamespace + memberName, StringComparison.Ordinal)),
             problems,
             $"The guard must report exactly one problem of %s{memberName}"
         )
+
+    // What the expectations of the tests are written in: the member name without the namespace of the samples, and the kind
+    static let namesAndKinds (problems : DiscoveryProblem list) =
+        problems
+        |> List.map (fun problem -> struct (problem.MemberName.Substring samplesNamespace.Length, problem.Kind))
+
+    // An assembly of its own with one public test class deriving from `baseType`, which lives in another assembly, as a base class
+    // of a referenced library does
+    static let assemblyDerivingFrom (baseType : Type) : Assembly =
+        let assembly = AssemblyBuilder.DefineDynamicAssembly (AssemblyName "DiscoveryGuardRunners", AssemblyBuilderAccess.Run)
+        let moduleBuilder = assembly.DefineDynamicModule "DiscoveryGuardRunners"
+        let runner = moduleBuilder.DefineType ("DiscoveryGuardRunners.DerivedTests", TypeAttributes.Public ||| TypeAttributes.Class, baseType)
+        runner.DefineDefaultConstructor MethodAttributes.Public |> ignore
+        runner.SetCustomAttribute (CustomAttributeBuilder (nonNull (typeof<TestClassAttribute>.GetConstructor Type.EmptyTypes), [||]))
+        runner.CreateType () |> ignore
+        assembly
 
     [<TestMethod>]
     member _.``Every test in this assembly is discoverable`` () =
@@ -28,7 +50,10 @@ type TestDiscoveryGuardTests () =
         let expected = [
             struct ("AbstractTestContextTests.TestContext", DiscoveryProblemKind.InvalidTestContextProperty)
             struct ("AbstractTests.test in an abstract class nothing derives from", DiscoveryProblemKind.AbstractTestClass)
+            struct ("BrokenInheritedTestsBase.inherited internal test", DiscoveryProblemKind.NonPublicTestMethod)
+            struct ("BrokenInheritedTestsBase.inherited static test", DiscoveryProblemKind.StaticTestMethod)
             struct ("GenericReturnTestsBase`1.returns the type argument", DiscoveryProblemKind.UnsupportedReturnType)
+            struct ("GenericStaticTestsBase`1.generic static test", DiscoveryProblemKind.StaticTestMethod)
             struct ("GenericTests`1", DiscoveryProblemKind.GenericTestClass)
             struct ("MissingTestClassTests.test without TestClass", DiscoveryProblemKind.MissingTestClass)
             struct ("ModuleLevelTests.module-level test", DiscoveryProblemKind.ModuleLevelTestMethod)
@@ -45,14 +70,11 @@ type TestDiscoveryGuardTests () =
             struct ("UnsupportedReturnTypeTests.returns Task of unit", DiscoveryProblemKind.UnsupportedReturnType)
             struct ("UnsupportedReturnTypeTests.returns int", DiscoveryProblemKind.UnsupportedReturnType)
         ]
-        let actual =
-            TestDiscoveryGuard.FindProblems samplesAssembly
-            |> List.map (fun problem -> struct (problem.MemberName.Substring samplesNamespace.Length, problem.Kind))
         // Sorted the same way on both sides: the guard orders by member name, the expectation is written alphabetically
         Assert.StructurallyEquals (
             expected
             |> List.sortWith (fun struct (left, _) struct (right, _) -> String.CompareOrdinal (left, right)),
-            actual,
+            namesAndKinds (TestDiscoveryGuard.FindProblems samplesAssembly),
             "The guard must report each broken sample, and nothing else"
         )
 
@@ -156,7 +178,7 @@ type TestDiscoveryGuardTests () =
             "What the closure makes of the return type is what MSTest rejects"
         )
         Assert.Contains (
-            "returns Int32 in GenericReturnTestsBase<Int32>",
+            intClosure,
             problem.Message,
             StringComparison.Ordinal,
             "The message must name the return type of the closure and the closure"
@@ -173,6 +195,176 @@ type TestDiscoveryGuardTests () =
                 "A generic base no test class derives from has no return type to check, so only its missing test class is reported"
             )
         Assert.AreEqual (DiscoveryProblemKind.MissingTestClass, orphan.Kind, "The base itself has no TestClass attribute")
+
+    [<TestMethod>]
+    member _.``A test class is judged for the tests it inherits from a generic base that is not given`` () =
+        let problem =
+            Assert.ContainsSingle (
+                TestDiscoveryGuard.FindProblems [ typeof<IntReturnTests> ],
+                "The inherited test returning int must be reported, although its generic base is not among the given types"
+            )
+        Assert.AreEqual (
+            DiscoveryProblemKind.UnsupportedReturnType,
+            problem.Kind,
+            "What the closure makes of the return type is what MSTest rejects"
+        )
+        Assert.AreEqual (
+            $"%s{samplesNamespace}GenericReturnTestsBase`1.returns the type argument",
+            problem.MemberName,
+            "The problem must be named after the generic definition, not after the closure with the assembly of its type argument"
+        )
+        Assert.Contains (
+            intClosure,
+            problem.Message,
+            StringComparison.Ordinal,
+            "The message must name the return type of the closure and the closure"
+        )
+        let withBase =
+            Assert.ContainsSingle (
+                TestDiscoveryGuard.FindProblems [ typedefof<GenericReturnTestsBase<_>>; typeof<IntReturnTests> ],
+                "The inherited test returning int must be reported once when its generic base is given as well"
+            )
+        Assert.AreEqual (withBase.MemberName, problem.MemberName, "The problem must have the same name whether the base is given or not")
+        Assert.AreEqual (withBase.Message, problem.Message, "The problem must read the same whether the base is given or not")
+
+    [<TestMethod>]
+    member _.``A test class inheriting valid tests from a base that is not given has no problems`` () =
+        Assert.IsEmpty (
+            TestDiscoveryGuard.FindProblems [ typeof<TaskReturnTests> ],
+            "A closure that makes the inherited test return Task is a test MSTest runs"
+        )
+        Assert.IsEmpty (
+            TestDiscoveryGuard.FindProblems [ typeof<ClosedGenericTests> ],
+            "A closure of a generic base whose test returns unit is a test MSTest runs"
+        )
+        Assert.IsEmpty (
+            TestDiscoveryGuard.FindProblems [ typeof<InheritedTests> ],
+            "The test of an abstract base runs through its test class, so the base is not missing a test class when it is not given"
+        )
+
+    [<TestMethod>]
+    member _.``A generic base that is not given is judged once for all the closures the given test classes derive from`` () =
+        let problem =
+            Assert.ContainsSingle (
+                TestDiscoveryGuard.FindProblems [ typeof<TaskReturnTests>; typeof<IntReturnTests> ],
+                "The closure with int must be reported once, and the closure with Task not at all"
+            )
+        Assert.Contains (
+            intClosure,
+            problem.Message,
+            StringComparison.Ordinal,
+            "The message must name the closure that MSTest rejects"
+        )
+
+    [<TestMethod>]
+    member _.``A closure of a generic base that is given is judged as given, and the closures that are not are judged as inherited`` () =
+        let problem =
+            Assert.ContainsSingle (
+                TestDiscoveryGuard.FindProblems [ typeof<GenericReturnTestsBase<int>>; typeof<IntReturnTests> ],
+                "The closure the test class derives from is given, so it must be reported once, not again as inherited"
+            )
+        Assert.AreEqual (DiscoveryProblemKind.UnsupportedReturnType, problem.Kind, "The test returns int in the given closure")
+        // Another test class derives from a closure that is not given, which makes the generic base judged as inherited as well
+        Assert.ContainsSingle (
+            TestDiscoveryGuard.FindProblems [ typeof<GenericReturnTestsBase<int>>; typeof<IntReturnTests>; typeof<TaskReturnTests> ],
+            "The given closure with int must still be reported once, not again in the generic base judged for the closure with Task"
+        )
+        |> ignore
+        let problems =
+            TestDiscoveryGuard.FindProblems [ typeof<GenericReturnTestsBase<Task>>; typeof<IntReturnTests> ]
+        Assert.HasCount (2, problems, "The given closure has no test class, and the closure the test class derives from is not given")
+        let rejected =
+            Assert.ContainsSingle (
+                (fun (problem : DiscoveryProblem) -> problem.Kind.IsUnsupportedReturnType),
+                problems,
+                "The closure with int, which the test class derives from, must be judged although another closure is given"
+            )
+        Assert.Contains (
+            intClosure,
+            rejected.Message,
+            StringComparison.Ordinal,
+            "The message must name the closure that MSTest rejects"
+        )
+        Assert.ContainsSingle (
+            (fun (problem : DiscoveryProblem) -> problem.Kind.IsMissingTestClass),
+            problems,
+            "The given closure with Task, which no given test class derives from, must be reported as missing its test class"
+        )
+        |> ignore
+
+    [<TestMethod>]
+    member _.``A defect of an inherited generic base that no closure changes is reported once under the generic definition`` () =
+        let problem =
+            Assert.ContainsSingle (
+                TestDiscoveryGuard.FindProblems [ typeof<ClosedGenericStaticTests> ],
+                "The static test the test class inherits from its generic base must be reported, although the base is not given"
+            )
+        Assert.AreEqual (DiscoveryProblemKind.StaticTestMethod, problem.Kind, "The test is static in every closure")
+        Assert.AreEqual (
+            $"%s{samplesNamespace}GenericStaticTestsBase`1.generic static test",
+            problem.MemberName,
+            "The problem must be named after the generic definition, not after the closure with the assembly of its type argument"
+        )
+        let withDefinition =
+            Assert.ContainsSingle (
+                TestDiscoveryGuard.FindProblems [ typedefof<GenericStaticTestsBase<_>>; typeof<ClosedGenericStaticTests> ],
+                "The static test must be reported once when the generic definition is given as well"
+            )
+        Assert.AreEqual (problem.MemberName, withDefinition.MemberName, "The problem must have the same name whether the base is given or not")
+        Assert.ContainsSingle (
+            TestDiscoveryGuard.FindProblems [ typeof<GenericStaticTestsBase<int>>; typeof<ClosedGenericStaticTests> ],
+            "The static test must be reported once when the closure the test class derives from is given as well"
+        )
+        |> ignore
+
+    [<TestMethod>]
+    member _.``A test class is judged for the tests it inherits from a base class that is not given`` () =
+        let expected = [
+            struct ("BrokenInheritedTestsBase.inherited internal test", DiscoveryProblemKind.NonPublicTestMethod)
+            struct ("BrokenInheritedTestsBase.inherited static test", DiscoveryProblemKind.StaticTestMethod)
+        ]
+        Assert.StructurallyEquals (
+            expected,
+            namesAndKinds (TestDiscoveryGuard.FindProblems [ typeof<BrokenInheritedTests> ]),
+            "The broken tests of the base class two levels up must be reported, and the valid test of the class in between not"
+        )
+        Assert.StructurallyEquals (
+            expected,
+            namesAndKinds (TestDiscoveryGuard.FindProblems [ typeof<BrokenInheritedTestsBase>; typeof<BrokenInheritedTests> ]),
+            "The broken tests must be reported once when their base class is given as well"
+        )
+        Assert.StructurallyEquals (
+            expected,
+            namesAndKinds (TestDiscoveryGuard.FindProblems [ typeof<BrokenInheritedTestsMiddle>; typeof<BrokenInheritedTests> ]),
+            "The broken tests must be reported once when only the class between them and the test class is given"
+        )
+        Assert.StructurallyEquals (
+            expected,
+            namesAndKinds (TestDiscoveryGuard.FindProblems [ typeof<BrokenInheritedTests>; typeof<OtherBrokenInheritedTests> ]),
+            "The broken tests must be reported once however many given test classes inherit them"
+        )
+
+    [<TestMethod>]
+    member _.``A test class is judged for the tests it inherits from a base class of another assembly`` () =
+        let assembly = assemblyDerivingFrom typeof<BrokenInheritedTestsBase>
+        let typesOfAssembly : Type seq = assembly.GetTypes ()
+        Assert.DoesNotContain<Type> (
+            typeof<BrokenInheritedTestsBase>,
+            typesOfAssembly,
+            "The base class lives in another assembly, so the types of the test assembly never include it"
+        )
+        Assert.StructurallyEquals (
+            [
+                struct ("BrokenInheritedTestsBase.inherited internal test", DiscoveryProblemKind.NonPublicTestMethod)
+                struct ("BrokenInheritedTestsBase.inherited static test", DiscoveryProblemKind.StaticTestMethod)
+            ],
+            namesAndKinds (TestDiscoveryGuard.FindProblems assembly),
+            "The guard must report the broken tests the test class of the assembly inherits from the other assembly"
+        )
+        Assert.IsEmpty (
+            TestDiscoveryGuard.FindProblems (assemblyDerivingFrom typeof<InheritedTestsBase>),
+            "The guard must accept the valid test the test class of the assembly inherits from the other assembly"
+        )
 
     [<TestMethod>]
     member _.``Valid tests produce no problems`` () =
@@ -199,7 +391,7 @@ type TestDiscoveryGuardTests () =
         let message =
             failureOf (fun () -> TestDiscoveryGuard.AssertNoProblems (samplesAssembly, "The samples are broken on purpose"))
         Assert.Contains (
-            "TestDiscoveryGuard found 18 problem(s) in FSharp.Data.GraphQL.Testing.Tests.DiscoverySamples that make MSTest skip or reject tests.",
+            "TestDiscoveryGuard found 21 problem(s) in FSharp.Data.GraphQL.Testing.Tests.DiscoverySamples that make MSTest skip or reject tests.",
             message,
             StringComparison.Ordinal,
             "The failure must count the problems and name the assembly"

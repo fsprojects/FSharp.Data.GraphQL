@@ -198,6 +198,52 @@ type IntReturnTests () =
     /// An int.
     override _.Create () = 42
 
+/// An abstract base without the TestClass attribute holding two tests the test classes deriving from it cannot run: one that is
+/// not public (UTA007), and a static one, which MSTest does not even see through a derived class.
+[<AbstractClass>]
+type BrokenInheritedTestsBase () =
+
+    /// Static.
+    [<TestMethod>]
+    static member ``inherited static test`` () = ()
+
+    /// Internal.
+    [<TestMethod>]
+    member internal _.``inherited internal test`` () = ()
+
+/// An abstract class between the broken base and the test classes, whose own test is valid: the guard follows the whole chain
+/// of base classes of a test class.
+[<AbstractClass>]
+type BrokenInheritedTestsMiddle () =
+    inherit BrokenInheritedTestsBase ()
+
+    /// Runs as a test of the classes deriving from it.
+    [<TestMethod>]
+    member _.``test of the middle class`` () = ()
+
+/// A test class inheriting the broken tests through the middle class.
+[<TestClass>]
+type BrokenInheritedTests () =
+    inherit BrokenInheritedTestsMiddle ()
+
+/// Another test class inheriting the same broken tests: they are one problem each, not one per test class.
+[<TestClass>]
+type OtherBrokenInheritedTests () =
+    inherit BrokenInheritedTestsMiddle ()
+
+/// A generic abstract base without the TestClass attribute whose test is static, whatever closure a test class gives it.
+[<AbstractClass>]
+type GenericStaticTestsBase<'T> () =
+
+    /// Static.
+    [<TestMethod>]
+    static member ``generic static test`` () = ignore typeof<'T>
+
+/// The test class closing the generic base with int: its inherited test is static.
+[<TestClass>]
+type ClosedGenericStaticTests () =
+    inherit GenericStaticTestsBase<int> ()
+
 /// A static test method (UTA007).
 [<TestClass>]
 type StaticTestMethodTests () =

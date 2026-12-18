@@ -1,6 +1,7 @@
 namespace FSharp.Data.GraphQL.Testing
 
 open System
+open System.Collections.Generic
 open System.Reflection
 open System.Runtime.InteropServices
 open System.Threading.Tasks
@@ -95,6 +96,13 @@ type DiscoveryProblem = {
 /// derived test classes is therefore fine, and so is a generic one: MSTest sees its methods in the closure the test class
 /// derives from, so a method returning a type parameter is valid when that closure makes it <c>Task</c> or <c>ValueTask</c>.
 /// </para>
+/// <para>
+/// MSTest runs the test methods a test class inherits like its own, and rejects them under the same rules, wherever the base
+/// class lives. The guard therefore judges the test methods the checked types declare and the ones their test classes inherit
+/// from base classes outside them, such as the base classes of a referenced library, which
+/// <see cref="M:System.Reflection.Assembly.GetTypes"/> never includes. A base class that is not among the checked types needs no
+/// test class of its own: the test classes deriving from it run its tests.
+/// </para>
 /// </summary>
 [<AbstractClass; Sealed>]
 type TestDiscoveryGuard private () =
@@ -181,6 +189,14 @@ type TestDiscoveryGuard private () =
             runner :: inherited
         else
             inherited
+
+    // The base classes of `runner`, the nearest first, up to but not including `Object`, which declares no test methods. A generic
+    // base is the closure `runner` derives from, with its type arguments filled in
+    static let rec baseTypesOf (runner : Type) : Type list =
+        match runner.BaseType with
+        | null -> []
+        | baseType when baseType = typeof<obj> -> []
+        | baseType -> baseType :: baseTypesOf baseType
 
     static let nameOf (type' : Type) =
         // Reflection joins nested types and F# modules with '+'; dots read the way the source does
@@ -282,13 +298,19 @@ type TestDiscoveryGuard private () =
                 |> String.concat Environment.NewLine
             )
 
-    /// <summary>Finds the tests among the given types that MSTest skips or rejects.</summary>
+    /// <summary>
+    /// Finds the tests among the given types, and the tests their test classes inherit from other types, that MSTest skips or
+    /// rejects.
+    /// </summary>
     /// <param name="types">
-    /// The types to check. Only these are searched for the test classes that derive from a type declaring test methods.
+    /// The types to check. The test methods they declare are judged, and so are the ones the test classes among them inherit
+    /// from base classes that are not among them. Only the given types are searched for the test classes that derive from a type
+    /// declaring test methods.
     /// </param>
     /// <returns>The problems found, ordered by member name; empty when MSTest runs every test.</returns>
     static member FindProblems (types : Type seq) : DiscoveryProblem list =
         let types = types |> Seq.distinct |> Seq.toArray
+        let given = HashSet<Type> types
         let runners = types |> Array.filter isRunnableTestClass
 
         let classProblems =
@@ -307,12 +329,13 @@ type TestDiscoveryGuard private () =
         // MSTest checks a test method in the type it runs, where the type arguments of a generic base are filled in, so a method of
         // a generic type definition is checked in each closure of it that a test class derives from: a return type that is a type
         // parameter is the type the closure gives it. A definition no test class derives from has no return type to check, and is
-        // reported for that
+        // reported for that. A closure that is given is judged as the type it is, so it is left out here, not to be reported twice
         let methodsAsRun (declaring : Type) (method : MethodInfo) : MethodInfo list =
             if declaring.IsGenericTypeDefinition then
                 runners
                 |> Seq.collect (closuresOf declaring)
                 |> Seq.distinct
+                |> Seq.filter (fun closure -> not (given.Contains closure))
                 |> Seq.map (fun closure ->
                     match MethodBase.GetMethodFromHandle (method.MethodHandle, closure.TypeHandle) with
                     | :? MethodInfo as inClosure -> inClosure
@@ -349,8 +372,25 @@ type TestDiscoveryGuard private () =
             }
             |> Seq.map (methodProblem declaring method (unsupportedAsRun |> Option.defaultValue method))
 
+        // MSTest runs the test methods a test class inherits like its own, wherever the base class lives, and the types of an
+        // assembly never include a base class of another assembly. So the base classes of the test classes are judged like the given
+        // types, except those a given type stands for already: the base class itself or, for a closure of a generic base, the
+        // definition. A closure is judged through its definition, whose closures `methodsAsRun` tells apart, so a base class is
+        // judged once however many test classes and closures derive from it. A test class derives from it, so it is never
+        // reported as missing one
+        let inheritedTypes =
+            runners
+            |> Seq.collect baseTypesOf
+            |> Seq.filter (fun baseType -> not (given.Contains baseType || given.Contains (definitionOf baseType)))
+            |> Seq.map definitionOf
+            |> Seq.distinct
+            |> Seq.toArray
+
         let methodProblems =
-            types
+            seq {
+                yield! types
+                yield! inheritedTypes
+            }
             |> Seq.collect (fun declaring ->
                 declaring.GetMethods allDeclaredMembers
                 |> Seq.filter isTestMethod
@@ -372,18 +412,30 @@ type TestDiscoveryGuard private () =
         }
         |> sortProblems
 
-    /// <summary>Finds the tests of an assembly that MSTest skips or rejects.</summary>
+    /// <summary>
+    /// Finds the tests of an assembly, and the tests its test classes inherit from base classes of other assemblies, that MSTest
+    /// skips or rejects.
+    /// </summary>
     /// <param name="assembly">The test assembly to check, usually <c>typeof&lt;SomeTests&gt;.Assembly</c>.</param>
     /// <returns>The problems found, ordered by member name; empty when MSTest runs every test.</returns>
     static member FindProblems (assembly : Assembly) : DiscoveryProblem list = TestDiscoveryGuard.FindProblems (assembly.GetTypes ())
 
-    /// <summary>Fails the test, listing every problem, when MSTest skips or rejects a test among the given types.</summary>
-    /// <param name="types">The types to check, as for <c>FindProblems</c>.</param>
+    /// <summary>
+    /// Fails the test, listing every problem, when MSTest skips or rejects a test among the given types or one their test
+    /// classes inherit from other types.
+    /// </summary>
+    /// <param name="types">
+    /// The types to check, as for
+    /// <see cref="M:FSharp.Data.GraphQL.Testing.TestDiscoveryGuard.FindProblems(System.Collections.Generic.IEnumerable{System.Type})"/>.
+    /// </param>
     /// <param name="message">Context shown below the description of the failure.</param>
     static member AssertNoProblems (types : Type seq, [<Optional>] message : string | null) : unit =
         assertNoProblems (TestDiscoveryGuard.FindProblems types) "the given types" message
 
-    /// <summary>Fails the test, listing every problem, when MSTest skips or rejects a test of an assembly.</summary>
+    /// <summary>
+    /// Fails the test, listing every problem, when MSTest skips or rejects a test of an assembly or one its test classes inherit
+    /// from a base class of another assembly.
+    /// </summary>
     /// <param name="assembly">The test assembly to check, usually <c>typeof&lt;SomeTests&gt;.Assembly</c>.</param>
     /// <param name="message">Context shown below the description of the failure.</param>
     static member AssertNoProblems (assembly : Assembly, [<Optional>] message : string | null) : unit =
