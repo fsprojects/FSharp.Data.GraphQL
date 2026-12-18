@@ -46,6 +46,11 @@ module internal RequestBody =
     [<Literal>]
     let BodyTooLargeTitle = "Request body too large"
 
+    /// The detail of the 400 response to a multipart body that ends where more of it is due
+    [<Literal>]
+    let UnexpectedEndOfMultipartBodyDetail =
+        "The multipart body ends before its closing boundary, or its parts are not delimited by the boundary its Content-Type declares."
+
     /// The form field that carries the GraphQL request JSON, as the GraphQL multipart request specification names it
     [<Literal>]
     let OperationsField = "operations"
@@ -158,8 +163,35 @@ module internal RequestBody =
     [<Literal>]
     let private BufferLimitExceededMessage = "Buffer limit exceeded."
 
+    /// <summary>
+    /// The beginning of the message of the exception the multipart reader throws when the body ends where more of it is due:
+    /// before the closing boundary, or without the boundary its <c>Content-Type</c> declares ever showing up
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The reader reports it with an <see cref="IOException"/>, the type the file system reports a failure of the server
+    /// with, such as a full disk or a missing directory under the temporary file that buffers an upload, so only the
+    /// message tells them apart. ASP.NET Core does not localize it, and no other component of it throws it.
+    /// </para>
+    /// <para>
+    /// The message goes on with a hint and ends with a space, so only its beginning is matched. The hint says that another
+    /// component may have read the body before, which the reader cannot tell from a body cut short, and neither can this match.
+    /// </para>
+    /// </remarks>
+    [<Literal>]
+    let private UnexpectedEndOfStreamMessagePrefix = "Unexpected end of Stream"
+
+    /// <summary>
+    /// The name of the parameter that the multipart reader names in the <see cref="ArgumentOutOfRangeException"/> it throws
+    /// for a boundary too long for its buffer
+    /// </summary>
+    [<Literal>]
+    let private MultipartReaderBufferSizeParameter = "bufferSize"
+
     /// Reads the form of a multipart or URL-encoded request, answering a body the form reader cannot parse
-    /// with 400 and a body over a server or form size limit with 413
+    /// with 400 and a body over a server or form size limit with 413. A failure of the server while it reads the body,
+    /// such as the file system failing under the temporary file that buffers an upload, is no problem with the request:
+    /// it is not answered but propagates as the exception it is.
     let readFormAsync (cancellationToken : CancellationToken) (request : HttpRequest) : Task<Result<IFormCollection, IResult>> = task {
         try
             let! form = request.ReadFormAsync cancellationToken
@@ -172,21 +204,17 @@ module internal RequestBody =
         | :? InvalidDataException as ex -> return Error (problem request StatusCodes.Status400BadRequest UnreadableBodyTitle (quote ex.Message))
         | :? IOException as ex when String.Equals (ex.Message, BufferLimitExceededMessage, StringComparison.Ordinal) ->
             return Error (problem request StatusCodes.Status413PayloadTooLarge BodyTooLargeTitle BufferLimitExceededMessage)
-        | :? IOException ->
-            // The multipart reader throws IOException when the body ends before the closing boundary,
-            // which is also what a boundary the body does not use looks like
-            return
-                Error (
-                    problem
-                        request
-                        StatusCodes.Status400BadRequest
-                        UnreadableBodyTitle
-                        "The multipart body ends before its closing boundary, or its parts are not delimited by the boundary its Content-Type declares."
-                )
-        | :? ArgumentOutOfRangeException ->
+        | :? IOException as ex when ex.Message.StartsWith (UnexpectedEndOfStreamMessagePrefix, StringComparison.Ordinal) ->
+            // The multipart reader throws IOException with this message when the body ends before the closing boundary,
+            // which is also what a boundary the body does not use looks like. Any other IOException is not caught: it comes
+            // from the server, such as the file system failing under the temporary file that buffers a file part.
+            return Error (problem request StatusCodes.Status400BadRequest UnreadableBodyTitle UnexpectedEndOfMultipartBodyDetail)
+        | :? ArgumentOutOfRangeException as ex when String.Equals (ex.ParamName, MultipartReaderBufferSizeParameter, StringComparison.Ordinal) ->
             // The multipart reader throws it for a boundary too long for its buffer, which only a
             // FormOptions.MultipartBoundaryLengthLimit raised above the buffer size lets through; its message repeats
-            // the boundary, so it is not quoted
+            // the boundary, so it is not quoted. The buffer of a file part throws the same type for a form option that the
+            // server set to a value it refuses, such as a negative memory threshold, which is no problem with the request,
+            // so only the parameter the exception names tells them apart.
             return
                 Error (
                     problem
@@ -314,6 +342,12 @@ type HttpContext with
     /// <para>
     /// The result never repeats the body. It quotes at most the first 256 characters of the reason the deserializer
     /// or the form reader gives, because such a reason can name parts of the body.
+    /// </para>
+    /// <para>
+    /// A failure of the server while it reads the body, such as the file system failing under the temporary file that
+    /// buffers an upload because the disk is full or the temporary directory is missing, is no problem with the body.
+    /// It is not answered but propagates as the exception it is, for the exception handling of the application and
+    /// the logging of the server to deal with.
     /// </para>
     /// </remarks>
     /// <typeparam name="'T">Type to deserialize to</typeparam>

@@ -5,6 +5,7 @@ open System.IO
 open System.Net.Mime
 open System.Text
 open System.Text.Json
+open System.Threading
 open System.Threading.Tasks
 open Microsoft.AspNetCore.Http
 open Microsoft.AspNetCore.Http.Features
@@ -87,11 +88,12 @@ type private RejectingRequestBody (error : exn) =
     override _.SetLength (_ : int64) = raise (NotSupportedException ())
     override _.Write (_ : byte[], _ : int, _ : int) = raise (NotSupportedException ())
 
-/// A request body that can only be read forward, as the body stream of Kestrel, so that the form reader buffers it
-type private ForwardOnlyRequestBody (content : byte array) =
+/// A request body that reads from the given stream, or from the given content, but can only be read forward, as the body stream
+/// of Kestrel, so that the form reader buffers it
+type private ForwardOnlyRequestBody (inner : Stream) =
     inherit Stream ()
 
-    let inner = new MemoryStream (content)
+    new (content : byte array) = new ForwardOnlyRequestBody (new MemoryStream (content))
 
     override _.CanRead = true
     override _.CanSeek = false
@@ -107,6 +109,21 @@ type private ForwardOnlyRequestBody (content : byte array) =
     override _.Seek (_ : int64, _ : SeekOrigin) : int64 = raise (NotSupportedException ())
     override _.SetLength (_ : int64) = raise (NotSupportedException ())
     override _.Write (_ : byte[], _ : int, _ : int) = raise (NotSupportedException ())
+
+/// <summary>
+/// A stream over the given content that fails with the given error once it was read up to the given offset, as the body of a
+/// request does when the server breaks halfway through reading it
+/// </summary>
+type private FailingMemoryStream (content : byte array, failAfter : int, error : exn) =
+    inherit MemoryStream (content)
+
+    override stream.Read (buffer : byte[], offset : int, count : int) : int =
+        let position = int stream.Position
+
+        if position >= failAfter then
+            raise error
+
+        base.Read (buffer, offset, min count (failAfter - position))
 
 let private bodyStream (body : string) = new MemoryStream (Encoding.UTF8.GetBytes body) :> Stream
 
@@ -126,9 +143,8 @@ let private writeAsync (ctx : HttpContext) (result : IResult) : Task<WrittenResp
     }
 }
 
-/// Sends a POST request with the given body through the default handler and writes the result it
-/// answers with, success or error, into a response the test can inspect.
-let private postAsync (contentType : string) (body : Stream) (configureRequest : HttpContext -> unit) : Task<WrittenResponse> = task {
+/// Creates the default handler of a POST request with the given body, with the HTTP context and the scope it runs in
+let private createPostHandler (contentType : string) (body : Stream) (configureRequest : HttpContext -> unit) =
     let handler, _, ctx, scope =
         createHandlerFor<DefaultGraphQLRequestHandler<Root>>(fun ctx ->
             ctx.Request.Method <- HttpMethods.Post
@@ -139,6 +155,13 @@ let private postAsync (contentType : string) (body : Stream) (configureRequest :
                 ctx.Request.ContentLength <- body.Length
 
             configureRequest ctx)
+
+    struct (handler, ctx, scope)
+
+/// Sends a POST request with the given body through the default handler and writes the result it
+/// answers with, success or error, into a response the test can inspect.
+let private postAsync (contentType : string) (body : Stream) (configureRequest : HttpContext -> unit) : Task<WrittenResponse> = task {
+    let struct (handler, ctx, scope) = createPostHandler contentType body configureRequest
     use _ = scope
 
     let! outcome = task {
@@ -154,6 +177,32 @@ let private postAsync (contentType : string) (body : Stream) (configureRequest :
         | Error result -> result
 
     return! writeAsync ctx result
+}
+
+/// <summary>
+/// Sends a POST request as <see cref="postAsync"/> does, for a request that the default handler must not answer, as the
+/// failure it meets is of the server and not a problem with the request. Returns the exception the handler throws, and fails
+/// with the response the handler gave instead when it throws nothing.
+/// </summary>
+let private postForExceptionAsync (contentType : string) (body : Stream) (configureRequest : HttpContext -> unit) : Task<exn> = task {
+    let struct (handler, ctx, scope) = createPostHandler contentType body configureRequest
+    use _ = scope
+
+    let! outcome : Result<Result<IResult, IResult>, exn> = task {
+        try
+            let! outcome = handler.HandleAsync ()
+            return Ok outcome
+        with ex ->
+            return Error ex
+    }
+
+    match outcome with
+    | Error ex -> return ex
+    | Ok (Ok result | Error result) ->
+        let! response = writeAsync ctx result
+        let answer = $"status %d{response.StatusCode} and body:\n%s{response.Body}"
+
+        return failwith $"Expected HandleAsync to throw the exception of the server failure, but it answered with {answer}"
 }
 
 let private postTextAsync contentType (body : string) = postAsync contentType (bodyStream body) ignore
@@ -232,6 +281,7 @@ let ``Multipart request with a boundary the body does not use is answered with 4
 
     response
     |> assertProblem StatusCodes.Status400BadRequest RequestBody.UnreadableBodyTitle
+    Assert.Equal (RequestBody.UnexpectedEndOfMultipartBodyDetail, problemDetail response)
     response |> assertDoesNotEcho Marker
 }
 
@@ -244,6 +294,7 @@ let ``Truncated multipart request is answered with 400`` () : Task = task {
 
     response
     |> assertProblem StatusCodes.Status400BadRequest RequestBody.UnreadableBodyTitle
+    Assert.Equal (RequestBody.UnexpectedEndOfMultipartBodyDetail, problemDetail response)
     response |> assertDoesNotEcho Marker
 }
 
@@ -555,6 +606,96 @@ let ``Request body that ends before its declared length is answered with 400`` (
 
     response
     |> assertProblem StatusCodes.Status400BadRequest RequestBody.UnreadableBodyTitle
+}
+
+// The form reader reports a body that ends too early with an IOException, and the file system reports a failure of the server
+// the same way, such as a full disk under the temporary file that buffers an upload. Only the first is a problem with the
+// request. The second must reach the server's own handling and logging, so it must never be answered with 400.
+[<Fact>]
+let ``Multipart request whose body fails with an IOException of the server is not answered with 400`` () : Task = task {
+    let error = IOException "There is not enough space on the disk."
+    let content = Encoding.UTF8.GetBytes (multipartBody (clientStyleParts """{"0":["variables.file"]}"""))
+    use failing = new FailingMemoryStream (content, content.Length / 2, error)
+
+    let! thrown = postForExceptionAsync MultipartContentType (new ForwardOnlyRequestBody (failing)) ignore
+
+    Assert.Same (error, thrown)
+}
+
+[<Fact>]
+let ``URL-encoded request whose body fails with an IOException of the server is not answered with 400`` () : Task = task {
+    let error = IOException "There is not enough space on the disk."
+    let content = Encoding.UTF8.GetBytes (urlEncodedField RequestBody.OperationsField ValidOperations)
+    use failing = new FailingMemoryStream (content, content.Length / 2, error)
+
+    let! thrown = postForExceptionAsync MediaTypeNames.Application.FormUrlEncoded (new ForwardOnlyRequestBody (failing)) ignore
+
+    Assert.Same (error, thrown)
+}
+
+[<Fact>]
+let ``Multipart request that cannot be buffered into a temporary file is not answered with 400`` () : Task = task {
+    // A buffering stream over a directory that does not exist fails in the file system, as the form reader's own buffer does when
+    // the temporary directory of the server is missing, which an upload past the memory threshold runs into. The error is of a
+    // type derived from IOException, as the one of a full disk is.
+    let missingDirectoryName = Guid.NewGuid().ToString "N"
+    use content = new MemoryStream (Encoding.UTF8.GetBytes (multipartBody (clientStyleParts """{"0":["variables.file"]}""")))
+
+    use buffering =
+        new FileBufferingReadStream (content, 16, Nullable<int64> (), Path.Combine (Path.GetTempPath (), missingDirectoryName))
+
+    let! thrown = postForExceptionAsync MultipartContentType (new ForwardOnlyRequestBody (buffering)) ignore
+
+    // The file system names the directory it failed to find
+    let error = Assert.IsType<DirectoryNotFoundException> thrown
+    Assert.Contains (missingDirectoryName, error.Message, StringComparison.Ordinal)
+}
+
+// The form reader throws ArgumentOutOfRangeException for a boundary too long for its buffer, which is a problem with the request,
+// and the stream that buffers a file part throws it for a memory threshold below zero, which is a mistake of the server. The
+// request handler buffers the body itself and never lets the form reader buffer a file part, so the body is bound directly.
+[<Fact>]
+let ``Multipart request that the form options make impossible to buffer is not answered with 400 when bound directly`` () : Task = task {
+    let body = multipartBody (clientStyleParts """{"0":["variables.file"]}""")
+    let _, _, ctx, scope =
+        createHandlerFor<DefaultGraphQLRequestHandler<Root>>(fun ctx ->
+            ctx.Request.Method <- HttpMethods.Post
+            ctx.Request.ContentType <- MultipartContentType
+            ctx.Request.Body <- new ForwardOnlyRequestBody (Encoding.UTF8.GetBytes body)
+            (ctx :?> DefaultHttpContext).FormOptions <- FormOptions (MemoryBufferThreshold = -1))
+    use _ = scope
+
+    let! _ = Assert.ThrowsAsync<ArgumentOutOfRangeException> (fun () -> ctx.TryBindJsonAsync<JsonElement> "{}" :> Task)
+    ()
+}
+
+/// Tells whether a result is a problem details response with status 400, such as the ones that RequestBody builds
+let private isBadRequest (result : IResult) =
+    match result with
+    | :? Microsoft.AspNetCore.Http.HttpResults.ProblemHttpResult as problem -> problem.StatusCode = StatusCodes.Status400BadRequest
+    | _ -> false
+
+// What marks the exception of the form reader for a body that ends too early as a problem with the request is its message,
+// so every point where a client can stop sending must be recognized by it
+[<Fact>]
+let ``Multipart request truncated anywhere is answered with 400 or read as it is`` () : Task = task {
+    let content = Encoding.UTF8.GetBytes (multipartBody (clientStyleParts """{"0":["variables.file"]}"""))
+    let unexpected = ResizeArray<string> ()
+
+    for length in 0 .. content.Length do
+        let ctx = DefaultHttpContext ()
+        ctx.Request.ContentType <- MultipartContentType
+        ctx.Request.Body <- new ForwardOnlyRequestBody (content[0 .. length - 1])
+
+        try
+            match! RequestBody.readFormAsync CancellationToken.None ctx.Request with
+            | Ok _ -> ()
+            | Error result when isBadRequest result -> ()
+            | Error result -> unexpected.Add $"Truncated to %i{length} of %i{content.Length} bytes, answered with %A{result}"
+        with ex ->
+            unexpected.Add $"Truncated to %i{length} of %i{content.Length} bytes, threw %s{ex.GetType().FullName}: %s{ex.Message}"
+
+    Assert.Empty unexpected
 }
 
 [<Fact>]
