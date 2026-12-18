@@ -66,6 +66,25 @@ let normalizeOptional (outputType : Type) value =
                 then
                     let _, valueNone, getValue = ReflectionHelper.vOptionOfType actualInputType
                     if value = valueNone then null else getValue value
+                // An option is converted into a value option and the other way round: a variable holds the items of
+                // its nullable list as options, while the list that they are copied into may have value options for items
+                elif
+                    ReflectionHelper.isOptionType inputType
+                    && ReflectionHelper.isValueOptionType outputType
+                    && expectedOutputType.IsAssignableFrom actualInputType
+                then
+                    let _, _, getValue = ReflectionHelper.optionOfType actualInputType
+                    let valueSome, _, _ = ReflectionHelper.vOptionOfType expectedOutputType
+                    // none is null so it is already covered above
+                    valueSome (getValue value)
+                elif
+                    ReflectionHelper.isValueOptionType inputType
+                    && ReflectionHelper.isOptionType outputType
+                    && expectedOutputType.IsAssignableFrom actualInputType
+                then
+                    let some, _, _ = ReflectionHelper.optionOfType expectedOutputType
+                    let _, valueNone, getValue = ReflectionHelper.vOptionOfType actualInputType
+                    if value = valueNone then null else some (getValue value)
                 else
                     value
         else

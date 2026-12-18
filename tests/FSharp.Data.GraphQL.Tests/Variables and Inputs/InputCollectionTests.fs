@@ -594,6 +594,127 @@ let ``Nested lists of nullable lists must be built as the collection types of th
         data
         |> equals (upcast NameValueLookup.ofList [ "nullableJagged", upcast "FSharpOption`1[]: Int32[]: 1, 2 | null | Int32[]: 3" ])
 
+/// The items are written with the case that they hold, as `string` of a value option leaves the case out
+let private describeValueOptions (collection : seq<int voption>) =
+    let items =
+        collection
+        |> Seq.map (function
+            | ValueSome value -> $"ValueSome(%i{value})"
+            | ValueNone -> "ValueNone")
+    $"""%s{collection.GetType().Name}: %s{String.Join (", ", items)}"""
+
+let private valueOptionField<'Collection when 'Collection :> int voption seq>
+    (name : string)
+    (listType : ListOfDef<int voption, 'Collection>)
+    =
+    Define.Field (name, StringType, "", [ Define.Input ("values", listType) ], fun ctx _ -> describeValueOptions (ctx.Arg<'Collection> "values"))
+
+let private valueOptionList = ListOf (StructNullable IntType) : ListOfDef<int voption, ResizeArray<int voption>>
+
+// Lazy so that a type that cannot be converted fails only the tests of value options
+let private valueOptionSchema =
+    lazy
+        Schema (
+            Define.Object<unit>(
+                "Query",
+                [
+                    valueOptionField "array" (ListOf (StructNullable IntType) : ListOfDef<int voption, int voption[]>)
+                    valueOptionField "resizeArray" valueOptionList
+                    valueOptionField "list" (ListOf (StructNullable IntType) : ListOfDef<int voption, int voption list>)
+                    valueOptionField "immutableArray" (ListOf (StructNullable IntType) : ListOfDef<int voption, ImmutableArray<int voption>>)
+                    valueOptionField "set" (ListOf (StructNullable IntType) : ListOfDef<int voption, Set<int voption>>)
+                    Define.Field (
+                        "nested",
+                        StringType,
+                        "",
+                        [
+                            Define.Input (
+                                "values",
+                                (ListOf (StructNullable valueOptionList)
+                                : ListOfDef<ResizeArray<int voption> voption, ResizeArray<ResizeArray<int voption> voption>>)
+                            )
+                        ],
+                        fun ctx _ ->
+                            let values = ctx.Arg<ResizeArray<ResizeArray<int voption> voption>> "values"
+                            let items = values |> Seq.map (ValueOption.map describeValueOptions >> ValueOption.defaultValue "null")
+                            $"""%s{values.GetType().Name}: %s{String.Join (" | ", items)}"""
+                    )
+                ]
+            )
+        )
+
+let private expectedValueOptions =
+    NameValueLookup.ofList [
+        "array", upcast "FSharpValueOption`1[]: ValueSome(3), ValueNone, ValueSome(2)"
+        "resizeArray", upcast "List`1: ValueSome(3), ValueNone, ValueSome(2)"
+        "list", upcast "FSharpList`1: ValueSome(3), ValueNone, ValueSome(2)"
+        "immutableArray", upcast "ImmutableArray`1: ValueSome(3), ValueNone, ValueSome(2)"
+        "set", upcast "FSharpSet`1: ValueNone, ValueSome(2), ValueSome(3)"
+    ]
+
+[<Fact>]
+let ``Nullable items of a variable list must be built as the value options of the collection types of their definitions`` () =
+    let literals =
+        """{
+          array(values: [3, null, 2])
+          resizeArray(values: [3, null, 2])
+          list(values: [3, null, 2])
+          immutableArray(values: [3, null, 2])
+          set(values: [3, null, 2])
+        }"""
+    // A variable wraps the items of its nullable list into options, as the type of the variable does not know the definition it is used for
+    let variables =
+        """query ValueOptions($values: [Int]!) {
+          array(values: $values)
+          resizeArray(values: $values)
+          list(values: $values)
+          immutableArray(values: $values)
+          set(values: $values)
+        }"""
+    for result in
+        [
+            executeOn valueOptionSchema.Value literals "{}"
+            executeOn valueOptionSchema.Value variables """{ "values": [3, null, 2] }"""
+        ] do
+        ensureDirect result
+        <| fun data errors ->
+            empty errors
+            data |> equals (upcast expectedValueOptions)
+
+[<Fact>]
+let ``Nested nullable lists of nullable items of a variable must be built as the value options of their collection types`` () =
+    let expected =
+        NameValueLookup.ofList [
+            "nested",
+            upcast "List`1: List`1: ValueSome(3), ValueNone | null | List`1: ValueSome(2)"
+        ]
+    let variables = "query ValueOptions($values: [[Int]]!) { nested(values: $values) }"
+    for result in
+        [
+            executeOn valueOptionSchema.Value "{ nested(values: [[3, null], null, [2]]) }" "{}"
+            executeOn valueOptionSchema.Value variables """{ "values": [[3, null], null, [2]] }"""
+        ] do
+        ensureDirect result
+        <| fun data errors ->
+            empty errors
+            data |> equals (upcast expected)
+
+[<Fact>]
+let ``Optional values must be converted between options and value options`` () =
+    // The results are compared as text, as it writes the case of a value option, which `string` of one leaves out
+    let convert (outputType : Type) (value : obj) = $"%A{Values.normalizeOptional outputType value}"
+    Assert.Equal ("ValueSome 3", convert typeof<int voption> (Some 3))
+    // An option none is null
+    Assert.Equal ("ValueNone", convert typeof<int voption> null)
+    Assert.Equal ("Some 3", convert typeof<int option> (ValueSome 3))
+    Assert.Null (Values.normalizeOptional typeof<int option> (ValueNone : int voption))
+    // The wrappers are kept for the same kind, and are added to and taken off a plain value
+    Assert.Equal ("ValueSome 3", convert typeof<int voption> (ValueSome 3))
+    Assert.Equal ("Some 3", convert typeof<int option> (Some 3))
+    Assert.Equal ("ValueSome 3", convert typeof<int voption> 3)
+    Assert.Equal ("3", convert typeof<int> (ValueSome 3))
+    Assert.Equal ("3", convert typeof<int> (Some 3))
+
 [<Fact>]
 let ``Single literal must be normalized into the nullable items of its collection`` () =
     // Validation rejects a single value in place of a list, so the compiled input is run without it
