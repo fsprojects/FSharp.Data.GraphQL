@@ -93,7 +93,7 @@ let normalizeOptional (outputType : Type) value =
 /// Creates the function that builds a collection of the type of a GraphQL list from its coerced items.
 /// A type that no collection can be built for gets an F# list, as every type but an array did before.
 let private createListCollection (listType : Type) (itemType : Type) : obj list -> obj =
-    match ReflectionHelper.tryCreateCollectionFactory listType with
+    match ReflectionHelper.tryCreateCollectionFactory listType itemType with
     | ValueSome create -> create
     | ValueNone ->
         let cons, nil = ReflectionHelper.listOfType itemType
@@ -133,36 +133,70 @@ let private createCollectionError
         :> IGQLError
     ]
 
+/// The definition of the items of a list definition, which a nullable definition may wrap.
+let private tryGetListItemDef (typeDef : InputDef) : voption<InputDef> =
+    match typeDef with
+    | Nullable (List (Input itemDef))
+    | List (Input itemDef) -> ValueSome itemDef
+    | _ -> ValueNone
+
+/// The type of the items of the collection that a definition gives: that of the items of a list, or else that of the
+/// collection type of the definition, as a scalar of a collection type has no definition of its items.
+let private tryGetCollectionItemType (typeDef : InputDef) : voption<Type> =
+    match tryGetListItemDef typeDef with
+    | ValueSome itemDef -> ValueSome itemDef.Type
+    | ValueNone -> ReflectionHelper.getItemTypes (ReflectionHelper.unwrapOptions typeDef.Type) |> Array.vtryItem 0
+
+/// Copies the items of a collection with the function for the item at a path, and builds a collection of the copies.
+/// The error of a collection that refuses its items, which a nested one can be too, names the path to that collection.
+let private copyIntoCollection
+    (inputSource : InputSource)
+    (create : list<obj> -> obj)
+    (copyItem : FieldPath -> obj -> Result<obj, IGQLError list>)
+    (path : FieldPath)
+    (items : System.Collections.IEnumerable)
+    : Result<obj, IGQLError list> =
+    items
+    |> Seq.cast<obj>
+    |> Seq.mapi (fun index item -> copyItem ((box index) :: path) item)
+    |> Seq.toList
+    |> splitSeqErrorsList
+    |> Result.bind (fun copies ->
+        tryBuild create (List.ofSeq copies)
+        |> Result.mapError (createCollectionError inputSource path ValueNone))
+
 /// Creates the function that copies a collection into the collection type, and the collections it holds
-/// into the collection types of their own, down to the innermost one.
-let rec private tryCreateCollectionCopier (collectionType : Type) : (obj -> obj) voption =
-    ReflectionHelper.tryCreateCollectionFactory collectionType
+/// into the collection types of their own, down to the innermost list of the definitions.
+let rec private tryCreateCollectionCopier
+    (inputSource : InputSource)
+    (collectionType : Type)
+    (itemDef : InputDef)
+    : voption<FieldPath -> obj -> Result<obj, IGQLError list>> =
+    ReflectionHelper.tryCreateCollectionFactory collectionType itemDef.Type
     |> ValueOption.map (fun create ->
-        // Created when a collection that is not of the type has to be copied: a collection of its own items, such as
-        // a type that inherits ResizeArray of itself, would build the copier of its items, which is its own, forever,
-        // while a collection of the type is returned as it is and never needs the copier of its items
-        let copyItem =
-            lazy
-                (match ReflectionHelper.tryGetItemType collectionType with
-                 | ValueSome itemType -> createItemCopier itemType
-                 | ValueNone -> id)
-        fun value ->
+        let copyItem = createItemCopier inputSource itemDef
+        fun path value ->
             match value with
-            | null -> null
-            | value when collectionType.IsInstanceOfType value -> value
-            | :? System.Collections.IEnumerable as items -> items |> Seq.cast<obj> |> Seq.map copyItem.Value |> Seq.toList |> create
-            | value -> value)
+            | null -> Ok null
+            | value when collectionType.IsInstanceOfType value -> Ok value
+            | :? System.Collections.IEnumerable as items -> copyIntoCollection inputSource create copyItem path items
+            | value -> Ok value)
 
 /// Creates the function that prepares an item of a list that a variable holds for the list it is passed to. The variable
 /// coerces every list it nests to an F# list, and wraps a missing item of a nullable list into an option.
-and private createItemCopier (itemType : Type) : obj -> obj =
-    match tryCreateCollectionCopier (ReflectionHelper.unwrapOptions itemType) with
-    | ValueSome copy -> fun item -> normalizeOptional itemType (copy (Helpers.unwrap item))
-    | ValueNone -> normalizeOptional itemType
+and private createItemCopier (inputSource : InputSource) (itemDef : InputDef) : FieldPath -> obj -> Result<obj, IGQLError list> =
+    let itemType = itemDef.Type
+    // Only an item that is a list by its definition is copied, so a collection of its own items is not copied forever
+    let copyList =
+        tryGetListItemDef itemDef
+        |> ValueOption.bind (tryCreateCollectionCopier inputSource (ReflectionHelper.unwrapOptions itemType))
+    match copyList with
+    | ValueSome copy -> fun path item -> copy path (Helpers.unwrap item) |> Result.map (normalizeOptional itemType)
+    | ValueNone -> fun _ item -> Ok (normalizeOptional itemType item)
 
 /// Creates the function that copies the collection a GraphQL list field builds into the collection type
 /// of the constructor parameter that the field is bound to, when the parameter has another collection type.
-let private createCollectionConverter (fieldType : Type) (parameterType : Type) : obj -> obj =
+let private createCollectionConverter (fieldDef : InputDef) (parameterType : Type) : obj -> obj =
     let targetType =
         let valueType =
             if ReflectionHelper.isSkippableType parameterType then
@@ -170,10 +204,13 @@ let private createCollectionConverter (fieldType : Type) (parameterType : Type) 
             else
                 parameterType
         ReflectionHelper.unwrapOptions valueType
-    if targetType.IsAssignableFrom (ReflectionHelper.unwrapOptions fieldType) then
+    if targetType.IsAssignableFrom (ReflectionHelper.unwrapOptions fieldDef.Type) then
         id
     else
-        match ReflectionHelper.tryCreateCollectionFactory targetType with
+        match
+            tryGetCollectionItemType fieldDef
+            |> ValueOption.bind (ReflectionHelper.tryCreateCollectionFactory targetType)
+        with
         | ValueNone -> id
         | ValueSome create ->
             fun value ->
@@ -252,8 +289,8 @@ let rec internal compileByType
                                         inputDef.Type, param.ParameterType.GenericTypeArguments[0]
                                     else
                                         inputDef.Type, param.ParameterType
-                                if ReflectionHelper.isAssignableWithUnwrap inputType paramType then
-                                    allParameters.Add (struct (ValueSome field, param, createCollectionConverter inputType paramType))
+                                if ReflectionHelper.isAssignableWithUnwrap (tryGetCollectionItemType inputDef) inputType paramType then
+                                    allParameters.Add (struct (ValueSome field, param, createCollectionConverter inputDef paramType))
                                 else
                                     let expectedType = inputDef.Type.ToString ()
                                     let actualType = paramType.ToString ()
@@ -464,9 +501,8 @@ let rec internal compileByType
         | _ -> ()
 
         let createCollection = createListCollection inputDef.Type innerDef.Type
-        let copyItem = createItemCopier innerDef.Type
-        let copyItems (items : System.Collections.IEnumerable) : obj =
-            items |> Seq.cast<obj> |> Seq.map copyItem |> Seq.toList |> createCollection
+        // The lists that a variable nests are copied into the collection types of the definitions of this list
+        let copyItem = createItemCopier inputSource innerDef
         // The collection type of the list may refuse its items
         let reportCollectionError = createCollectionError inputSource inputObjectPath ValueNone
         // TODO: Improve creation of inner
@@ -492,7 +528,8 @@ let rec internal compileByType
                 match variables[variableName] with
                 | null -> Ok null
                 | value when inputDef.Type.IsInstanceOfType value -> Ok value
-                | :? System.Collections.IEnumerable as items -> tryBuild copyItems items |> Result.mapError reportCollectionError
+                | :? System.Collections.IEnumerable as items ->
+                    copyIntoCollection inputSource createCollection copyItem inputObjectPath items
                 | value -> Ok value
             | _ -> result {
                 // try to construct a list from single element

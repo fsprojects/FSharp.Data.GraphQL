@@ -40,8 +40,8 @@ let query =
                 "nodes",
                 IntType,
                 "",
-                [ Define.Input ("values", (ListOf nodeType : ListOfDef<Node, Node list>)) ],
-                fun ctx _ -> (ctx.Arg<Node list> "values").Length
+                [ Define.Input ("values", (ListOf nodeType : ListOfDef<Node, list<Node>>)) ],
+                fun ctx _ -> (ctx.Arg<list<Node>> "values").Length
             )
             // The lists of a variable are F# lists, which the arrays of this field are copied from
             Define.Field (
@@ -55,8 +55,8 @@ let query =
                 "pings",
                 IntType,
                 "",
-                [ Define.Input ("values", (ListOf pingType : ListOfDef<Ping, Ping list>)) ],
-                fun ctx _ -> (ctx.Arg<Ping list> "values").Length
+                [ Define.Input ("values", (ListOf pingType : ListOfDef<Ping, list<Ping>>)) ],
+                fun ctx _ -> (ctx.Arg<list<Ping>> "values").Length
             )
         ]
     )

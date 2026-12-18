@@ -7,6 +7,7 @@ open System.Collections.Immutable
 open System.Collections.ObjectModel
 open System.Diagnostics
 open System.IO
+open System.Runtime.CompilerServices
 open System.Text.Json
 open System.Text.Json.Serialization
 open System.Threading
@@ -28,11 +29,11 @@ type Bag () =
         member _.GetEnumerator () : IEnumerator = items.GetEnumerator ()
 
 /// A collection whose Add returns a new collection instead of changing this one
-type ImmutableBag (items : int list) =
+type ImmutableBag (items : list<int>) =
     new () = ImmutableBag ([])
     member _.Add (item : int) = ImmutableBag (items @ [ item ])
     interface IEnumerable<int> with
-        member _.GetEnumerator () : IEnumerator<int> = (items :> int seq).GetEnumerator()
+        member _.GetEnumerator () : IEnumerator<int> = (items :> seq<int>).GetEnumerator()
     interface IEnumerable with
         member _.GetEnumerator () : IEnumerator = (items :> IEnumerable).GetEnumerator()
 
@@ -43,6 +44,38 @@ type StaticBag () =
         member _.GetEnumerator () : IEnumerator<int> = Seq.empty<int>.GetEnumerator ()
     interface IEnumerable with
         member _.GetEnumerator () : IEnumerator = (Seq.empty<int> :> IEnumerable).GetEnumerator ()
+
+/// A collection that enumerates the numbers and the texts that are added to it, each through an interface of its own
+type MixedBag () =
+    let numbers = ResizeArray<int>()
+    let texts = ResizeArray<string>()
+    member _.Add (number : int) = numbers.Add number
+    member _.Add (text : string) = texts.Add text
+    interface IEnumerable<int> with
+        member _.GetEnumerator () : IEnumerator<int> = numbers.GetEnumerator ()
+    interface IEnumerable<string> with
+        member _.GetEnumerator () : IEnumerator<string> = texts.GetEnumerator ()
+    interface IEnumerable with
+        member _.GetEnumerator () : IEnumerator =
+            let items : seq<obj> = seq {
+                yield! Seq.cast<obj> numbers
+                yield! Seq.cast<obj> texts
+            }
+            (items :> IEnumerable).GetEnumerator ()
+
+type MixedBags = { Texts : MixedBag; Numbers : MixedBag }
+
+/// A builder whose only CreateRange method builds collections of value types
+type ValueBagBuilder =
+    static member CreateRange<'Item when 'Item : struct> (items : IEnumerable<'Item>) = items
+
+/// A collection of texts whose builder cannot be closed over them, so it is built through its constructor
+[<CollectionBuilder (typeof<ValueBagBuilder>, "CreateRange")>]
+type TextBag (items : IEnumerable<string>) =
+    interface IEnumerable<string> with
+        member _.GetEnumerator () : IEnumerator<string> = items.GetEnumerator ()
+    interface IEnumerable with
+        member _.GetEnumerator () : IEnumerator = (items :> IEnumerable).GetEnumerator ()
 
 type Dictionaries = {
     Immutable : ImmutableDictionary<int, string>
@@ -55,11 +88,11 @@ type Collections = {
     Array : int[]
     Set : Set<int>
     Immutable : ImmutableArray<int>
-    Optional : ResizeArray<int> option
+    Optional : option<ResizeArray<int>>
 }
 
 /// Its only list is optional and has a default that is an option too
-type Defaulted = { Items : ResizeArray<int> option }
+type Defaulted = { Items : option<ResizeArray<int>> }
 
 /// Its list has the dictionary type of the parameter itself
 type DeclaredDictionaries = { Entries : SortedDictionary<int, string> }
@@ -68,32 +101,32 @@ type Grid = { Cells : int[,] }
 
 /// Each of the following input objects has a single optional list, whose items are options or value options,
 /// and the collection type of the parameter of the list is the only difference between them
-type ListInput<'Item> = { Items : 'Item list option }
-type ArrayInput<'Item> = { Items : 'Item[] option }
-type ResizeArrayInput<'Item> = { Items : ResizeArray<'Item> option }
-type ImmutableArrayInput<'Item> = { Items : ImmutableArray<'Item> option }
+type ListInput<'Item> = { Items : option<list<'Item>> }
+type ArrayInput<'Item> = { Items : option<'Item[]> }
+type ResizeArrayInput<'Item> = { Items : option<ResizeArray<'Item>> }
+type ImmutableArrayInput<'Item> = { Items : option<ImmutableArray<'Item>> }
 type SkippableListInput<'Item> = { Items : Skippable<ResizeArray<'Item>> }
 
 /// Its list holds the nullable lists, whose type is the type argument
-type NestedListInput<'Nested> = { Items : ResizeArray<'Nested> option }
+type NestedListInput<'Nested> = { Items : option<ResizeArray<'Nested>> }
 
 /// Describes a collection as the name of its type and its items
 let private describe (collection : IEnumerable) =
     let items = collection |> Seq.cast<obj> |> Seq.map string
     $"""%s{collection.GetType().Name}: %s{String.Join (", ", items)}"""
 
-let private collectionField<'Collection when 'Collection :> int seq> (name : string) (listType : ListOfDef<int, 'Collection>) =
+let private collectionField<'Collection when 'Collection :> seq<int>> (name : string) (listType : ListOfDef<int, 'Collection>) =
     Define.Field (name, StringType, "", [ Define.Input ("values", listType) ], fun ctx _ -> describe (ctx.Arg<'Collection> "values"))
 
 let private collectionsType =
     Define.InputObject<Collections>(
         "Collections",
         [
-            Define.Input ("resizeArray", (ListOf IntType : ListOfDef<int, int list>))
-            Define.Input ("array", (ListOf IntType : ListOfDef<int, int list>))
-            Define.Input ("set", (ListOf IntType : ListOfDef<int, int list>))
-            Define.Input ("immutable", (ListOf IntType : ListOfDef<int, int list>))
-            Define.Input ("optional", Nullable (ListOf IntType : ListOfDef<int, int list>))
+            Define.Input ("resizeArray", (ListOf IntType : ListOfDef<int, list<int>>))
+            Define.Input ("array", (ListOf IntType : ListOfDef<int, list<int>>))
+            Define.Input ("set", (ListOf IntType : ListOfDef<int, list<int>>))
+            Define.Input ("immutable", (ListOf IntType : ListOfDef<int, list<int>>))
+            Define.Input ("optional", Nullable (ListOf IntType : ListOfDef<int, list<int>>))
         ]
     )
 
@@ -270,7 +303,7 @@ let ``Interfaces that name a collection builder must be built by it`` () =
 let private entryType =
     Define.InputObject<KeyValuePair<int, string>>("Entry", [ Define.Input ("key", IntType); Define.Input ("value", StringType) ])
 
-let private dictionaryField<'Dictionary when 'Dictionary :> KeyValuePair<int, string> seq>
+let private dictionaryField<'Dictionary when 'Dictionary :> seq<KeyValuePair<int, string>>>
     (name : string)
     (listType : InputDef<'Dictionary>)
     =
@@ -280,9 +313,9 @@ let private dictionariesType =
     Define.InputObject<Dictionaries>(
         "Dictionaries",
         [
-            Define.Input ("immutable", (ListOf entryType : InputDef<KeyValuePair<int, string> list>))
-            Define.Input ("sorted", (ListOf entryType : InputDef<KeyValuePair<int, string> list>))
-            Define.Input ("readOnly", (ListOf entryType : InputDef<KeyValuePair<int, string> list>))
+            Define.Input ("immutable", (ListOf entryType : InputDef<list<KeyValuePair<int, string>>>))
+            Define.Input ("sorted", (ListOf entryType : InputDef<list<KeyValuePair<int, string>>>))
+            Define.Input ("readOnly", (ListOf entryType : InputDef<list<KeyValuePair<int, string>>>))
         ]
     )
 
@@ -306,6 +339,21 @@ let private dictionarySchema =
                     dictionaryField "sortedList" (ListOf entryType : InputDef<SortedList<int, string>>)
                     dictionaryField "iDictionary" (ListOf entryType : InputDef<IDictionary<int, string>>)
                     dictionaryField "iReadOnlyDictionary" (ListOf entryType : InputDef<IReadOnlyDictionary<int, string>>)
+                    Define.Field (
+                        "nestedDictionaries",
+                        StringType,
+                        "",
+                        [
+                            Define.Input (
+                                "entries",
+                                (ListOf (ListOf (ListOf entryType : InputDef<SortedDictionary<int, string>>) : InputDef<SortedDictionary<int, string>[]>)
+                                : InputDef<SortedDictionary<int, string>[][]>)
+                            )
+                        ],
+                        fun ctx _ ->
+                            let groups = ctx.Arg<SortedDictionary<int, string>[][]> "entries"
+                            String.Join (" | ", groups |> Seq.map (fun group -> String.Join (" & ", group |> Seq.map describe)))
+                    )
                     Define.Field (
                         "dictionaries",
                         StringType,
@@ -490,36 +538,64 @@ let ``Repeated key of an input object field of a dictionary type must be reporte
     <| fun errors -> Assert.Single errors |> ensureCollectionErrorFrom (Variable "input") [ box "entries" ]
 
 [<Fact>]
+let ``Lists of dictionaries nested in lists must be built from literals and variables`` () =
+    let literals = """{ nestedDictionaries(entries: [[[{ key: 2, value: "b" }]], [[], [{ key: 1, value: "a" }]]]) }"""
+    let query = "query Dictionaries($entries: [[[Entry!]!]!]!) { nestedDictionaries(entries: $entries) }"
+    let variables = """{ "entries": [[[{ "key": 2, "value": "b" }]], [[], [{ "key": 1, "value": "a" }]]] }"""
+    let expected = NameValueLookup.ofList [ "nestedDictionaries", upcast "SortedDictionary`2: [2, b] | SortedDictionary`2:  & SortedDictionary`2: [1, a]" ]
+    for result in [ executeOn dictionarySchema.Value literals "{}"; executeOn dictionarySchema.Value query variables ] do
+        ensureDirect result
+        <| fun data errors ->
+            empty errors
+            data |> equals (upcast expected)
+
+[<Fact>]
+let ``Repeated keys of nested lists of entries must be reported with the paths to their lists`` () =
+    let literals =
+        $"""{{ nestedDictionaries(entries: [[[{{ key: 1, value: "a" }}]], [%s{repeatedEntries}, [], %s{repeatedEntries}]]) }}"""
+    let query = "query Dictionaries($entries: [[[Entry!]!]!]!) { nestedDictionaries(entries: $entries) }"
+    let repeated = """[{ "key": 1, "value": "a" }, { "key": 1, "value": "b" }]"""
+    let variables = $"""{{ "entries": [[[{{ "key": 1, "value": "a" }}]], [%s{repeated}, [], %s{repeated}]] }}"""
+    for result in [ executeOn dictionarySchema.Value literals "{}"; executeOn dictionarySchema.Value query variables ] do
+        ensureRequestError result
+        <| fun errors ->
+            Assert.Collection (
+                errors,
+                (fun error -> ensureCollectionErrorFrom (Argument "entries") [ box 1; box 0 ] error),
+                (fun error -> ensureCollectionErrorFrom (Argument "entries") [ box 1; box 2 ] error)
+            )
+
+[<Fact>]
 let ``Collection factory must refuse a type whose only Add is static`` () =
-    Assert.True ((ReflectionHelper.tryCreateCollectionFactory typeof<StaticBag>).IsNone, "a static Add fills no collection")
+    Assert.True ((ReflectionHelper.tryCreateCollectionFactory typeof<StaticBag> typeof<int>).IsNone, "a static Add fills no collection")
 
 [<Fact>]
 let ``Collection factory must refuse types it cannot build`` () =
-    Assert.True ((ReflectionHelper.tryCreateCollectionFactory typeof<string>).IsNone, "a string is not a collection")
+    Assert.True ((ReflectionHelper.tryCreateCollectionFactory typeof<string> typeof<char>).IsNone, "a string is not a collection")
     Assert.True (
-        (ReflectionHelper.tryCreateCollectionFactory typeof<ReadOnlyCollection<int>>).IsNone,
+        (ReflectionHelper.tryCreateCollectionFactory typeof<ReadOnlyCollection<int>> typeof<int>).IsNone,
         "ReadOnlyCollection has neither a constructor taking IEnumerable nor a collection initializer"
     )
     Assert.True (
-        (ReflectionHelper.tryCreateCollectionFactory typeof<ImmutableBag>).IsNone,
+        (ReflectionHelper.tryCreateCollectionFactory typeof<ImmutableBag> typeof<int>).IsNone,
         "an Add that returns a new collection does not fill the one it is called on"
     )
 
 [<Fact>]
 let ``Collection factory must refuse an array that is not a vector`` () =
     Assert.True (
-        (ReflectionHelper.tryCreateCollectionFactory typeof<int[,]>).IsNone,
+        (ReflectionHelper.tryCreateCollectionFactory typeof<int[,]> typeof<int>).IsNone,
         "a factory builds vectors, which are not rectangular arrays"
     )
     Assert.False (
-        ReflectionHelper.isAssignableWithUnwrap typeof<int list> typeof<int[,]>,
+        ReflectionHelper.isAssignableWithUnwrap (ValueSome typeof<int>) typeof<list<int>> typeof<int[,]>,
         "a list cannot be copied into a rectangular array"
     )
 
 [<Fact>]
 let ``Input object with a rectangular array must be rejected when the schema is created`` () =
     let gridType =
-        Define.InputObject<Grid>("Grid", [ Define.Input ("cells", (ListOf IntType : ListOfDef<int, int list>)) ])
+        Define.InputObject<Grid>("Grid", [ Define.Input ("cells", (ListOf IntType : ListOfDef<int, list<int>>)) ])
     let root =
         Define.Object ("Query", [ Define.Field ("grid", StringType, "", [ Define.Input ("input", gridType) ], fun _ _ -> "") ])
     let error = throws<InvalidInputTypeException> (fun () -> Executor (Schema (root)) |> ignore)
@@ -528,7 +604,7 @@ let ``Input object with a rectangular array must be rejected when the schema is 
 let private defaultedType =
     Define.InputObject<Defaulted>(
         "Defaulted",
-        [ Define.Input ("items", Nullable (ListOf IntType : ListOfDef<int, int list>), defaultValue = Some [ 1 ]) ]
+        [ Define.Input ("items", Nullable (ListOf IntType : ListOfDef<int, list<int>>), defaultValue = Some [ 1 ]) ]
     )
 
 // Lazy so that a type that cannot be converted fails only the tests of conversions
@@ -564,11 +640,11 @@ let private conversionSchema =
                         [
                             Define.Input (
                                 "values",
-                                (ListOf (Nullable (ListOf IntType : ListOfDef<int, int[]>)) : ListOfDef<int[] option, int[] option[]>)
+                                (ListOf (Nullable (ListOf IntType : ListOfDef<int, int[]>)) : ListOfDef<option<int[]>, option<int[]>[]>)
                             )
                         ],
                         fun ctx _ ->
-                            let values = ctx.Arg<int[] option[]> "values"
+                            let values = ctx.Arg<option<int[]>[]> "values"
                             let items = values |> Seq.map (Option.map describe >> Option.defaultValue "null")
                             $"""%s{values.GetType().Name}: %s{String.Join (" | ", items)}"""
                     )
@@ -608,7 +684,7 @@ let ``Nested lists of nullable lists must be built as the collection types of th
         |> equals (upcast NameValueLookup.ofList [ "nullableJagged", upcast "FSharpOption`1[]: Int32[]: 1, 2 | null | Int32[]: 3" ])
 
 /// The items are written with the case that they hold, as `string` of a value option leaves the case out
-let private describeValueOptions (collection : seq<int voption>) =
+let private describeValueOptions (collection : seq<voption<int>>) =
     let items =
         collection
         |> Seq.map (function
@@ -616,13 +692,13 @@ let private describeValueOptions (collection : seq<int voption>) =
             | ValueNone -> "ValueNone")
     $"""%s{collection.GetType().Name}: %s{String.Join (", ", items)}"""
 
-let private valueOptionField<'Collection when 'Collection :> int voption seq>
+let private valueOptionField<'Collection when 'Collection :> seq<voption<int>>>
     (name : string)
-    (listType : ListOfDef<int voption, 'Collection>)
+    (listType : ListOfDef<voption<int>, 'Collection>)
     =
     Define.Field (name, StringType, "", [ Define.Input ("values", listType) ], fun ctx _ -> describeValueOptions (ctx.Arg<'Collection> "values"))
 
-let private valueOptionList = ListOf (StructNullable IntType) : ListOfDef<int voption, ResizeArray<int voption>>
+let private valueOptionList = ListOf (StructNullable IntType) : ListOfDef<voption<int>, ResizeArray<voption<int>>>
 
 // Lazy so that a type that cannot be converted fails only the tests of value options
 let private valueOptionSchema =
@@ -631,11 +707,11 @@ let private valueOptionSchema =
             Define.Object<unit>(
                 "Query",
                 [
-                    valueOptionField "array" (ListOf (StructNullable IntType) : ListOfDef<int voption, int voption[]>)
+                    valueOptionField "array" (ListOf (StructNullable IntType) : ListOfDef<voption<int>, voption<int>[]>)
                     valueOptionField "resizeArray" valueOptionList
-                    valueOptionField "list" (ListOf (StructNullable IntType) : ListOfDef<int voption, int voption list>)
-                    valueOptionField "immutableArray" (ListOf (StructNullable IntType) : ListOfDef<int voption, ImmutableArray<int voption>>)
-                    valueOptionField "set" (ListOf (StructNullable IntType) : ListOfDef<int voption, Set<int voption>>)
+                    valueOptionField "list" (ListOf (StructNullable IntType) : ListOfDef<voption<int>, list<voption<int>>>)
+                    valueOptionField "immutableArray" (ListOf (StructNullable IntType) : ListOfDef<voption<int>, ImmutableArray<voption<int>>>)
+                    valueOptionField "set" (ListOf (StructNullable IntType) : ListOfDef<voption<int>, Set<voption<int>>>)
                     Define.Field (
                         "nested",
                         StringType,
@@ -644,11 +720,11 @@ let private valueOptionSchema =
                             Define.Input (
                                 "values",
                                 (ListOf (StructNullable valueOptionList)
-                                : ListOfDef<ResizeArray<int voption> voption, ResizeArray<ResizeArray<int voption> voption>>)
+                                : ListOfDef<voption<ResizeArray<voption<int>>>, ResizeArray<voption<ResizeArray<voption<int>>>>>)
                             )
                         ],
                         fun ctx _ ->
-                            let values = ctx.Arg<ResizeArray<ResizeArray<int voption> voption>> "values"
+                            let values = ctx.Arg<ResizeArray<voption<ResizeArray<voption<int>>>>> "values"
                             let items = values |> Seq.map (ValueOption.map describeValueOptions >> ValueOption.defaultValue "null")
                             $"""%s{values.GetType().Name}: %s{String.Join (" | ", items)}"""
                     )
@@ -716,20 +792,20 @@ let ``Nested nullable lists of nullable items of a variable must be built as the
 let ``Optional values must be converted between options and value options`` () =
     // The results are compared as text, as it writes the case of a value option, which `string` of one leaves out
     let convert (outputType : Type) (value : obj) = $"%A{Values.normalizeOptional outputType value}"
-    Assert.Equal ("ValueSome 3", convert typeof<int voption> (Some 3))
+    Assert.Equal ("ValueSome 3", convert typeof<voption<int>> (Some 3))
     // An option none is null
-    Assert.Equal ("ValueNone", convert typeof<int voption> null)
-    Assert.Equal ("Some 3", convert typeof<int option> (ValueSome 3))
-    Assert.Null (Values.normalizeOptional typeof<int option> (ValueNone : int voption))
+    Assert.Equal ("ValueNone", convert typeof<voption<int>> null)
+    Assert.Equal ("Some 3", convert typeof<option<int>> (ValueSome 3))
+    Assert.Null (Values.normalizeOptional typeof<option<int>> (ValueNone : voption<int>))
     // The wrappers are kept for the same kind, and are added to and taken off a plain value
-    Assert.Equal ("ValueSome 3", convert typeof<int voption> (ValueSome 3))
-    Assert.Equal ("Some 3", convert typeof<int option> (Some 3))
-    Assert.Equal ("ValueSome 3", convert typeof<int voption> 3)
+    Assert.Equal ("ValueSome 3", convert typeof<voption<int>> (ValueSome 3))
+    Assert.Equal ("Some 3", convert typeof<option<int>> (Some 3))
+    Assert.Equal ("ValueSome 3", convert typeof<voption<int>> 3)
     Assert.Equal ("3", convert typeof<int> (ValueSome 3))
     Assert.Equal ("3", convert typeof<int> (Some 3))
 
 /// The items are written with the case that they hold, as `string` of an option leaves a none out
-let private describeOptions (collection : seq<int option>) =
+let private describeOptions (collection : seq<option<int>>) =
     let items =
         collection
         |> Seq.map (function
@@ -739,7 +815,7 @@ let private describeOptions (collection : seq<int option>) =
 
 let private describeOptionalList<'Item, 'Collection when 'Collection :> seq<'Item>>
     (describeItems : seq<'Item> -> string)
-    (items : 'Collection option)
+    (items : option<'Collection>)
     =
     items
     |> Option.map (fun items -> describeItems (items :> seq<'Item>))
@@ -764,7 +840,7 @@ let private createListInputSchema<'Item, 'Nested>
                     "list"
                     (Define.InputObject<ListInput<'Item>>(
                         "ListInput",
-                        [ Define.Input ("items", Nullable (ListOf item : InputDef<'Item list>)) ]
+                        [ Define.Input ("items", Nullable (ListOf item : InputDef<list<'Item>>)) ]
                     ))
                     (fun input -> describeOptionalList describeItems input.Items)
                 inputField
@@ -793,7 +869,7 @@ let private createListInputSchema<'Item, 'Nested>
                     "converted"
                     (Define.InputObject<ResizeArrayInput<'Item>>(
                         "ConvertedInput",
-                        [ Define.Input ("items", Nullable (ListOf item : InputDef<'Item list>)) ]
+                        [ Define.Input ("items", Nullable (ListOf item : InputDef<list<'Item>>)) ]
                     ))
                     (fun input -> describeOptionalList describeItems input.Items)
                 inputField
@@ -835,8 +911,8 @@ type private ListFlavor = {
 let private valueOptionFlavor = {
     Executor =
         lazy
-            (let item : InputDef<int voption> = upcast (StructNullable IntType)
-             let nested : InputDef<ResizeArray<int voption> voption> = StructNullable (ListOf item : InputDef<ResizeArray<int voption>>)
+            (let item : InputDef<voption<int>> = upcast (StructNullable IntType)
+             let nested : InputDef<voption<ResizeArray<voption<int>>>> = StructNullable (ListOf item : InputDef<ResizeArray<voption<int>>>)
              Executor (
                  createListInputSchema item nested describeValueOptions (ValueOption.map describeValueOptions >> ValueOption.defaultValue "null")
              ))
@@ -849,8 +925,8 @@ let private valueOptionFlavor = {
 let private optionFlavor = {
     Executor =
         lazy
-            (let item : InputDef<int option> = upcast (Nullable IntType)
-             let nested : InputDef<ResizeArray<int option> option> = Nullable (ListOf item : InputDef<ResizeArray<int option>>)
+            (let item : InputDef<option<int>> = upcast (Nullable IntType)
+             let nested : InputDef<option<ResizeArray<option<int>>>> = Nullable (ListOf item : InputDef<ResizeArray<option<int>>>)
              Executor (createListInputSchema item nested describeOptions (Option.map describeOptions >> Option.defaultValue "null")))
     ItemType = "FSharpOption`1"
     Three = "Some(3)"
@@ -974,12 +1050,113 @@ let ``Lists of options of a variable object must still be built as the lists of 
 let ``Single literal must be normalized into the nullable items of its collection`` () =
     // Validation rejects a single value in place of a list, so the compiled input is run without it
     let listDef =
-        (ListOf (Nullable IntType) : ListOfDef<int option, ResizeArray<int option>>) :> InputDef
+        (ListOf (Nullable IntType) : ListOfDef<option<int>, ResizeArray<option<int>>>) :> InputDef
     let executeInput = Values.compileByType [] InputSource.Unknown (listDef, listDef) getMockInputContext
     match executeInput getMockInputContext (Ast.IntValue 3L) ImmutableDictionary.Empty with
     | Ok (:? IEnumerable as collection) -> equals "List`1: Some(3)" (describe collection)
     | Ok value -> fail $"Expected a collection but got '%A{value}'"
     | Error errors -> fail $"Expected a collection but got\n%A{errors}"
+
+/// Writes the items of each of the interfaces of the collection
+let private describeMixedBag (bag : MixedBag) =
+    let numbers = String.Join (", ", (bag :> IEnumerable<int>))
+    let texts = String.Join (", ", (bag :> IEnumerable<string>))
+    $"numbers: %s{numbers}; texts: %s{texts}"
+
+let private mixedBagsType =
+    Define.InputObject<MixedBags>(
+        "MixedBags",
+        [
+            Define.Input ("texts", (ListOf StringType : ListOfDef<string, list<string>>))
+            Define.Input ("numbers", (ListOf IntType : ListOfDef<int, list<int>>))
+        ]
+    )
+
+// Lazy so that a collection that cannot be built fails only the tests of these collections
+let private bagSchema =
+    lazy
+        Schema (
+            Define.Object<unit>(
+                "Query",
+                [
+                    Define.Field (
+                        "textBag",
+                        StringType,
+                        "",
+                        [ Define.Input ("values", (ListOf StringType : ListOfDef<string, MixedBag>)) ],
+                        fun ctx _ -> describeMixedBag (ctx.Arg<MixedBag> "values")
+                    )
+                    Define.Field (
+                        "numberBag",
+                        StringType,
+                        "",
+                        [ Define.Input ("values", (ListOf IntType : ListOfDef<int, MixedBag>)) ],
+                        fun ctx _ -> describeMixedBag (ctx.Arg<MixedBag> "values")
+                    )
+                    Define.Field (
+                        "nestedTextBags",
+                        StringType,
+                        "",
+                        [ Define.Input ("values", (ListOf (ListOf StringType : ListOfDef<string, MixedBag>) : ListOfDef<MixedBag, MixedBag[]>)) ],
+                        fun ctx _ -> String.Join (" | ", ctx.Arg<MixedBag[]> "values" |> Seq.map describeMixedBag)
+                    )
+                    Define.Field (
+                        "mixedBags",
+                        StringType,
+                        "",
+                        [ Define.Input ("input", mixedBagsType) ],
+                        fun ctx _ ->
+                            let input = ctx.Arg<MixedBags> "input"
+                            $"%s{describeMixedBag input.Texts} | %s{describeMixedBag input.Numbers}"
+                    )
+                    Define.Field (
+                        "constrainedBuilder",
+                        StringType,
+                        "",
+                        [ Define.Input ("values", (ListOf StringType : ListOfDef<string, TextBag>)) ],
+                        fun ctx _ -> describe (ctx.Arg<TextBag> "values")
+                    )
+                ]
+            )
+        )
+
+[<Fact>]
+let ``Collection with several item types must be built for the item type of its definition`` () =
+    let literals =
+        """{
+          textBag(values: ["b", "a"])
+          numberBag(values: [2, 1])
+          nestedTextBags(values: [["b"], ["a"]])
+          mixedBags(input: { texts: ["b"], numbers: [1] })
+        }"""
+    let query =
+        """query Bags($texts: [String!]!, $numbers: [Int!]!, $nested: [[String!]!]!, $input: MixedBags!) {
+          textBag(values: $texts)
+          numberBag(values: $numbers)
+          nestedTextBags(values: $nested)
+          mixedBags(input: $input)
+        }"""
+    let variables =
+        """{ "texts": ["b", "a"], "numbers": [2, 1], "nested": [["b"], ["a"]], "input": { "texts": ["b"], "numbers": [1] } }"""
+    let expected =
+        NameValueLookup.ofList [
+            "textBag", upcast "numbers: ; texts: b, a"
+            "numberBag", upcast "numbers: 2, 1; texts: "
+            "nestedTextBags", upcast "numbers: ; texts: b | numbers: ; texts: a"
+            "mixedBags", upcast "numbers: ; texts: b | numbers: 1; texts: "
+        ]
+    for result in [ executeOn bagSchema.Value literals "{}"; executeOn bagSchema.Value query variables ] do
+        ensureDirect result
+        <| fun data errors ->
+            empty errors
+            data |> equals (upcast expected)
+
+[<Fact>]
+let ``Collection whose builder cannot be closed over its items must be built by its constructor`` () =
+    ensureDirect (executeOn bagSchema.Value """{ constrainedBuilder(values: ["b", "a"]) }""" "{}")
+    <| fun data errors ->
+        empty errors
+        data |> equals (upcast NameValueLookup.ofList [ "constrainedBuilder", upcast "TextBag: b, a" ])
 
 /// Starting `dotnet fsi` takes seconds, and a script that hangs must not hold up the run
 let private scriptTimeout = TimeSpan.FromMinutes 3.0
