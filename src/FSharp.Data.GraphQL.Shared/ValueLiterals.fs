@@ -94,13 +94,19 @@ let rec private tryAppendJson (builder : StringBuilder) (element : JsonElement) 
         printed
     | _ -> false
 
+/// Appends the JSON serialization of a value as the equal GraphQL value, or returns false for a JSON null: it would
+/// stand for a value that is not there, while a missing nullable input is printed before its value is serialized.
+let private tryAppendConverted (jsonOptions : JsonSerializerOptions) (builder : StringBuilder) (value : obj) =
+    let element = JsonSerializer.SerializeToElement (value, value.GetType (), jsonOptions)
+    element.ValueKind <> JsonValueKind.Null
+    && tryAppendJson builder element
+
 /// Appends the serialized value of a scalar, the one a response holds, as a GraphQL value. A value of a type
 /// that has no literal of its own, like a date, a GUID or a URI, is printed the way a response serializes it.
 let private tryAppendSerialized (jsonOptions : JsonSerializerOptions) (builder : StringBuilder) (serialized : objnull) =
     match serialized with
-    | null ->
-        builder.Append ("null") |> ignore
-        true
+    // A successful output coercion can still have nothing in it, which is not a value of the scalar
+    | null -> false
     | :? bool as value ->
         builder.Append (if value then "true" else "false") |> ignore
         true
@@ -135,7 +141,7 @@ let private tryAppendSerialized (jsonOptions : JsonSerializerOptions) (builder :
     // GraphQL has no literal for NaN and the infinities
     | :? double
     | :? single -> false
-    | value -> tryAppendJson builder (JsonSerializer.SerializeToElement (value, value.GetType (), jsonOptions))
+    | value -> tryAppendConverted jsonOptions builder value
 
 /// The property that holds the value of an input object field. The runtime passes the fields of an input object
 /// to the constructor parameters of the same names, ignoring case, and records and classes expose
@@ -168,19 +174,50 @@ let private includedValue (fieldValue : objnull) : objnull voption =
         else
             ValueSome value
 
-/// The value of an input that is not nullable. An input object holds the value of such a field in the member of
-/// the constructor parameter, which is an option when the parameter is optional. A scalar or an enum may have
-/// an option as its own CLR type though, and then an option of that type is the value itself, not a wrapper.
-let private unwrapOptional (typeDef : TypeDef) (value : objnull) : objnull =
+/// Whether the value is an option of the CLR type of the input type: a scalar or an enum may have an option as its
+/// own CLR type, and then such an option is the value itself, not a wrapper of it.
+let private isOwnOption (typeDef : TypeDef) (value : obj) =
     let valueType = typeDef.Type
+    (ReflectionHelper.isOptionType valueType
+     || ReflectionHelper.isValueOptionType valueType)
+    && valueType.IsInstanceOfType value
+
+/// The value of an input that is not nullable. An input object holds the value of such a field in the member of
+/// the constructor parameter, which is an option when the parameter is optional.
+let private unwrapOptional (typeDef : TypeDef) (value : objnull) : objnull =
+    match value with
+    | null -> null
+    | value when isOwnOption typeDef value -> value
+    | value -> Helpers.unwrap value
+
+/// The content of an option or of a value option, or ValueNone for an empty value option. An empty option is a null,
+/// and a value of any other type is its own content.
+let private tryGetContent (value : obj) : objnull voption =
+    let valueType = value.GetType ()
     if
-        (ReflectionHelper.isOptionType valueType
-         || ReflectionHelper.isValueOptionType valueType)
-        && valueType.IsInstanceOfType value
+        ReflectionHelper.isValueOptionType valueType
+        && value.Equals (Activator.CreateInstance valueType)
     then
-        value
+        ValueNone
     else
-        Helpers.unwrap value
+        ValueSome (Helpers.unwrap value)
+
+/// The name of the value of an enum that maps to the value, matched the way execution serializes an enum value,
+/// which is not the structural equality of F#. An enum may map a value to null, like the None of an option.
+let private tryFindEnumName (typeDef : TypeDef) (value : objnull) : string voption =
+    match typeDef with
+    | Enum enumDef ->
+        enumDef.Options
+        |> Array.vtryFind (fun enumValue -> Object.Equals (enumValue.Value, value))
+        |> ValueOption.map _.Name
+    | _ -> ValueNone
+
+let private appendName (builder : StringBuilder) (name : string voption) =
+    match name with
+    | ValueSome name ->
+        builder.Append (name) |> ignore
+        true
+    | ValueNone -> false
 
 /// Appends a value of the input type as a GraphQL value, or returns false when the value has no literal.
 /// The depth is the number of lists and input objects that hold the value.
@@ -191,78 +228,81 @@ let rec private tryAppendValue
     (typeDef : TypeDef)
     (value : objnull)
     =
-    // A nullable input holds an option, and only it can hold a null: an input that is not nullable has no literal
-    // for the missing value of its optional member
-    let isNullable = typeDef :? NullableDef
-    let value =
-        if isNullable then
-            Helpers.unwrap value
+    match typeDef with
+    // A nullable input holds an option, and only it can hold a null
+    | Nullable innerDef ->
+        match value with
+        | null -> appendName builder (ValueSome "null")
+        | value when isOwnOption innerDef value -> tryAppendPresentValue jsonOptions builder depth innerDef value
+        | value ->
+            match tryGetContent value with
+            | ValueNone -> appendName builder (ValueSome "null")
+            // A present option with nothing in it holds the null that an enum may map to a value
+            | ValueSome null -> appendName builder (tryFindEnumName innerDef null |> ValueOption.orElse (ValueSome "null"))
+            | ValueSome content -> tryAppendValue jsonOptions builder depth innerDef content
+    | _ ->
+        match unwrapOptional typeDef value with
+        // An input that is not nullable has no literal for the missing value of its optional member,
+        // unless the null is a value of its enum
+        | null -> appendName builder (tryFindEnumName typeDef null)
+        | value -> tryAppendPresentValue jsonOptions builder depth typeDef value
+
+/// Appends a value that is there, of an input type that is not nullable.
+and private tryAppendPresentValue
+    (jsonOptions : JsonSerializerOptions)
+    (builder : StringBuilder)
+    (depth : int)
+    (typeDef : TypeDef)
+    (value : obj)
+    =
+    match typeDef with
+    | List itemDef ->
+        match value with
+        // A string is a sequence of characters, but it is a single list item
+        | :? string -> tryAppendValue jsonOptions builder depth itemDef value
+        | :? IEnumerable when depth = MaxDepth -> false
+        | :? IEnumerable as items ->
+            builder.Append ('[') |> ignore
+            let printed =
+                items
+                |> Seq.cast<obj>
+                |> tryAppendSeparated builder (tryAppendValue jsonOptions builder (depth + 1) itemDef)
+            builder.Append (']') |> ignore
+            printed
+        // Input coercion accepts a single item in place of a list
+        | _ -> tryAppendValue jsonOptions builder depth itemDef value
+    // A value that is not one of the enum values has no literal
+    | Enum _ -> appendName builder (tryFindEnumName typeDef value)
+    | Scalar scalarDef ->
+        match scalarDef.CoerceOutput value with
+        | Some serialized -> tryAppendSerialized jsonOptions builder serialized
+        // A value that the scalar cannot serialize has no literal
+        | None -> false
+    | InputObject objectDef ->
+        let objectType = value.GetType ()
+        let fieldProperties =
+            objectDef.Fields
+            |> Array.vchoose (fun field ->
+                tryFindFieldProperty objectType field.Name
+                |> ValueOption.map (fun property -> struct (field, property)))
+        // The value of a field without a property is unknown
+        if depth = MaxDepth || fieldProperties.Length < objectDef.Fields.Length then
+            false
         else
-            unwrapOptional typeDef value
-    match value with
-    | null when isNullable ->
-        builder.Append ("null") |> ignore
-        true
-    | null -> false
-    | value ->
-        match typeDef with
-        | Nullable innerDef -> tryAppendValue jsonOptions builder depth innerDef value
-        | List itemDef ->
-            match value with
-            // A string is a sequence of characters, but it is a single list item
-            | :? string -> tryAppendValue jsonOptions builder depth itemDef value
-            | :? IEnumerable when depth = MaxDepth -> false
-            | :? IEnumerable as items ->
-                builder.Append ('[') |> ignore
-                let printed =
-                    items
-                    |> Seq.cast<obj>
-                    |> tryAppendSeparated builder (tryAppendValue jsonOptions builder (depth + 1) itemDef)
-                builder.Append (']') |> ignore
-                printed
-            // Input coercion accepts a single item in place of a list
-            | _ -> tryAppendValue jsonOptions builder depth itemDef value
-        | Enum enumDef ->
-            match
-                enumDef.Options
-                // Matched the way execution serializes an enum value, which is not the structural equality of F#
-                |> Array.vtryFind (fun enumValue -> Object.Equals (enumValue.Value, value))
-            with
-            | ValueSome enumValue ->
-                builder.Append (enumValue.Name) |> ignore
-                true
-            // A value that is not one of the enum values has no literal
-            | ValueNone -> false
-        | Scalar scalarDef ->
-            match scalarDef.CoerceOutput value with
-            | Some serialized -> tryAppendSerialized jsonOptions builder serialized
-            // A value that the scalar cannot serialize has no literal
-            | None -> false
-        | InputObject objectDef ->
-            let objectType = value.GetType ()
-            let fieldProperties =
-                objectDef.Fields
-                |> Array.vchoose (fun field ->
-                    tryFindFieldProperty objectType field.Name
-                    |> ValueOption.map (fun property -> struct (field, property)))
-            // The value of a field without a property is unknown
-            if depth = MaxDepth || fieldProperties.Length < objectDef.Fields.Length then
-                false
-            else
-                builder.Append ('{') |> ignore
-                let printed =
-                    fieldProperties
-                    |> Seq.vchoose (fun struct (field, property) ->
-                        property.GetValue value
-                        |> includedValue
-                        |> ValueOption.map (fun fieldValue -> struct (field, fieldValue)))
-                    |> tryAppendSeparated builder (fun struct (field, fieldValue) ->
-                        builder.Append(field.Name).Append(": ") |> ignore
-                        tryAppendValue jsonOptions builder (depth + 1) field.TypeDef fieldValue)
-                builder.Append ('}') |> ignore
-                printed
-        // A custom input type, like the file upload, is printed the way it serializes to JSON
-        | _ -> tryAppendJson builder (JsonSerializer.SerializeToElement (value, value.GetType (), jsonOptions))
+            builder.Append ('{') |> ignore
+            let printed =
+                fieldProperties
+                |> Seq.vchoose (fun struct (field, property) ->
+                    property.GetValue value
+                    |> includedValue
+                    |> ValueOption.map (fun fieldValue -> struct (field, fieldValue)))
+                |> tryAppendSeparated builder (fun struct (field, fieldValue) ->
+                    builder.Append(field.Name).Append(": ") |> ignore
+                    tryAppendValue jsonOptions builder (depth + 1) field.TypeDef fieldValue)
+            builder.Append ('}') |> ignore
+            printed
+    // A custom input type, like the file upload, is printed the way it serializes to JSON
+    | _ -> tryAppendConverted jsonOptions builder value
 
 /// <summary>
 /// Prints a value of an input type as a GraphQL value literal, the format in which introspection reports
@@ -286,7 +326,8 @@ let rec private tryAppendValue
 /// <param name="value">The value to print.</param>
 /// <returns>
 /// The literal, or <see cref="ValueNone"/> when the value has none: an enum value that is not one of the enum values,
-/// a float that is not a number or is infinite, a value that its scalar cannot serialize, a missing value of
+/// a float that is not a number or is infinite, a value that its scalar cannot serialize or serializes to null,
+/// a missing value of
 /// an input that is not nullable, an input object that has no property for one of its fields, or a value that nests
 /// more than 64 lists and input objects, like one that references itself.
 /// </returns>
