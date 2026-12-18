@@ -315,7 +315,9 @@ type TestDiscoveryGuard private () =
 
         let classProblems =
             types
-            |> Seq.filter (fun type' -> hasTestClass type' && not (isModule type'))
+            // Modules marked [<TestClass>] are among them: MSTest passes over a public one, which is a static class, but
+            // checks the visibility first, so it rejects one that is not public
+            |> Seq.filter hasTestClass
             |> Seq.choose (fun type' ->
                 if type'.IsValueType then
                     Some (typeProblem type' DiscoveryProblemKind.ValueTypeTestClass)

@@ -301,6 +301,14 @@ type internal NonPublicTests () =
     [<TestMethod>]
     member _.``test in an internal class`` () = ()
 
+/// A module marked with the TestClass attribute that is not public and holds no test (UTA001): MSTest checks the
+/// visibility before it passes over a static class.
+[<TestClass>]
+module internal NonPublicModuleMarkedTestClass =
+
+    /// No test.
+    let helper () = ()
+
 /// A generic test class MSTest cannot instantiate.
 [<TestClass>]
 type GenericTests<'T> () =
