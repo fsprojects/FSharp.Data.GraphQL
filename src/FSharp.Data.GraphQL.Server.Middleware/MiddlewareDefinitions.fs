@@ -33,26 +33,32 @@ type internal QueryWeightMiddleware (threshold : float, reportToMetadata : bool)
             // A plan shares the plans of the selection sets that are planned the same way, so walking it field by field
             // would visit a shared plan once for every path to it: exponentially often with the nesting of abstract
             // fields. Each plan is therefore measured once, as the weight it adds and the highest the sum gets while
-            // adding it, both from the sum before it.
+            // adding it, both from the sum before it. A plan without fields has no highest sum: standing for it with
+            // minus infinity would add up to NaN with an infinite weight.
             //
             // The sum of the fields of the operation is the sum of the plan, whereas the sum of the fields of a plan below them
             // is relative to the sum before that plan, and a weight can be negative, so a relative sum over the threshold does
             // not make the sum of the plan exceed it. Only the fields of the operation are therefore measured up to the first
             // field that takes the sum over the threshold, as the plan is rejected at that field whatever follows it. The
             // plans below the fields are still measured in full, each once.
-            let measures = Dictionary<ExecutionInfoKind, struct (float * float)> (HashIdentity.Reference)
-            let rec measureFields (stopOverThreshold : bool) (fields : ExecutionInfo list) =
+            let measures = Dictionary<ExecutionInfoKind, struct (float * float voption)> (HashIdentity.Reference)
+            // A peak that is not a number is over the threshold too, as it is not within it
+            let isWithinThreshold = ValueOption.forall (fun peak -> peak <= threshold)
+            let rec measureFields (stopOverThreshold : bool) (fields : ExecutionInfo list) : struct (float * float voption) =
                 let mutable total = 0.0
-                let mutable peak = -infinity
+                let mutable peak = ValueNone
                 let mutable remaining = fields
-                // A peak that is not a number is over the threshold too, as it is not within it
-                while not remaining.IsEmpty && (not stopOverThreshold || peak <= threshold) do
+                while not remaining.IsEmpty && (not stopOverThreshold || isWithinThreshold peak) do
                     let struct (fieldTotal, fieldPeak) = measureField remaining.Head
-                    peak <- max peak (total + fieldPeak)
+                    let reached = total + fieldPeak
+                    peak <-
+                        match peak with
+                        | ValueSome peak -> ValueSome (max peak reached)
+                        | ValueNone -> ValueSome reached
                     total <- total + fieldTotal
                     remaining <- remaining.Tail
                 struct (total, peak)
-            and measureField (field : ExecutionInfo) =
+            and measureField (field : ExecutionInfo) : struct (float * float) =
                 let weight = getWeight field
                 match field.Kind with
                 // The weight of a list field is checked, but its item is measured from the sum before the field
@@ -61,21 +67,27 @@ type internal QueryWeightMiddleware (threshold : float, reportToMetadata : bool)
                     struct (total, max weight peak)
                 | kind ->
                     let struct (total, peak) = measureKind kind
-                    struct (weight + total, max weight (weight + peak))
+                    let highest =
+                        match peak with
+                        | ValueSome peak -> max weight (weight + peak)
+                        | ValueNone -> weight
+                    struct (weight + total, highest)
             and measureKind (kind : ExecutionInfoKind) =
                 match measures.TryGetValue kind with
                 | true, measure -> measure
                 | false, _ ->
                     let measure =
                         match kind with
-                        | ResolveValue -> struct (0.0, -infinity)
+                        | ResolveValue -> struct (0.0, ValueNone)
                         | SelectFields fields
                         | ResolveDeferredFragment (_, _, _, fields) -> measureFields false fields
                         | ResolveAbstraction typeFields -> typeFields |> Map.toList |> List.collect snd |> measureFields false
                         | ResolveCollection item
                         | ResolveDeferred item
                         | ResolveStreamed (item, _)
-                        | ResolveLive item -> measureField item
+                        | ResolveLive item ->
+                            let struct (total, peak) = measureField item
+                            struct (total, ValueSome peak)
                     measures.Add (kind, measure)
                     measure
             // The sum at the first field, in the order of the document, where the sum exceeds the threshold: the weight that
@@ -126,7 +138,7 @@ type internal QueryWeightMiddleware (threshold : float, reportToMetadata : bool)
                     | ResolveStreamed (item, _)
                     | ResolveLive item -> exceedingWeight below 0.0 [ item ]
             let struct (total, peak) = measureFields true fields
-            if peak <= threshold then
+            if isWithinThreshold peak then
                 (true, total)
             else
                 (false, exceedingWeight id 0.0 fields)

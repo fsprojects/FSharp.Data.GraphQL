@@ -1417,3 +1417,70 @@ let ``Variables whose default value uses a variable are reported instead of foll
         "Argument field or value named 'list' can not be coerced. It does not match a valid literal representation for the type."
         "The default value of variable '$b' in operation 'Q' uses a variable. Default values must be constants."
     ]
+
+[<Fact>]
+let ``Field merging allows one alias for different composite types of one shape under different object types`` () =
+    // Fields of different object types are never of the same object, so only the wrappers and the leaves of what they
+    // select have to match, not the names of the composite types
+    let childType (name : string) (valueType : ScalarDefinition<'Value, 'Value>) (value : 'Value) =
+        Define.Object<obj>(name, [ Define.Field ("value", valueType, (fun _ _ -> value)) ])
+    let itemType = Define.Interface<obj> ("Item", [ Define.Field ("id", StringType) ])
+    let implementation (name : string) (child : ObjectDef<obj>) =
+        Define.Object<obj>(
+            name,
+            [ Define.Field ("id", StringType, (fun _ _ -> "")); Define.Field ("child", child, (fun _ _ -> obj ())) ],
+            interfaces = [ itemType ],
+            isTypeOf = (fun _ -> false)
+        )
+    let types = [
+        implementation "T0" (childType "C0" StringType "")
+        implementation "T1" (childType "C1" StringType "")
+        implementation "T2" (childType "C2" IntType 0)
+    ]
+    let queryType =
+        Define.Object<obj>("Query", [ Define.Field ("items", Nullable itemType, (fun _ _ -> Option<obj>.None)) ])
+    let schema = Schema (queryType, config = { SchemaConfig.Default with Types = List.ofSeq (Seq.cast<NamedDef> types) })
+    let errorsOfSelecting (selections : string) =
+        // The rule goes into the selection set of a field only when the field is selected more than once
+        getContextIn schema $"{{ items {{ %s{selections} }} items {{ id }} }}"
+        |> validateFieldSelectionMerging
+    errorsOfSelecting "... on T0 { child { value } } ... on T1 { child { value } } ... on T0 { child { value } }"
+    |> equals Success
+    errorsOfSelecting "... on T0 { child { value } } ... on T2 { child { value } }"
+    |> errorMessages
+    |> equals [ differentReturnTypes "value" ]
+
+[<Fact>]
+let ``Collectors called by a collector share what is left of the error limit`` () =
+    use _ = ErrorLimit.within 3
+    let called = ref 0
+    let result =
+        [ 2; 10; 10 ]
+        |> ValidationResult.collect (fun count ->
+            [ 1..count ]
+            |> ValidationResult.collect (fun i ->
+                called.Value <- called.Value + 1
+                AstError.AsResult $"error %i{i}"))
+    result
+    |> errorMessages
+    |> equals [ "error 1"; "error 2"; "error 1"; "error 2" ]
+    // The first collector of the items leaves one error up to the limit, so the second one stops at the one beyond it
+    called.Value |> equals 4
+    ErrorLimit.current () |> equals 3
+
+[<Fact>]
+let ``Input value rule finds one error more only after a field that uses up the error limit`` () =
+    let limit = DocumentLimitsDefaults.MaxValidationErrors
+    let usages = String.Join (", ", Seq.replicate limit "$v")
+    let context =
+        getContext $"query Q($v: Int = \"s\") {{ a: values(list: [%s{usages}]) b: values(list: [%s{usages}]) }}"
+    let errors =
+        runIsolated (fun () ->
+            use _ = ErrorLimit.within limit
+            validateInputValues context |> errorMessages)
+    errors |> List.length |> equals (limit + 1)
+
+[<Fact>]
+let ``Input value rule takes the default value of the first definition of a variable`` () =
+    validateInputValues (getContext "query Q($v: Int, $v: Int = \"s\") { values(v: $v) }")
+    |> equals Success

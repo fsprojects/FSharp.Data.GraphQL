@@ -1875,6 +1875,18 @@ let ``Query weight: A weight that is not a number takes the sum over the thresho
     |> equals (ValueSome "NaN")
 
 [<Fact>]
+let ``Query weight: An infinite weight of a leaf field is within an infinite threshold`` () =
+    // A leaf has no sum below it: standing for it with minus infinity would make its infinite weight add up to NaN
+    let childType =
+        Define.Object<obj>("Child", [ Define.Field("leaf", StringType, (fun _ _ -> "l")).WithQueryWeight(infinity) ])
+    let queryType = Define.Object<obj>("Query", [ Define.Field("child", childType, (fun _ _ -> obj ())) ])
+    let executor = Executor (Schema queryType, [ Define.QueryWeightMiddleware (infinity, true) ])
+    let result = executor.AsyncExecute ("{ child { leaf } }", getMockInputContext) |> sync
+    ensureDirect result <| fun _ errors -> empty errors
+    result.Metadata.TryFind<float>("queryWeight")
+    |> equals (ValueSome infinity)
+
+[<Fact>]
 let ``Object list filter: Must not read a filter argument of another type as an object list filter`` () =
     // The middleware defines the filter argument for the list fields of A and B only, and the list field Names has an
     // argument of its own, which is a string and is named filter too

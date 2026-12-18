@@ -630,6 +630,10 @@ let ``Validation should grant that every pair of fields with the same response n
 }"""
     |> Validation.Ast.validateFieldSelectionMerging
     |> equals Success
+    // The order of arguments carries no meaning
+    getContext "fragment reorderedArguments on Arguments { multipleReqs(x: 1, y: 2) multipleReqs(y: 2, x: 1) }"
+    |> Validation.Ast.validateFieldSelectionMerging
+    |> equals Success
 
 [<Fact>]
 let ``Validation should grant that leaf fields have sub fields when necessary, and do not have if they are scalar or enums`` () =

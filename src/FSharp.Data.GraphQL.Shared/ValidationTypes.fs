@@ -62,6 +62,12 @@ module internal ErrorLimit =
             member _.Dispose () = limits.Value <- previous
         }
 
+    /// <summary>
+    /// Changes the limit in scope on the current thread, for the collector that restores the limit itself.
+    /// </summary>
+    /// <param name="limit">The number of errors beyond which collecting stops.</param>
+    let set (limit : int) = limits.Value <- limit
+
 module ValidationResult =
 
     let (@@) (res1 : ValidationResult<'Err>) (res2 : ValidationResult<'Err>) : ValidationResult<'Err> =
@@ -76,7 +82,9 @@ module ValidationResult =
     /// </summary>
     /// <remarks>
     /// While validation of a document is running, the sequence is not called any further once more errors than validation
-    /// reports are accumulated: the errors after them cannot change the result.
+    /// reports are accumulated: the errors after them cannot change the result. The collectors called for the items share
+    /// what is left of the limit, so that together with the errors already accumulated they exceed it by one at most,
+    /// instead of each of them finding as many errors as the limit on its own.
     /// </remarks>
     let collect (f : 'T -> ValidationResult<'Err>) (xs : 'T seq) : ValidationResult<'Err> =
         // Appending to the accumulated list with @@ copies it on every step,
@@ -86,13 +94,18 @@ module ValidationResult =
         let mutable count = 0
         let mutable failed = false
         use items = xs.GetEnumerator ()
-        while count <= limit && items.MoveNext () do
-            match f items.Current with
-            | Success -> ()
-            | ValidationError e ->
-                failed <- true
-                errors.AddMany e
-                count <- count + e.Length
+        try
+            while count <= limit && items.MoveNext () do
+                match f items.Current with
+                | Success -> ()
+                | ValidationError e ->
+                    failed <- true
+                    errors.AddMany e
+                    count <- count + e.Length
+                    if limit <> Int32.MaxValue then
+                        ErrorLimit.set (max 0 (limit - count))
+        finally
+            ErrorLimit.set limit
         if failed then ValidationError (errors.Close ()) else Success
 
     let mapErrors (f : 'Err1 -> 'Err2) (res : ValidationResult<'Err1>) : ValidationResult<'Err2> =

@@ -1100,7 +1100,12 @@ module Ast =
             match fieldSignatures.TryGetValue field with
             | true, signature -> signature
             | false, _ ->
-                let key = struct (field.Name, field.Arguments)
+                // The order of arguments carries no meaning, so the same arguments in another order share a number. The
+                // fields of an input object are in a map, which is ordered already
+                let arguments =
+                    field.Arguments
+                    |> List.sortWith (fun first second -> String.CompareOrdinal (first.Name, second.Name))
+                let key = struct (field.Name, arguments)
                 let signature =
                     match signatures.TryGetValue key with
                     | true, signature -> signature
@@ -1122,17 +1127,21 @@ module Ast =
     /// so the earlier kinds are indexed by their paths, see <see cref="EarlierFields"/>.
     /// </remarks>
     let private fieldsMustBeIdentical (state : FieldMergingState) (fields : struct (SelectionInfo * ObjectTypePath)[]) =
-        let signatures =
-            fields
-            |> Array.map (fun struct (field, _) -> state.SignatureOf field.Field)
-        if signatures |> Array.forall ((=) signatures[0]) then
+        let signatureOf struct (field : SelectionInfo, _ : ObjectTypePath) = state.SignatureOf field.Field
+        let haveOneSignature () =
+            let first = signatureOf fields[0]
+            fields |> Array.forall (fun field -> signatureOf field = first)
+        // The signatures are found only up to the first one that differs, and after it as far as the budget lets the rule
+        // go: the fields of a document that already has too many errors are not numbered at all
+        if state.IsOverBudget || haveOneSignature () then
             Success
         else
             let kinds = HashSet<struct (ObjectTypePath * int)> ()
             let earlier = EarlierFields ()
-            Seq.zip fields signatures
+            fields
             |> state.WithinBudget
-            |> ValidationResult.collect (fun (struct (field, path), signature) ->
+            |> ValidationResult.collect (fun (struct (field, path) as selected) ->
+                let signature = signatureOf selected
                 if not (kinds.Add (struct (path, signature))) then
                     Success
                 else
@@ -1150,6 +1159,31 @@ module Ast =
                             $"Field name or alias '%s{other.AliasOrName}' is referring to fields '%s{other.Field.Name}' and '%s{field.Field.Name}', but they are different fields in the scope of the parent type.",
                             other.Path
                         ))
+
+    /// The return type that stands for every object, interface and union type in the shape of a response
+    let private compositeShape = {
+        Kind = TypeKind.OBJECT
+        Name = ValueNone
+        Description = ValueNone
+        OfType = ValueNone
+    }
+
+    /// <summary>
+    /// What fields with one response name must share of their return types: the lists and non-null wrappers, and the type
+    /// of a leaf.
+    /// </summary>
+    /// <remarks>
+    /// Which composite type a field returns does not matter here, only what the fields select from it: fields of different
+    /// object types are never of the same object, so they can return different types of the same shape.
+    /// </remarks>
+    let rec private responseShape (typeRef : IntrospectionTypeRef) =
+        match typeRef.Kind with
+        | TypeKind.NON_NULL
+        | TypeKind.LIST when typeRef.OfType.IsSome -> { typeRef with OfType = ValueSome (responseShape typeRef.OfType.Value) }
+        | TypeKind.OBJECT
+        | TypeKind.INTERFACE
+        | TypeKind.UNION -> compositeShape
+        | _ -> typeRef
 
     /// <summary>
     /// Checks fields that share a response name, and then the fields they select, all together.
@@ -1169,11 +1203,11 @@ module Ast =
         if state.IsOverBudget then
             Success
         else
-            // Only the selections of fields of one type are merged, so those of different types are checked apart
-            let fieldsByType = fields.ToLookup (fun struct (field, _) -> field.FieldType)
+            // Only the selections of fields of one shape are merged, so those of different shapes are checked apart
+            let fieldsByShape = fields.ToLookup (fun struct (field, _) -> field.FieldType |> ValueOption.map responseShape)
             let struct (first, _) = fields[0]
             let sameShape =
-                fieldsByType
+                fieldsByShape
                 |> Seq.skip 1
                 |> state.WithinBudget
                 |> ValidationResult.collect (fun _ ->
@@ -1184,11 +1218,11 @@ module Ast =
             let identical = fieldsMustBeIdentical state fields
             sameShape
             @@ identical
-            @@ (fieldsByType
+            @@ (fieldsByShape
                 |> state.WithinBudget
-                |> ValidationResult.collect (fun fieldsOfType ->
+                |> ValidationResult.collect (fun fieldsOfShape ->
                     seq {
-                        for struct (field, path) in fieldsOfType do
+                        for struct (field, path) in fieldsOfShape do
                             for selection in field.SelectionSet -> struct (selection, state.PathOf (ValueSome path, selection))
                     }
                     |> selectionsCanMerge state))
@@ -1953,8 +1987,7 @@ module Ast =
             if diagnostics.Reasons.Length > 0 then
                 pending.Add (ErrorPositions (diagnostics.Reasons, ValueNone)) |> ignore
             let consider (usePositions : int[]) (definition : VariableDefinition) =
-                if definition.DefaultValue.IsSome then
-                    pending.Add (ErrorPositions (usePositions, ValueSome definition)) |> ignore
+                pending.Add (ErrorPositions (usePositions, ValueSome definition)) |> ignore
             // The smaller of the variables of the operation and those of the value is walked, as in defaultValuesAreCoercible
             let uses = diagnostics.Uses
             if variables.Count <= uses.Count then
@@ -2000,11 +2033,19 @@ module Ast =
                 | _ -> reportDiagnostics arg.Name (state.GetDiagnostics (false, input.Type, arg.Value))
             | ValueNone -> Success)
 
-    /// The variables of an operation by name, the first definition of a name winning as in the rest of validation
-    let private variablesByName (definitions : VariableDefinition list) : IReadOnlyDictionary<string, VariableDefinition> =
+    /// <summary>
+    /// The variables of an operation that have a default value, by name, the first definition of a name winning as in the
+    /// rest of validation.
+    /// </summary>
+    /// <remarks>
+    /// Only a default value can fail to coerce where a variable is used, and every operation spreading a fragment goes
+    /// through these variables for each argument of it, so the others are left out.
+    /// </remarks>
+    let private variablesWithDefaults (definitions : VariableDefinition list) : IReadOnlyDictionary<string, VariableDefinition> =
+        let names = HashSet<string> (StringComparer.Ordinal)
         let variables = Dictionary<string, VariableDefinition> (StringComparer.Ordinal)
         for definition in definitions do
-            if not (variables.ContainsKey definition.VariableName) then
+            if names.Add definition.VariableName && definition.DefaultValue.IsSome then
                 variables.Add (definition.VariableName, definition)
         variables
 
@@ -2017,12 +2058,12 @@ module Ast =
     /// </remarks>
     let internal validateInputValues (ctx : ValidationContext) =
         let state = InputValueState ctx.Schema
-        let noVariables = variablesByName []
+        let noVariables = variablesWithDefaults []
         ctx.Definitions
         |> ValidationResult.collect (fun def ->
             let struct (variables, selectionSet) =
                 match def with
-                | OperationDefinitionInfo odef -> struct (variablesByName odef.Definition.VariableDefinitions, odef.SelectionSet)
+                | OperationDefinitionInfo odef -> struct (variablesWithDefaults odef.Definition.VariableDefinitions, odef.SelectionSet)
                 | FragmentDefinitionInfo fdef -> struct (noVariables, fdef.SelectionSet)
             // The variables, and so the outcome of the check, are those of one definition
             selectionSet
