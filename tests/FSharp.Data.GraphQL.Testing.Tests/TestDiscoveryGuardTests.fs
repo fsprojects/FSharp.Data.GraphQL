@@ -60,6 +60,7 @@ type TestDiscoveryGuardTests () =
             struct ("ModuleLevelTests.module-level test with a derived attribute", DiscoveryProblemKind.ModuleLevelTestMethod)
             struct ("ModuleMarkedTestClass.module-level test in a module marked TestClass", DiscoveryProblemKind.ModuleLevelTestMethod)
             struct ("ModuleTestContext.TestContext", DiscoveryProblemKind.InvalidTestContextProperty)
+            struct ("NonPublicModuleMarkedTestClass", DiscoveryProblemKind.NonPublicTestClass)
             struct ("NonPublicTestMethodTests.internal test", DiscoveryProblemKind.NonPublicTestMethod)
             struct ("NonPublicTests", DiscoveryProblemKind.NonPublicTestClass)
             struct ("SetOnlyTestContextTests.TestContext", DiscoveryProblemKind.InvalidTestContextProperty)
@@ -391,7 +392,7 @@ type TestDiscoveryGuardTests () =
         let message =
             failureOf (fun () -> TestDiscoveryGuard.AssertNoProblems (samplesAssembly, "The samples are broken on purpose"))
         Assert.Contains (
-            "TestDiscoveryGuard found 21 problem(s) in FSharp.Data.GraphQL.Testing.Tests.DiscoverySamples that make MSTest skip or reject tests.",
+            "TestDiscoveryGuard found 22 problem(s) in FSharp.Data.GraphQL.Testing.Tests.DiscoverySamples that make MSTest skip or reject tests.",
             message,
             StringComparison.Ordinal,
             "The failure must count the problems and name the assembly"
