@@ -348,8 +348,10 @@ module Ast =
     /// </remarks>
     let private selectedFieldComparer =
         HashIdentity.FromFunctions<struct (Field * string * bool)>
+            // The netstandard2.0 build has no System.HashCode, so the hash is that of a tuple of the parts
             (fun struct (field, typeName, inFragment) ->
-                HashCode.Combine (LanguagePrimitives.PhysicalHash field, StringComparer.Ordinal.GetHashCode typeName, inFragment))
+                let parts = struct (LanguagePrimitives.PhysicalHash field, StringComparer.Ordinal.GetHashCode typeName, inFragment)
+                parts.GetHashCode ())
             (fun struct (field, typeName, inFragment) struct (otherField, otherTypeName, otherInFragment) ->
                 LanguagePrimitives.PhysicalEquality field otherField
                 && inFragment = otherInFragment
@@ -1372,7 +1374,7 @@ module Ast =
                     let usedVariables = HashSet<string> (StringComparer.Ordinal)
                     let result = checkInputValue ctx.Schema invalidDefaults usedVariables selection
                     if result.IsSuccess then
-                        passedFields.TryAdd (field, usedVariables) |> ignore
+                        passedFields[field] <- usedVariables
                     result))
 
     let rec private getDistinctDirectiveNamesInSelection (path : FieldPath) (selection : Selection) : (FieldPath * Set<string>) list =
