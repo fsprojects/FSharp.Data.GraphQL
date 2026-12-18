@@ -159,21 +159,27 @@ module internal ReflectionHelper =
         else ty
 
     /// <summary>
-    /// The type of the items of a collection type: the element type of a vector, or the type argument
-    /// of the <see cref="T:System.Collections.Generic.IEnumerable`1"/> it is or implements.
+    /// The types of the items of a collection type: the element type of a vector, or the type arguments of every
+    /// <see cref="T:System.Collections.Generic.IEnumerable`1"/> it is or implements, as it can implement more than one.
     /// Neither a string, which is a sequence of characters, nor a rectangular array is a collection a GraphQL list builds.
     /// </summary>
-    let tryGetItemType (collectionType : Type) : Type voption =
+    let getItemTypes (collectionType : Type) : Type array =
         if collectionType.IsSZArray then
-            ValueSome (collectionType.GetElementType ())
+            [| collectionType.GetElementType () |]
         elif Type.(=) (collectionType, typeof<string>) then
-            ValueNone
-        elif ReflectionHelper.isConstructedFrom genericEnumerableTypeDefinition collectionType then
-            ValueSome collectionType.GenericTypeArguments[0]
+            [||]
         else
-            collectionType.GetInterfaces ()
-            |> Array.vtryFind (ReflectionHelper.isConstructedFrom genericEnumerableTypeDefinition)
-            |> ValueOption.map (fun enumerableType -> enumerableType.GenericTypeArguments[0])
+            [| collectionType; yield! collectionType.GetInterfaces () |]
+            |> Array.filter (ReflectionHelper.isConstructedFrom genericEnumerableTypeDefinition)
+            |> Array.map (fun enumerableType -> enumerableType.GenericTypeArguments[0])
+
+    /// The type of the items of a collection type that takes the items of a list: their own type when the collection
+    /// has it, or else the first of its item types that they are assignable to.
+    let private tryGetItemType (collectionType : Type) (listItemType : Type) : Type voption =
+        let itemTypes = getItemTypes collectionType
+        itemTypes
+        |> Array.vtryFind (fun itemType -> Type.(=) (itemType, listItemType))
+        |> ValueOption.orElseWith (fun () -> itemTypes |> Array.vtryFind (fun itemType -> listItemType.IsAssignableTo itemType))
 
     /// Whether the items of a collection are the entries of a dictionary.
     let private isEntryType (itemType : Type) = ReflectionHelper.isConstructedFrom keyValuePairTypeDefinition itemType
@@ -195,11 +201,16 @@ module internal ReflectionHelper =
 
     /// Closes a generic builder method over the items: a method with one type parameter over their type, and a method
     /// with two, as the builder of a dictionary has, over the types of the keys and the values of the entries.
+    /// A builder can have a method whose constraints rule the items out, which does not build a collection of them.
     let private tryCloseOverItems (itemType : Type) (method : MethodInfo) : MethodInfo voption =
-        match method.GetGenericArguments().Length with
-        | 1 -> ValueSome (method.MakeGenericMethod itemType)
-        | 2 when isEntryType itemType -> ValueSome (method.MakeGenericMethod itemType.GenericTypeArguments)
-        | _ -> ValueNone
+        try
+            match method.GetGenericArguments().Length with
+            | 1 -> ValueSome (method.MakeGenericMethod itemType)
+            | 2 when isEntryType itemType -> ValueSome (method.MakeGenericMethod itemType.GenericTypeArguments)
+            | _ -> ValueNone
+        with :? ArgumentException ->
+            // Reflection has no way to ask whether types meet the constraints of a method but to close it over them
+            ValueNone
 
     /// <summary>
     /// Builds a collection through the <c>CreateRange</c> method of its builder type. The method that a collection builder
@@ -277,7 +288,8 @@ module internal ReflectionHelper =
         |> Array.vtryFind (fun implementation -> collectionType.IsAssignableFrom implementation)
 
     /// <summary>
-    /// Creates the function that builds a collection of the type from the coerced items of a GraphQL list.
+    /// Creates the function that builds a collection of the type from the coerced items of a GraphQL list, which are of
+    /// the list item type. A collection that has several item types is built for the one that takes those items.
     /// </summary>
     /// <remarks>
     /// It supports, in this order: vectors; the types an F# list is assignable to, such as
@@ -290,8 +302,8 @@ module internal ReflectionHelper =
     /// that takes an <see cref="T:System.Collections.Generic.IEnumerable`1"/>, such as F# sets; and types with
     /// a collection initializer.
     /// </remarks>
-    let tryCreateCollectionFactory (collectionType : Type) : (obj list -> obj) voption =
-        match tryGetItemType collectionType with
+    let tryCreateCollectionFactory (collectionType : Type) (listItemType : Type) : voption<list<obj> -> obj> =
+        match tryGetItemType collectionType listItemType with
         | ValueNone -> ValueNone
         | ValueSome itemType ->
             let toArray (values : obj list) = ReflectionHelper.arrayOfList itemType values
@@ -315,16 +327,15 @@ module internal ReflectionHelper =
                         tryEnumerableConstructorFactory concreteType itemType toArray
                         |> ValueOption.orElseWith (fun () -> tryCollectionInitializerFactory concreteType itemType)))
 
-    let rec isAssignableWithUnwrap (from: Type) (``to``: Type) =
+    /// Whether a value of a type can be passed to a constructor parameter of another type. For the value of a list,
+    /// the list item type names the items to copy, which a collection of several item types cannot tell by itself.
+    let rec isAssignableWithUnwrap (listItemType : Type voption) (from: Type) (``to``: Type) =
 
         // A GraphQL list builds a collection of its own type, which input coercion then copies into
         // a constructor parameter of another collection type that it can build
-        let checkCollections (from: Type) (``to``: Type) =
-            match tryGetItemType from, tryGetItemType ``to`` with
-            | ValueSome fromItemType, ValueSome toItemType ->
-                fromItemType.IsAssignableTo toItemType
-                && (tryCreateCollectionFactory ``to``).IsSome
-            | _ -> false
+        let checkCollections (``to``: Type) =
+            listItemType
+            |> ValueOption.exists (fun listItemType -> (tryCreateCollectionFactory ``to`` listItemType).IsSome)
 
         let actualFrom = unwrapOptions from
         let actualTo =
@@ -335,9 +346,9 @@ module internal ReflectionHelper =
                 ``to``.GetGenericArguments()[0]
             else ``to``
 
-        let result = actualFrom.IsAssignableTo actualTo || checkCollections actualFrom actualTo
+        let result = actualFrom.IsAssignableTo actualTo || checkCollections actualTo
         if result then true
-        elif actualFrom <> from || actualTo <> ``to`` then isAssignableWithUnwrap actualFrom actualTo
+        elif actualFrom <> from || actualTo <> ``to`` then isAssignableWithUnwrap listItemType actualFrom actualTo
         else false
 
     let matchConstructor (t: Type) (fields: string []) =
