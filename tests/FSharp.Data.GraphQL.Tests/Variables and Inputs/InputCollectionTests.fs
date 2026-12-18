@@ -77,6 +77,18 @@ type TextBag (items : IEnumerable<string>) =
     interface IEnumerable with
         member _.GetEnumerator () : IEnumerator = (items :> IEnumerable).GetEnumerator ()
 
+/// A collection of words that only its builder, whose CreateRange method is not generic, can build
+[<CollectionBuilder (typeof<WordBagBuilder>, "CreateRange")>]
+type WordBag private (words : string list) =
+    static member OfWords (words : string seq) = WordBag (List.ofSeq words)
+    interface IEnumerable<string> with
+        member _.GetEnumerator () : IEnumerator<string> = (words :> seq<string>).GetEnumerator ()
+    interface IEnumerable with
+        member _.GetEnumerator () : IEnumerator = (words :> IEnumerable).GetEnumerator ()
+
+and WordBagBuilder =
+    static member CreateRange (words : IEnumerable<string>) = WordBag.OfWords words
+
 type Dictionaries = {
     Immutable : ImmutableDictionary<int, string>
     Sorted : SortedDictionary<int, string>
@@ -1116,6 +1128,13 @@ let private bagSchema =
                         [ Define.Input ("values", (ListOf StringType : ListOfDef<string, TextBag>)) ],
                         fun ctx _ -> describe (ctx.Arg<TextBag> "values")
                     )
+                    Define.Field (
+                        "nonGenericBuilder",
+                        StringType,
+                        "",
+                        [ Define.Input ("values", (ListOf StringType : ListOfDef<string, WordBag>)) ],
+                        fun ctx _ -> describe (ctx.Arg<WordBag> "values")
+                    )
                 ]
             )
         )
@@ -1157,6 +1176,13 @@ let ``Collection whose builder cannot be closed over its items must be built by 
     <| fun data errors ->
         empty errors
         data |> equals (upcast NameValueLookup.ofList [ "constrainedBuilder", upcast "TextBag: b, a" ])
+
+[<Fact>]
+let ``Collection whose builder has a method that is not generic must be built by it`` () =
+    ensureDirect (executeOn bagSchema.Value """{ nonGenericBuilder(values: ["b", "a"]) }""" "{}")
+    <| fun data errors ->
+        empty errors
+        data |> equals (upcast NameValueLookup.ofList [ "nonGenericBuilder", upcast "WordBag: b, a" ])
 
 /// Starting `dotnet fsi` takes seconds, and a script that hangs must not hold up the run
 let private scriptTimeout = TimeSpan.FromMinutes 3.0
