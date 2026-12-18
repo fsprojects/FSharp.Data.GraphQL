@@ -42,6 +42,7 @@ and QueryType : ObjectDef<obj> =
                 Define.Field ("user", UserType, (fun _ root -> root))
                 for name in [ "a"; "b"; "c"; "d"; "e" ] do
                     Define.Field (name, StringType, (fun _ _ -> ""))
+                Define.Field ("list", StringType, [ Define.Input ("x", ListOf IntType) ], (fun _ _ -> ""))
             ]
     )
 
@@ -497,6 +498,47 @@ let ``Validation of many unknown arguments selected by many fragment spreads doe
     |> List.last
     |> equals "Too many validation errors, error limit reached. Validation aborted."
     Assert.InRange (allocated, 0L, 64L * 1024L * 1024L)
+
+[<Fact>]
+let ``Validation of a list argument selected by many fragment spreads checks its items once`` () =
+    // Checking the five million items of the inlined document built an error for each of them, gigabytes in all
+    let items = String.Join (", ", Seq.replicate 5_000 "1")
+    let spreads = String.Join (" ", Seq.replicate 1_000 "...F")
+    let document = Parser.parse $"{{ %s{spreads} }} fragment F on Query {{ list(x: [%s{items}]) }}"
+    let struct (result, allocated) =
+        runIsolated (fun () -> allocatedBy (fun () -> validateDocument introspectionSchema document))
+    result |> equals Success
+    Assert.InRange (allocated, 0L, 64L * 1024L * 1024L)
+
+[<Fact>]
+let ``Validation of duplicate arguments selected by many fragment spreads stays within the error limit`` () =
+    let arguments = String.Join (", ", Seq.replicate 5_000 "x: [1]")
+    let spreads = String.Join (" ", Seq.replicate 1_000 "...F")
+    let document = Parser.parse $"{{ %s{spreads} }} fragment F on Query {{ list(%s{arguments}) }}"
+    let struct (errors, allocated) =
+        runIsolated (fun () ->
+            allocatedBy (fun () ->
+                validateDocument introspectionSchema document
+                |> errorMessages))
+    errors
+    |> List.length
+    |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
+    Assert.InRange (allocated, 0L, 64L * 1024L * 1024L)
+
+[<Fact>]
+let ``Validation reports a failing field for every selection of it`` () =
+    // One selection for each spread, and one in the definition of the fragment
+    validate "{ ...F ...F ...F } fragment F on Query { zz }"
+    |> errorMessages
+    |> equals (List.replicate 4 "Field 'zz' is not defined in schema type 'Query'.")
+
+[<Fact>]
+let ``Validation checks the field of a fragment against the variables of each operation spreading it`` () =
+    validate """query A($v: Int) { ...F } query B($v: Int = "text") { ...F } fragment F on Query { list(x: [$v]) }"""
+    |> errorMessages
+    |> equals [
+        "Argument field or value named 'x' can not be coerced. It does not match a valid literal representation for the type."
+    ]
 
 [<Fact>]
 let ``Validation reporting fifty thousand errors completes quickly`` () =

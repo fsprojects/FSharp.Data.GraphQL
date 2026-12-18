@@ -338,9 +338,35 @@ module Ast =
 
     let private tryFindInArrayOption (finder : 'T -> bool) = ValueOption.bind (Array.vtryFind finder)
 
+    /// <summary>
+    /// Makes a check of a selected field run only once for a field that passes it.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A fragment brings its fields into every selection set that spreads it, so checking each selection costs the number of
+    /// spreads times the size of a field, such as that of its arguments, and the document limits do not bound that product.
+    /// </para>
+    /// <para>
+    /// A field has one place in the document, and so one type that it is selected on. Its selections pass or fail alike and
+    /// differ only in the path, which a failure reports, so a failing field is checked wherever it is selected.
+    /// </para>
+    /// </remarks>
+    let private checkOncePerField (check : SelectionInfo -> ValidationResult<GQLProblemDetails>) =
+        // Equal fields written twice are still two selections of the document
+        let passedFields = HashSet<Field> (HashIdentity.Reference)
+        fun (selection : SelectionInfo) ->
+            if passedFields.Contains selection.Field then
+                Success
+            else
+                let result = check selection
+                if result.IsSuccess then
+                    passedFields.Add selection.Field |> ignore
+                result
+
     let private onAllSelections (ctx : ValidationContext) (onSelection : SelectionInfo -> ValidationResult<GQLProblemDetails>) =
+        let check = checkOncePerField onSelection
         let rec traverseSelections selection =
-            (onSelection selection)
+            (check selection)
             @@ (selection.SelectionSet
                 |> ValidationResult.collect traverseSelections)
         ctx.Definitions
@@ -1164,7 +1190,8 @@ module Ast =
 
     let private checkInputValue (schemaInfo : SchemaInfo) (variables : VariableDefinition list voption) (selection : SelectionInfo) =
         let rec checkIsCoercible (tref : IntrospectionTypeRef) (argName : string) (value : InputValue) =
-            let canNotCoerce =
+            // A function, so that no error is built for the values that are valid
+            let canNotCoerce () =
                 AstError.AsResult (
                     $"Argument field or value named '%s{argName}' can not be coerced. It does not match a valid literal representation for the type.",
                     selection.Path
@@ -1180,31 +1207,31 @@ module Ast =
             | IntValue _ ->
                 match tref.Name, tref.Kind with
                 | ValueSome ("ID" | "Int" | "Long" | "Float"), TypeKind.SCALAR -> Success
-                | _ -> canNotCoerce
+                | _ -> canNotCoerce ()
             | FloatValue _ ->
                 match tref.Name, tref.Kind with
                 | ValueSome "Float", TypeKind.SCALAR -> Success
-                | _ -> canNotCoerce
+                | _ -> canNotCoerce ()
             | BooleanValue _ ->
                 match tref.Name, tref.Kind with
                 | ValueSome "Boolean", TypeKind.SCALAR -> Success
-                | _ -> canNotCoerce
+                | _ -> canNotCoerce ()
             | StringValue _ ->
                 let invalidScalars = [| "Int"; "Float"; "Boolean" |]
                 match tref.Name, tref.Kind with
                 | (ValueSome x, TypeKind.SCALAR) when not (Array.contains x invalidScalars) -> Success
                 | (ValueSome x, TypeKind.INPUT_OBJECT) when x = FileType.Name -> Success
-                | _ -> canNotCoerce
+                | _ -> canNotCoerce ()
             | EnumValue _ ->
                 match tref.Kind with
                 | TypeKind.ENUM -> Success
-                | _ -> canNotCoerce
+                | _ -> canNotCoerce ()
             | ListValue values ->
                 match tref.Kind with
                 | TypeKind.LIST when tref.OfType.IsSome ->
                     values
                     |> ValidationResult.collect (checkIsCoercible tref.OfType.Value argName)
-                | _ -> canNotCoerce
+                | _ -> canNotCoerce ()
             | ObjectValue props ->
                 match tref.Kind with
                 | TypeKind.OBJECT
@@ -1241,8 +1268,8 @@ module Ast =
                                         selection.Path
                                     ))
                         canCoerceFields @@ canCoerceProps
-                    | ValueNone -> canNotCoerce
-                | _ -> canNotCoerce
+                    | ValueNone -> canNotCoerce ()
+                | _ -> canNotCoerce ()
             | VariableName varName ->
                 let variableDefinition =
                     variables
@@ -1254,7 +1281,7 @@ module Ast =
                             ValueNone)
                 match variableDefinition with
                 | ValueSome (vdef, Some vtype) when vdef.DefaultValue.IsSome -> checkIsCoercible vtype argName vdef.DefaultValue.Value
-                | ValueSome (vdef, None) when vdef.DefaultValue.IsSome -> canNotCoerce
+                | ValueSome (vdef, None) when vdef.DefaultValue.IsSome -> canNotCoerce ()
                 | _ -> Success
         selection.Field.Arguments
         |> ValidationResult.collect (fun arg ->
@@ -1272,8 +1299,9 @@ module Ast =
                 match def with
                 | OperationDefinitionInfo odef -> struct (ValueSome odef.Definition.VariableDefinitions, odef.SelectionSet)
                 | FragmentDefinitionInfo fdef -> struct (ValueNone, fdef.SelectionSet)
+            // The variables, and so the outcome of the check, are those of one definition
             selectionSet
-            |> ValidationResult.collect (checkInputValue ctx.Schema vars))
+            |> ValidationResult.collect (checkOncePerField (checkInputValue ctx.Schema vars)))
 
     let rec private getDistinctDirectiveNamesInSelection (path : FieldPath) (selection : Selection) : (FieldPath * Set<string>) list =
         match selection with
@@ -1700,7 +1728,8 @@ module Ast =
             | VariableName varName ->
                 match varNamesAndTypeRefs.TryFind (varName) with
                 | Some (varDef, variableTypeRef) ->
-                    let err =
+                    // Built only when the usage is not allowed
+                    let err () =
                         AstError.AsResult (
                             $"A variable '$%s{varName}' can not be used in its reference. The type of the variable definition is not compatible with the type of its reference.",
                             path
@@ -1719,15 +1748,15 @@ module Ast =
                                 not hasNonNullVariableDefaultValue
                                 && not hasLocationDefaultValue
                             then
-                                err
+                                err ()
                             else
                                 let nullableLocationType = locationTypeRef.OfType.Value
                                 if not (areTypesCompatible variableTypeRef nullableLocationType) then
-                                    err
+                                    err ()
                                 else
                                     Success
                         elif not (areTypesCompatible variableTypeRef locationTypeRef) then
-                            err
+                            err ()
                         else
                             Success
                     | ValueNone -> Success
