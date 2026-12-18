@@ -562,6 +562,17 @@ type CoerceVariableInputContext = {
     Input : JsonElement
 }
 
+/// Creates the function that wraps an item of a nullable list into the option, or into the value option, that the
+/// definition of the list has for its items. The functions that make the wrappers are looked up once for a list, not for each item.
+let private createNullableItemWrapper (itemType : Type) : obj -> obj =
+    let some, none, _ =
+        let valueType = itemType.GenericTypeArguments[0]
+        if ReflectionHelper.isValueOptionType itemType then
+            ReflectionHelper.vOptionOfType valueType
+        else
+            ReflectionHelper.optionOfType valueType
+    fun item -> if item = null then none else some item
+
 let rec internal coerceVariableValue (ctx : CoerceVariableContext, inputContext : InputExecutionContextProvider) : Result<obj, IGQLError list> =
 
     //let {
@@ -679,11 +690,7 @@ let rec internal coerceVariableValue (ctx : CoerceVariableContext, inputContext 
                             |> Seq.toList
                             |> splitSeqErrorsList
                         if areItemsNullable then
-                            let some, none, _ = ReflectionHelper.optionOfType innerDef.Type.GenericTypeArguments[0]
-                            return
-                                items
-                                |> Seq.map (fun item -> if item = null then none else some item)
-                                |> Seq.toList
+                            return items |> Seq.map (createNullableItemWrapper innerDef.Type) |> Seq.toList
                         else
                             return items |> Seq.toList
                     }
@@ -699,10 +706,7 @@ let rec internal coerceVariableValue (ctx : CoerceVariableContext, inputContext 
                         let! single = coerceVariableValue(ctx', inputContext)
 
                         if areItemsNullable then
-                            let some, none, _ = ReflectionHelper.optionOfType innerDef.Type.GenericTypeArguments[0]
-                            return [
-                                if single = null then yield none else yield some single
-                            ]
+                            return [ createNullableItemWrapper innerDef.Type single ]
                         else
                             return [ single ]
                     }
