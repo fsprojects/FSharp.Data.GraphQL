@@ -58,9 +58,12 @@ module ServiceCollectionExtensions =
             let getOptions sp =
                 let executor = executorFactory.Invoke sp
                 let options = createStandardOptions executor rootFactory additionalConverters webSocketEndpointPath
-                match configure with
-                | null -> options
-                | _ -> configure.Invoke options
+                let options =
+                    match configure with
+                    | null -> options
+                    | _ -> configure.Invoke options
+                CsrfPrevention.validateRequestHeaders typeof<GraphQLOptions<'Root>> options.CsrfPrevention
+                options
 
             services
                 // We need this for output serialization purposes as we use <see href="IResult" />

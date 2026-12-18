@@ -112,6 +112,19 @@ let ``The client keeps a preflight header the caller sets itself with an introsp
     Assert.Equal<string> ([ "custom" ], values)
 }
 
+[<Fact>]
+let ``The client keeps a preflight header the caller sets as a default of its HTTP client`` () : Task = task {
+    let handler = new RecordingHandler ()
+    let httpClient = new HttpClient (handler)
+    httpClient.DefaultRequestHeaders.Add (CsrfPreventionHeaders.GraphQLPreflight, "custom")
+    use connection = new GraphQLClientConnection (httpClient, true)
+    use! _ = GraphQLClient.sendIntrospectionRequestAsync CancellationToken.None connection ServerUrl Seq.empty
+    use upload = createUpload ()
+    use! _ =
+        GraphQLClient.sendMultipartRequestAsync CancellationToken.None connection (createRequest UploadMutation [| "file", box upload |])
+    handler |> assertPreflightSent "custom"
+}
+
 /// A multipart file upload of the GraphQL multipart request specification, built without the GraphQL client
 let private createUploadContent () =
     let content = new MultipartFormDataContent ()

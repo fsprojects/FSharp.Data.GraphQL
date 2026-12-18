@@ -50,6 +50,11 @@ type CsrfPreventionOptions = {
     /// non-empty value. Header names are matched case-insensitively, whatever the comparer of the set. An empty set rejects
     /// every such request, so that only requests with another <c>Content-Type</c>, such as <c>application/json</c>, are
     /// executed.
+    /// <para>
+    /// Every name must make a browser preflight the request that carries it: a name that a browser sends without one, such
+    /// as <c>Content-Type</c>, <c>Origin</c> or any <c>Sec-</c> header, is rejected with an
+    /// <see cref="Microsoft.Extensions.Options.OptionsValidationException"/> when the options are built.
+    /// </para>
     /// </summary>
     RequestHeaders : ImmutableHashSet<string>
 } with

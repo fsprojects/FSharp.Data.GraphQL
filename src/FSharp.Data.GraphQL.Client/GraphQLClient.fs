@@ -44,7 +44,8 @@ module GraphQLClient =
 
     /// <summary>
     /// Adds <see cref="CsrfPreventionHeaders.GraphQLPreflight"/>, which tells the CSRF prevention of a GraphQL server a
-    /// browser would have preflighted the request, unless the caller already set one through its own headers.
+    /// browser would have preflighted the request, unless the caller already set one, through its own headers or as a
+    /// default header of the <see cref="HttpClient"/> that sends the request.
     /// </summary>
     /// <remarks>
     /// Only the requests a browser would send to another site without a CORS preflight need it: a <c>GET</c> request and a
@@ -52,8 +53,17 @@ module GraphQLClient =
     /// request, which a browser preflights anyway, is sent without it, so that a client hosted in a browser does not need
     /// the CORS policy of every server it calls to allow the header.
     /// </remarks>
-    let private addPreflightHeader (requestMessage : HttpRequestMessage) =
-        if not (requestMessage.Headers.Contains CsrfPreventionHeaders.GraphQLPreflight) then
+    let private addPreflightHeader (invoker : HttpMessageInvoker) (requestMessage : HttpRequestMessage) =
+        let isDefaultHeader =
+            match invoker with
+            // An HttpClient adds a default header only to a request without a header of its name, so a header added here
+            // would replace the value of the caller
+            | :? HttpClient as client -> client.DefaultRequestHeaders.Contains CsrfPreventionHeaders.GraphQLPreflight
+            | _ -> false
+        if
+            not isDefaultHeader
+            && not (requestMessage.Headers.Contains CsrfPreventionHeaders.GraphQLPreflight)
+        then
             requestMessage.Headers.Add (CsrfPreventionHeaders.GraphQLPreflight, "1")
 
     let private postAsync ct (invoker : HttpMessageInvoker) (serverUrl : string) (httpHeaders : seq<string * string>) (content : HttpContent) = task {
@@ -62,7 +72,7 @@ module GraphQLClient =
         addHeaders httpHeaders requestMessage
         // A multipart upload, built as MultipartContent of the form-data subtype, rather than MultipartFormDataContent
         match content with
-        | :? MultipartContent -> addPreflightHeader requestMessage
+        | :? MultipartContent -> addPreflightHeader invoker requestMessage
         | _ -> ()
         return! invoker.SendAsync (requestMessage, ct) |> ensureSuccessCode
     }
@@ -71,7 +81,7 @@ module GraphQLClient =
         use requestMessage = new HttpRequestMessage (HttpMethod.Get, serverUrl)
         // The caller's headers go first, so that a preflight header among them is kept
         addHeaders httpHeaders requestMessage
-        addPreflightHeader requestMessage
+        addPreflightHeader invoker requestMessage
         return! invoker.SendAsync (requestMessage, ct) |> ensureSuccessCode
     }
 
