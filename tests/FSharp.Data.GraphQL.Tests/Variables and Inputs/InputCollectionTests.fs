@@ -66,6 +66,17 @@ type DeclaredDictionaries = { Entries : SortedDictionary<int, string> }
 
 type Grid = { Cells : int[,] }
 
+/// Each of the following input objects has a single optional list, whose items are options or value options,
+/// and the collection type of the parameter of the list is the only difference between them
+type ListInput<'Item> = { Items : 'Item list option }
+type ArrayInput<'Item> = { Items : 'Item[] option }
+type ResizeArrayInput<'Item> = { Items : ResizeArray<'Item> option }
+type ImmutableArrayInput<'Item> = { Items : ImmutableArray<'Item> option }
+type SkippableListInput<'Item> = { Items : Skippable<ResizeArray<'Item>> }
+
+/// Its list holds the nullable lists, whose type is the type argument
+type NestedListInput<'Nested> = { Items : ResizeArray<'Nested> option }
+
 /// Describes a collection as the name of its type and its items
 let private describe (collection : IEnumerable) =
     let items = collection |> Seq.cast<obj> |> Seq.map string
@@ -130,11 +141,13 @@ let private schema =
         )
     )
 
-let private executeOn (schema : Schema<unit>) (query : string) (variables : string) =
+let private executeWith (executor : Executor<unit>) (query : string) (variables : string) =
     let variables =
         JsonDocument.Parse(variables).RootElement.Deserialize<ImmutableDictionary<string, JsonElement>>(serializerOptions)
     sync
-    <| Executor(schema).AsyncExecute(parse query, getMockInputContext, variables = variables)
+    <| executor.AsyncExecute(parse query, getMockInputContext, variables = variables)
+
+let private executeOn (schema : Schema<unit>) (query : string) (variables : string) = executeWith (Executor schema) query variables
 
 let private execute (query : string) (variables : string) = executeOn schema query variables
 
@@ -714,6 +727,248 @@ let ``Optional values must be converted between options and value options`` () =
     Assert.Equal ("ValueSome 3", convert typeof<int voption> 3)
     Assert.Equal ("3", convert typeof<int> (ValueSome 3))
     Assert.Equal ("3", convert typeof<int> (Some 3))
+
+/// The items are written with the case that they hold, as `string` of an option leaves a none out
+let private describeOptions (collection : seq<int option>) =
+    let items =
+        collection
+        |> Seq.map (function
+            | Some value -> $"Some(%i{value})"
+            | None -> "None")
+    $"""%s{collection.GetType().Name}: %s{String.Join (", ", items)}"""
+
+let private describeOptionalList<'Item, 'Collection when 'Collection :> seq<'Item>>
+    (describeItems : seq<'Item> -> string)
+    (items : 'Collection option)
+    =
+    items
+    |> Option.map (fun items -> describeItems (items :> seq<'Item>))
+    |> Option.defaultValue "None"
+
+let private inputField<'Input> (name : string) (inputType : InputObjectDefinition<'Input>) (describeInput : 'Input -> string) =
+    Define.Field (name, StringType, "", [ Define.Input ("input", inputType) ], fun ctx _ -> describeInput (ctx.Arg<'Input> "input"))
+
+/// Creates the schema that has a field for each collection type of the list of an input object, and the items of the list
+/// are the options or the value options that the definitions give
+let private createListInputSchema<'Item, 'Nested>
+    (item : InputDef<'Item>)
+    (nested : InputDef<'Nested>)
+    (describeItems : seq<'Item> -> string)
+    (describeNested : 'Nested -> string)
+    =
+    Schema (
+        Define.Object<unit>(
+            "Query",
+            [
+                inputField
+                    "list"
+                    (Define.InputObject<ListInput<'Item>>(
+                        "ListInput",
+                        [ Define.Input ("items", Nullable (ListOf item : InputDef<'Item list>)) ]
+                    ))
+                    (fun input -> describeOptionalList describeItems input.Items)
+                inputField
+                    "array"
+                    (Define.InputObject<ArrayInput<'Item>>(
+                        "ArrayInput",
+                        [ Define.Input ("items", Nullable (ListOf item : InputDef<'Item[]>)) ]
+                    ))
+                    (fun input -> describeOptionalList describeItems input.Items)
+                inputField
+                    "resizeArray"
+                    (Define.InputObject<ResizeArrayInput<'Item>>(
+                        "ResizeArrayInput",
+                        [ Define.Input ("items", Nullable (ListOf item : InputDef<ResizeArray<'Item>>)) ]
+                    ))
+                    (fun input -> describeOptionalList describeItems input.Items)
+                inputField
+                    "immutableArray"
+                    (Define.InputObject<ImmutableArrayInput<'Item>>(
+                        "ImmutableArrayInput",
+                        [ Define.Input ("items", Nullable (ListOf item : InputDef<ImmutableArray<'Item>>)) ]
+                    ))
+                    (fun input -> describeOptionalList describeItems input.Items)
+                // The field has the F# list, which the parameter of another collection type gets the items copied into
+                inputField
+                    "converted"
+                    (Define.InputObject<ResizeArrayInput<'Item>>(
+                        "ConvertedInput",
+                        [ Define.Input ("items", Nullable (ListOf item : InputDef<'Item list>)) ]
+                    ))
+                    (fun input -> describeOptionalList describeItems input.Items)
+                inputField
+                    "skippable"
+                    (Define.InputObject<SkippableListInput<'Item>>(
+                        "SkippableListInput",
+                        [ Define.SkippableInput ("items", (ListOf item : InputDef<ResizeArray<'Item>>)) ]
+                    ))
+                    (fun input ->
+                        match input.Items with
+                        | Include items -> describeItems items
+                        | Skip -> "Skip")
+                inputField
+                    "nested"
+                    (Define.InputObject<NestedListInput<'Nested>>(
+                        "NestedListInput",
+                        [ Define.Input ("items", Nullable (ListOf nested : InputDef<ResizeArray<'Nested>>)) ]
+                    ))
+                    (fun input ->
+                        match input.Items with
+                        | Some lists -> $"""%s{lists.GetType().Name}: %s{String.Join (" | ", lists |> Seq.map describeNested)}"""
+                        | None -> "None")
+            ]
+        )
+    )
+
+/// The items of the lists are options or value options, the executor of the schema of which and the way to write them are given
+type private ListFlavor = {
+    /// Lazy so that a schema that cannot be created fails only the tests of its flavor
+    Executor : Executor<unit> Lazy
+    /// The name of the type of the items of an array
+    ItemType : string
+    /// The way to write the item 3, a missing item, and the item 2
+    Three : string
+    Missing : string
+    Two : string
+}
+
+let private valueOptionFlavor = {
+    Executor =
+        lazy
+            (let item : InputDef<int voption> = upcast (StructNullable IntType)
+             let nested : InputDef<ResizeArray<int voption> voption> = StructNullable (ListOf item : InputDef<ResizeArray<int voption>>)
+             Executor (
+                 createListInputSchema item nested describeValueOptions (ValueOption.map describeValueOptions >> ValueOption.defaultValue "null")
+             ))
+    ItemType = "FSharpValueOption`1"
+    Three = "ValueSome(3)"
+    Missing = "ValueNone"
+    Two = "ValueSome(2)"
+}
+
+let private optionFlavor = {
+    Executor =
+        lazy
+            (let item : InputDef<int option> = upcast (Nullable IntType)
+             let nested : InputDef<ResizeArray<int option> option> = Nullable (ListOf item : InputDef<ResizeArray<int option>>)
+             Executor (createListInputSchema item nested describeOptions (Option.map describeOptions >> Option.defaultValue "null")))
+    ItemType = "FSharpOption`1"
+    Three = "Some(3)"
+    Missing = "None"
+    Two = "Some(2)"
+}
+
+/// The fields and the input objects of the kinds of lists that the schemas have, except for the nested ones
+let private listInputs = [
+    struct ("list", "ListInput")
+    struct ("array", "ArrayInput")
+    struct ("resizeArray", "ResizeArrayInput")
+    struct ("immutableArray", "ImmutableArrayInput")
+    struct ("converted", "ConvertedInput")
+    struct ("skippable", "SkippableListInput")
+]
+
+let private nestedInputs = [ struct ("nested", "NestedListInput") ]
+
+/// Writes what a request gives for the field, or the way it has failed, so that a difference between the requests can be read
+let private describeResult (field : string) (result : GQLExecutionResult) =
+    match result with
+    | Direct (ValueSome data, []) -> $"%s{field}: %O{data[field]}"
+    | Direct (_, errors)
+    | RequestError errors -> $"""%s{field}: failed with %s{String.Join (" | ", errors |> Seq.map _.Message)}"""
+    | result -> $"%s{field}: unexpected %A{result.Content}"
+
+/// Requests every field with the input object that is written as a literal, is given by a variable, and is the default
+/// of a variable, and writes what the requests give, a line for a field
+let private describeInputs
+    (executor : Executor<unit>)
+    (inputs : struct (string * string) list)
+    (literal : string)
+    (variable : string)
+    : struct (string * string * string) =
+    let describeAll describe = String.Join ("\n", inputs |> List.map (fun struct (field, inputType) -> describe field inputType))
+    let literals =
+        describeAll (fun field _ -> describeResult field (executeWith executor $"{{ %s{field}(input: %s{literal}) }}" "{}"))
+    let variables =
+        describeAll (fun field inputType ->
+            let query = $"query Inputs($input: %s{inputType}!) {{ %s{field}(input: $input) }}"
+            describeResult field (executeWith executor query $"""{{ "input": %s{variable} }}"""))
+    let defaults =
+        describeAll (fun field inputType ->
+            let query = $"query Inputs($input: %s{inputType}! = %s{literal}) {{ %s{field}(input: $input) }}"
+            describeResult field (executeWith executor query "{}"))
+    struct (literals, variables, defaults)
+
+/// The literal has the expected result, and the variable object and the default of a variable give the same
+let private ensureSameAsLiteral (expected : string) (struct (literals : string, variables : string, defaults : string)) =
+    Assert.Equal (expected, literals)
+    Assert.Equal (literals, variables)
+    Assert.Equal (literals, defaults)
+
+let private expectedLists (flavor : ListFlavor) (items : string) =
+    String.Join (
+        "\n",
+        [
+            $"list: FSharpList`1: %s{items}"
+            $"array: %s{flavor.ItemType}[]: %s{items}"
+            $"resizeArray: List`1: %s{items}"
+            $"immutableArray: ImmutableArray`1: %s{items}"
+            $"converted: List`1: %s{items}"
+            $"skippable: List`1: %s{items}"
+        ]
+    )
+
+let private expectedNoLists =
+    String.Join ("\n", [ "list: None"; "array: None"; "resizeArray: None"; "immutableArray: None"; "converted: None"; "skippable: Skip" ])
+
+let private ensureListsBuilt (flavor : ListFlavor) =
+    let items = $"%s{flavor.Three}, %s{flavor.Missing}, %s{flavor.Two}"
+    describeInputs flavor.Executor.Value listInputs "{ items: [3, null, 2] }" """{ "items": [3, null, 2] }"""
+    |> ensureSameAsLiteral (expectedLists flavor items)
+
+let private ensureSingleValueBuilt (flavor : ListFlavor) =
+    // A single value is not valid in place of a list in a literal, so the literal of the list of one item is the one to equal
+    describeInputs flavor.Executor.Value listInputs "{ items: [3] }" """{ "items": 3 }"""
+    |> ensureSameAsLiteral (expectedLists flavor flavor.Three)
+
+let private ensureNoListsBuilt (flavor : ListFlavor) =
+    describeInputs flavor.Executor.Value listInputs "{ items: null }" """{ "items": null }"""
+    |> ensureSameAsLiteral expectedNoLists
+    describeInputs flavor.Executor.Value listInputs "{}" "{}" |> ensureSameAsLiteral expectedNoLists
+
+let private ensureNestedListsBuilt (flavor : ListFlavor) =
+    let nested = $"nested: List`1: List`1: %s{flavor.Three}, %s{flavor.Missing} | null | List`1: %s{flavor.Two}"
+    describeInputs flavor.Executor.Value nestedInputs "{ items: [[3, null], null, [2]] }" """{ "items": [[3, null], null, [2]] }"""
+    |> ensureSameAsLiteral nested
+    // A single value is the only item of the only list
+    describeInputs flavor.Executor.Value nestedInputs "{ items: [[3]] }" """{ "items": 3 }"""
+    |> ensureSameAsLiteral $"nested: List`1: List`1: %s{flavor.Three}"
+    describeInputs flavor.Executor.Value nestedInputs "{ items: null }" """{ "items": null }"""
+    |> ensureSameAsLiteral "nested: None"
+    describeInputs flavor.Executor.Value nestedInputs "{}" "{}" |> ensureSameAsLiteral "nested: None"
+
+[<Fact>]
+let ``Lists of value options of a variable object must be built as the lists of a literal object`` () =
+    ensureListsBuilt valueOptionFlavor
+
+[<Fact>]
+let ``A single value of a variable object must be built as the list of one value option`` () =
+    ensureSingleValueBuilt valueOptionFlavor
+
+[<Fact>]
+let ``Null and omitted lists of value options of a variable object must be built as those of a literal object`` () =
+    ensureNoListsBuilt valueOptionFlavor
+
+[<Fact>]
+let ``Nested lists of value options of a variable object must be built as those of a literal object`` () =
+    ensureNestedListsBuilt valueOptionFlavor
+
+[<Fact>]
+let ``Lists of options of a variable object must still be built as the lists of a literal object`` () =
+    ensureListsBuilt optionFlavor
+    ensureSingleValueBuilt optionFlavor
+    ensureNoListsBuilt optionFlavor
+    ensureNestedListsBuilt optionFlavor
 
 [<Fact>]
 let ``Single literal must be normalized into the nullable items of its collection`` () =
