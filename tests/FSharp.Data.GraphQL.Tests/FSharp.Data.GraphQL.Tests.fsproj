@@ -80,6 +80,7 @@
     <Compile Include="Variables and Inputs\InputNullableStringTests.fs" />
     <Compile Include="Variables and Inputs\InputEnumTests.fs" />
     <Compile Include="Variables and Inputs\InputListTests.fs" />
+    <Compile Include="Variables and Inputs\InputCollectionTests.fs" />
     <Compile Include="SelectLinqTests.fs" />
     <Compile Include="ObjectListFilter\ObjectListFilterLinqTests.fs" />
     <Compile Include="ObjectListFilter\ObjectListFilterLinqGenerateTests.fs" />
@@ -106,7 +107,6 @@
     <Compile Include="AspNetCore/WebSocketConnectionTests.fs" />
     <Compile Include="TaskSeqFieldTests.fs" />
     <Compile Include="AssemblyInfo.fs" />
-    <Compile Include="Variables and Inputs\InputCollectionTests.fs" />
     <None Include="InputCollectionScripts\SelfEnumeratingItems.fsx" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
