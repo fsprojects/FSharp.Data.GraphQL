@@ -54,14 +54,22 @@ module internal CsrfPrevention =
     [<Literal>]
     let BlockedRequestCode = "BAD_REQUEST"
 
+    /// Whether the request carries the header with a non-empty value
+    let private hasHeader (headers : IHeaderDictionary) (headerName : string) =
+        match headers.TryGetValue headerName with
+        // A header sent several times has a value for each time, all of which can be empty
+        | true, values -> values |> Seq.exists (fun value -> not (String.IsNullOrEmpty value))
+        | false, _ -> false
+
     /// <summary>
     /// Whether the request is the CORS preflight a browser sends before a request it does not send without one: an
-    /// <c>OPTIONS</c> request with an <c>Access-Control-Request-Method</c> header, which a form cannot set. It carries
-    /// neither an operation nor the headers that let a request through, so it is never blocked.
+    /// <c>OPTIONS</c> request with the <c>Origin</c> and <c>Access-Control-Request-Method</c> headers, the latter of which
+    /// a form cannot set. It carries neither an operation nor the headers that let a request through, so it is never blocked.
     /// </summary>
     let isCorsPreflight (request : HttpRequest) =
         HttpMethods.IsOptions request.Method
-        && request.Headers.ContainsKey HeaderNames.AccessControlRequestMethod
+        && hasHeader request.Headers HeaderNames.Origin
+        && hasHeader request.Headers HeaderNames.AccessControlRequestMethod
 
     /// <summary>
     /// Whether a browser sends a request with this <c>Content-Type</c> to another site without a CORS preflight: when there
@@ -88,16 +96,89 @@ module internal CsrfPrevention =
 
     /// Whether the request carries any of the headers with a non-empty value
     let hasAnyHeader (headers : IHeaderDictionary) (headerNames : ImmutableHashSet<string>) =
-        headerNames
-        |> Seq.exists (fun headerName ->
-            match headers.TryGetValue headerName with
-            | true, values -> not (StringValues.IsNullOrEmpty values)
-            | false, _ -> false)
+        headerNames |> Seq.exists (hasHeader headers)
 
     /// The names joined for a message in ordinal order: a hash set enumerates in no particular order, one that differs
     /// between processes for a case-insensitive comparer, and the message must not change with it
-    let private joinSorted (names : ImmutableHashSet<string>) =
+    let private joinSorted (names : string seq) =
         String.Join (", ", names |> Seq.sortWith (fun first second -> String.CompareOrdinal (first, second)))
+
+    /// The headers that a browser adds to a request itself or lets a page of another site set without a CORS preflight
+    let private headersWithoutPreflight =
+        ImmutableHashSet.CreateRange (
+            StringComparer.OrdinalIgnoreCase,
+            seq {
+                HeaderNames.Accept
+                HeaderNames.AcceptCharset
+                HeaderNames.AcceptEncoding
+                HeaderNames.AcceptLanguage
+                HeaderNames.AccessControlRequestHeaders
+                HeaderNames.AccessControlRequestMethod
+                HeaderNames.Authorization
+                HeaderNames.CacheControl
+                HeaderNames.Connection
+                HeaderNames.ContentLanguage
+                HeaderNames.ContentLength
+                HeaderNames.ContentType
+                HeaderNames.Cookie
+                "Cookie2"
+                HeaderNames.Date
+                HeaderNames.DNT
+                HeaderNames.Expect
+                HeaderNames.Host
+                HeaderNames.IfModifiedSince
+                HeaderNames.IfNoneMatch
+                HeaderNames.KeepAlive
+                "Last-Event-ID"
+                HeaderNames.Origin
+                HeaderNames.Pragma
+                "Priority"
+                "Purpose"
+                HeaderNames.Range
+                HeaderNames.Referer
+                HeaderNames.SetCookie
+                HeaderNames.TE
+                HeaderNames.Trailer
+                HeaderNames.TransferEncoding
+                HeaderNames.Upgrade
+                HeaderNames.UpgradeInsecureRequests
+                HeaderNames.UserAgent
+                HeaderNames.Via
+                // Client hints, which the Fetch standard has safelisted
+                "Device-Memory"
+                "DPR"
+                "Downlink"
+                "ECT"
+                "RTT"
+                "Save-Data"
+                "Viewport-Width"
+                "Width"
+            }
+        )
+
+    /// Whether a request to another site can carry the header without a CORS preflight, so that the header does not tell a
+    /// request a browser preflighted from a forged one
+    let private canBeSentWithoutPreflight (headerName : string) =
+        headersWithoutPreflight.Contains headerName
+        || headerName.StartsWith ("Proxy-", StringComparison.OrdinalIgnoreCase)
+        || headerName.StartsWith ("Sec-", StringComparison.OrdinalIgnoreCase)
+
+    /// <summary>
+    /// Throws <see cref="OptionsValidationException"/> when a configured request header does not make a browser preflight
+    /// the request that carries it, as such a header would let a forged request through.
+    /// </summary>
+    let validateRequestHeaders (optionsType : Type) (options : CsrfPreventionOptions voption) =
+        match options with
+        | ValueNone -> ()
+        | ValueSome csrfPrevention ->
+            let unsuitable =
+                csrfPrevention.RequestHeaders
+                |> Seq.filter canBeSentWithoutPreflight
+                |> Seq.toArray
+            if unsuitable.Length > 0 then
+                let message =
+                    $"The CSRF prevention request headers must make a browser preflight the requests that carry them, but a browser sends these without a preflight: {joinSorted unsuitable}."
+                raise (OptionsValidationException (Options.DefaultName, optionsType, [ message ]))
 
     /// The part of the error message of a blocked request that does not depend on the options
     let private contentTypeAdvice =
@@ -368,6 +449,7 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
     /// <c>text/plain</c>, whatever its method, that carries none of the <see cref="CsrfPreventionOptions.RequestHeaders"/>
     /// with a non-empty value. A CORS preflight itself always passes, and so does every request when
     /// <see cref="GraphQLOptions{Root}.CsrfPrevention"/> is <c>ValueNone</c>.
+    /// <para><see cref="HandleAsync"/> answers a CORS preflight itself, without executing anything.</para>
     /// </summary>
     /// <remarks>
     /// <see cref="HandleAsync"/> calls this before it reads the request, so an override of <see cref="HandleAsync"/> that
@@ -408,6 +490,9 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
     default handler.HandleAsync () : Task<Result<IResult, IResult>> = taskResult {
         if ctx.RequestAborted.IsCancellationRequested then
             return TypedResults.Empty
+        // A CORS preflight only asks whether a request may be sent: it carries no operation, so nothing is executed
+        elif CsrfPrevention.isCorsPreflight ctx.Request then
+            return TypedResults.NoContent ()
         else
             do! handler.CheckCsrfPrevention ()
             match! handler.CheckOperationType () with
