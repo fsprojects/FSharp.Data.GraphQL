@@ -627,6 +627,28 @@ module Ast =
             fragmentDefinitions
             |> List.filter (fun fragment -> not (cyclic.Contains fragment.Name.Value))
 
+    /// Adds two counts, stopping at the cap instead of overflowing
+    let private addSaturated (cap : int64) (total : int64) (count : int64) =
+        if count >= cap - total then cap else total + count
+
+    /// The number of lists and objects that hold one another in the value, found with a stack instead of by recursion
+    let private valueDepth (value : InputValue) =
+        let pending = Stack<struct (InputValue * int)> ()
+        pending.Push (struct (value, 0))
+        let mutable deepest = 0
+        while pending.Count > 0 do
+            let struct (current, depth) = pending.Pop ()
+            deepest <- max deepest depth
+            match current with
+            | ListValue values ->
+                for item in values do
+                    pending.Push (struct (item, depth + 1))
+            | ObjectValue fields ->
+                for KeyValue (_, field) in fields do
+                    pending.Push (struct (field, depth + 1))
+            | _ -> ()
+        deepest
+
     /// <summary>
     /// The number of selections, counting their directives, and the nesting depth that validating the document inlines, the
     /// number saturated at <paramref name="selectionCap"/>.
@@ -658,7 +680,7 @@ module Ast =
                 let struct (target, level) = spread
                 if isInlined target then
                     let struct (targetSelections, targetDepth) = inlined[target]
-                    selections <- min selectionCap (selections + targetSelections)
+                    selections <- addSaturated selectionCap selections targetSelections
                     depth <- max depth (level + targetDepth)
             struct (selections, depth)
         let pushMissingTargets (pending : Stack<string>) (shape : SelectionSetShape) =
@@ -687,8 +709,16 @@ module Ast =
         let mutable depth = 0
         for definition in ast.Definitions do
             let struct (definitionSelections, definitionDepth) = measure (getSelectionSetShape definition.SelectionSet)
-            selections <- min selectionCap (selections + definitionSelections)
+            selections <- addSaturated selectionCap selections definitionSelections
             depth <- max depth definitionDepth
+            // Validation coerces the default value of every variable by recursion, so its nesting counts as well
+            match definition with
+            | OperationDefinition operation ->
+                for variable in operation.VariableDefinitions do
+                    match variable.DefaultValue with
+                    | Some defaultValue -> depth <- max depth (valueDepth defaultValue)
+                    | None -> ()
+            | _ -> ()
         struct (selections, depth)
 
     /// <summary>

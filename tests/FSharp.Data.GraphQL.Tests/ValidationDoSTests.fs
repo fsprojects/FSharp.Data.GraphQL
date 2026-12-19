@@ -680,3 +680,24 @@ fragment F on Query { b(value: $inFragment) ...F }"""
     actual
     |> errorMessages
     |> equals [ "A variable '$unused' is not used in operation 'Q'. Every variable must be used." ]
+
+[<Fact>]
+let ``Document size saturates at the cap instead of overflowing`` () =
+    // Seventy fragments that each spread the next one twice inline more selections than a 64-bit integer holds
+    let document = Parser.parse (fragmentBomb "{ ...F0 }" 70)
+    let struct (selections, _) = measureDocument Int64.MaxValue document
+    selections |> equals Int64.MaxValue
+
+[<Fact>]
+let ``Deeply nested default values are rejected without overflowing the stack`` () =
+    let mutable value = IntValue 1L
+    for _ in 1..100_000 do
+        value <- ListValue [ value ]
+    let document =
+        match (Parser.parse "query($a: Int) { hello }").Definitions with
+        | [ OperationDefinition operation ] ->
+            let variables = [ for variable in operation.VariableDefinitions -> { variable with DefaultValue = Some value } ]
+            { Definitions = [ OperationDefinition { operation with VariableDefinitions = variables } ] }
+        | _ -> failwith "Unexpected document"
+    runIsolated (fun () -> validateDocument introspectionSchema document |> errorMessages)
+    |> equals [ nestedTooDeeply DocumentLimitsDefaults.MaxNestingDepth ]
