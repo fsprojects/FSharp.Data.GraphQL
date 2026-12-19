@@ -103,6 +103,7 @@
     <Compile Include="AspNetCore/IncrementalDeliveryEndToEndTests.fs" />
     <Compile Include="AspNetCore/SubscriptionWorkerTests.fs" />
     <Compile Include="AspNetCore/WebSocketConnectionTests.fs" />
+    <Compile Include="AspNetCore/RequestBodyTests.fs" />
     <Compile Include="TaskSeqFieldTests.fs" />
     <Compile Include="AssemblyInfo.fs" />
   </ItemGroup>
