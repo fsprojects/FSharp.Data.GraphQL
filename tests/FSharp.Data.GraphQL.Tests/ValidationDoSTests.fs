@@ -1,0 +1,703 @@
+// Some of the documents below are ported from the tests of Hot Chocolate
+// (MIT License, Copyright (c) 2018 - present ChilliCream Inc.)
+// and of Apollo Server (MIT License, Copyright (c) 2016-2020 Apollo Graph, Inc.).
+module FSharp.Data.GraphQL.Tests.ValidationDoSTests
+
+open System
+open System.Text
+open System.Threading
+open System.Threading.Tasks
+open Xunit
+
+open FSharp.Data.GraphQL
+open FSharp.Data.GraphQL.Ast
+open FSharp.Data.GraphQL.Types
+open FSharp.Data.GraphQL.Validation
+open FSharp.Data.GraphQL.Validation.Ast
+
+type Item = { Name : string }
+
+let private ItemType = Define.InputObject<Item> ("Item", [ Define.Input ("name", StringType) ])
+
+#nowarn "40"
+
+let rec UserType : ObjectDef<obj> =
+    DefineRec.Object<obj>(
+        "User",
+        fieldsFn =
+            fun () -> [
+                Define.Field ("id", StringType, (fun _ _ -> ""))
+                Define.Field ("name", StringType, (fun _ _ -> ""))
+                Define.Field ("email", StringType, (fun _ _ -> ""))
+                Define.Field ("age", IntType, (fun _ _ -> 0))
+                Define.Field ("address", StringType, (fun _ _ -> ""))
+                Define.Field ("phone", StringType, (fun _ _ -> ""))
+                Define.Field ("friend", UserType, (fun _ user -> user))
+            ]
+    )
+
+and QueryType : ObjectDef<obj> =
+    DefineRec.Object<obj>(
+        "Query",
+        fieldsFn =
+            fun () -> [
+                Define.Field ("hello", StringType, (fun _ _ -> ""))
+                Define.Field ("field", QueryType, (fun _ root -> root))
+                Define.Field ("me", UserType, (fun _ root -> root))
+                Define.Field ("user", UserType, (fun _ root -> root))
+                for name in [ "a"; "b"; "c"; "d"; "e" ] do
+                    Define.Field (name, StringType, (fun _ _ -> ""))
+                Define.Field ("list", StringType, [ Define.Input ("x", ListOf IntType) ], (fun _ _ -> ""))
+                Define.Field ("items", StringType, [ Define.Input ("x", ListOf ItemType) ], (fun _ _ -> ""))
+            ]
+    )
+
+#warnon "40"
+
+let private schema = Schema (QueryType)
+
+let private introspectionSchema = (schema :> ISchema).Introspected
+
+let private schemaInfo = SchemaInfo.FromIntrospectionSchema introspectionSchema
+
+let private getContext = Parser.parse >> getValidationContext schemaInfo
+
+let private validate = Parser.parse >> validateDocument introspectionSchema
+
+/// Generous enough for slow CI machines, yet far below the minutes or hours that an exponential validation takes
+let private timeout = TimeSpan.FromSeconds 10.0
+
+/// <summary>
+/// Runs the function on a thread with a 1 MiB stack, the smallest default thread stack among the supported platforms,
+/// and fails when the function does not complete within the timeout.
+/// </summary>
+let private runIsolated (f : unit -> 'T) : 'T =
+    let completion = TaskCompletionSource<'T>(TaskCreationOptions.RunContinuationsAsynchronously)
+    let run () =
+        try
+            completion.SetResult (f ())
+        with ex ->
+            completion.SetException ex
+    let thread = Thread (ThreadStart run, 1024 * 1024, IsBackground = true)
+    thread.Start ()
+    if not (completion.Task.Wait timeout) then
+        fail $"The validation did not complete within %O{timeout}."
+    completion.Task.Result
+
+let private errorMessages (result : ValidationResult<GQLProblemDetails>) =
+    match result with
+    | ValidationError errors -> errors |> List.map _.Message
+    | Success ->
+        fail "Expected validation errors, but the document is valid."
+        []
+
+let private tooManySelections limit = $"The document recursively requests too many selections (more than %i{limit})."
+
+let private nestedTooDeeply limit =
+    $"The document is nested too deeply once fragment spreads are inlined (more than %i{limit} levels)."
+
+let private cyclicReference name = $"Fragment '%s{name}' is making a cyclic reference."
+
+/// The operation, followed by the fragments F0 to F(levels - 1) that each spread the next fragment twice, and F(levels)
+let private fragmentBomb (operation : string) (levels : int) =
+    let document = StringBuilder ()
+    document.AppendLine operation |> ignore
+    for i in 0 .. levels - 1 do
+        document.AppendLine $"fragment F%i{i} on Query {{ ...F%i{i + 1} ...F%i{i + 1} }}"
+        |> ignore
+    document.AppendLine $"fragment F%i{levels} on Query {{ a }}"
+    |> ignore
+    document.ToString ()
+
+/// The operation, followed by the fragments F0 to F(length - 1) that each spread the next fragment once, and F(length)
+let private fragmentChain (operation : string) (length : int) =
+    let document = StringBuilder ()
+    document.AppendLine operation |> ignore
+    for i in 0 .. length - 1 do
+        document.AppendLine $"fragment F%i{i} on Query {{ ...F%i{i + 1} }}"
+        |> ignore
+    document.AppendLine $"fragment F%i{length} on Query {{ a }}"
+    |> ignore
+    document.ToString ()
+
+/// <summary>
+/// The operation, followed by a ring of the fragments F0 to F(size - 1) on the type, each wrapping the spread of the next
+/// fragment, and the last one that of the first, in inline fragments nested as deep as <paramref name="nesting"/>.
+/// </summary>
+/// <remarks>
+/// The size of a document is measured without the spreads of fragment cycles, so each fragment is only as deep as its own
+/// wrapping and the ring is within the document limits, yet following its spreads reaches size * nesting levels.
+/// </remarks>
+let private fragmentRing (operation : string) (typeName : string) (size : int) (nesting : int) =
+    let document = StringBuilder ()
+    document.AppendLine operation |> ignore
+    for i in 0 .. size - 1 do
+        document.Append $"fragment F%i{i} on %s{typeName} {{ " |> ignore
+        for _ in 1..nesting do
+            document.Append $"... on %s{typeName} {{ " |> ignore
+        document.Append $"...F%i{(i + 1) % size} " |> ignore
+        for _ in 1..nesting do
+            document.Append "} " |> ignore
+        document.AppendLine "}" |> ignore
+    document.ToString ()
+
+/// The bytes the current thread allocates while the function runs
+let private allocatedBy (f : unit -> 'T) : struct ('T * int64) =
+    let before = GC.GetAllocatedBytesForCurrentThread ()
+    let result = f ()
+    struct (result, GC.GetAllocatedBytesForCurrentThread () - before)
+
+[<Fact>]
+let ``Subscription root field rule terminates on a fragment that spreads itself`` () =
+    let actual =
+        runIsolated (fun () ->
+            AstValidationTests.getContext "subscription S { ...F } fragment F on Subscription { ...F }"
+            |> validateSubscriptionSingleRootField)
+    actual |> equals Success
+
+[<Fact>]
+let ``Subscription root field rule terminates on fragments that spread each other through an inline fragment`` () =
+    let actual =
+        runIsolated (fun () ->
+            AstValidationTests.getContext
+                """subscription S { ... on Subscription { ...A } }
+fragment A on Subscription { ping ...B }
+fragment B on Subscription { ...A }"""
+            |> validateSubscriptionSingleRootField)
+    actual |> equals Success
+
+[<Fact>]
+let ``Subscription root field rule counts fields selected before a fragment spread`` () =
+    let actual =
+        AstValidationTests.getContext "subscription S { first: ping ...F } fragment F on Subscription { second: ping }"
+        |> validateSubscriptionSingleRootField
+    actual
+    |> errorMessages
+    |> equals [
+        "Subscription operations should have only one root field. Operation 'S' has 2 fields (second, first)."
+    ]
+
+[<Fact>]
+let ``Subscription root field rule collects a fragment spread twice only once`` () =
+    let actual =
+        AstValidationTests.getContext "subscription S { ...F ...F } fragment F on Subscription { ping }"
+        |> validateSubscriptionSingleRootField
+    actual |> equals Success
+
+[<Fact>]
+let ``Rules that follow fragment spreads do not overflow the stack on a ring of deeply nested fragments`` () =
+    // The ring is as large as can be without the cycle errors alone exceeding the error limit, which would end validation
+    // before the rules that follow the spreads, and as deeply nested as the document limits allow
+    let size = DocumentLimitsDefaults.MaxValidationErrors - 1
+    let nesting = DocumentLimitsDefaults.MaxNestingDepth - 1
+    let cyclicReferences = [ for i in 0 .. size - 1 -> cyclicReference $"F%i{i}" ]
+    let validateRing operation typeName =
+        runIsolated (fun () ->
+            fragmentRing operation typeName size nesting
+            |> Parser.parse
+            |> validateDocument AstValidationTests.schema.Introspected
+            |> errorMessages)
+    // The subscription root field rule follows the spreads of the operation even when the cycle makes it invalid
+    validateRing "subscription S { ...F0 }" AstValidationTests.Subscription.Name
+    |> equals cyclicReferences
+    // The unused variable rule searches the fragments the operation spreads
+    validateRing "query Q($unused: Int) { ...F0 }" AstValidationTests.Query.Name
+    |> equals [
+        yield! cyclicReferences
+        "A variable '$unused' is not used in operation 'Q'. Every variable must be used."
+    ]
+
+[<Fact>]
+let ``Executor rejects a cyclic fragment in an unselected subscription instead of crashing`` () =
+    let executor = Executor (schema)
+    let result =
+        runIsolated (fun () ->
+            executor.CreateExecutionPlan ("query Q { hello } subscription S { ...F } fragment F on Query { ...F }", operationName = "Q"))
+    match result with
+    | Ok _ -> fail "Expected the execution plan to be rejected."
+    | Error (struct (_, errors)) -> errors |> hasError (cyclicReference "F")
+
+[<Fact>]
+let ``Fragment cycle rule reports only the fragments of the cycle`` () =
+    let actual =
+        getContext "{ a } fragment X on Query { ...A } fragment A on Query { ...A }"
+        |> validateFragmentsMustNotFormCycles
+    actual |> errorMessages |> equals [ cyclicReference "A" ]
+
+[<Fact>]
+let ``Validation of a cyclic fragment bomb completes quickly`` () =
+    let document = StringBuilder ()
+    document.AppendLine "{ ...F0 }" |> ignore
+    for i in 0..29 do
+        let next = (i + 1) % 30
+        document.AppendLine $"fragment F%i{i} on Query {{ ...F%i{next} ...F%i{next} }}"
+        |> ignore
+    let errors = runIsolated (fun () -> validate (document.ToString ()) |> errorMessages)
+    errors
+    |> List.filter (fun message -> message.EndsWith ("is making a cyclic reference.", StringComparison.Ordinal))
+    |> List.length
+    |> equals 30
+
+[<Fact>]
+let ``Validation of fragments that all spread each other completes quickly`` () =
+    // Following the spreads per path visits every ordering of the fragments: 11! paths
+    let names = [ for i in 0..11 -> $"F%i{i}" ]
+    let document = StringBuilder ()
+    document.AppendLine "query Q($unused: Int) { ...F0 }"
+    |> ignore
+    for name in names do
+        let spreads =
+            names
+            |> List.filter (fun other -> other <> name)
+            |> List.map (fun other -> $"...%s{other} @defer")
+            |> String.concat " "
+        document.AppendLine $"fragment %s{name} on Query {{ a %s{spreads} }}"
+        |> ignore
+    let errors = runIsolated (fun () -> validate (document.ToString ()) |> errorMessages)
+    errors |> contains (cyclicReference "F11") |> ignore
+    errors
+    |> contains "A variable '$unused' is not used in operation 'Q'. Every variable must be used."
+    |> ignore
+
+let private apolloQuery =
+    """query {
+  user {
+    id
+    name
+    ...UserDetails
+  }
+}
+
+fragment UserDetails on User {
+  email
+  age
+  ...MoreDetails
+}
+
+fragment MoreDetails on User {
+  address
+  phone
+}"""
+
+let private apolloBiggerQuery =
+    """query {
+  user {
+    email
+    age
+    address
+    phone
+    ...UserDetails
+  }
+}
+
+fragment UserDetails on User {
+  id
+  name
+  email
+  age
+  ...MoreDetails
+}
+
+fragment MoreDetails on User {
+  id
+  name
+  address
+  phone
+}"""
+
+[<Fact>]
+let ``Document size counts every definition with its fragment spreads inlined`` () =
+    // Apollo Server counts 9 and 15 selections for the operations alone; the fragment definitions add 5 + 2 and 9 + 4
+    let struct (querySelections, _) = measureDocument Int64.MaxValue (Parser.parse apolloQuery)
+    let struct (biggerQuerySelections, _) = measureDocument Int64.MaxValue (Parser.parse apolloBiggerQuery)
+    querySelections |> equals 16L
+    biggerQuerySelections |> equals 28L
+
+[<Fact>]
+let ``Selection limit accepts a document at the limit and rejects a bigger one`` () =
+    let validateWithLimit =
+        Parser.parse
+        >> validateDocumentWithLimits 16 128 100 introspectionSchema
+    validateWithLimit apolloQuery |> equals Success
+    validateWithLimit apolloBiggerQuery
+    |> errorMessages
+    |> equals [ tooManySelections 16 ]
+
+[<Fact>]
+let ``Fragment bomb is rejected quickly`` () =
+    let errors =
+        runIsolated (fun () ->
+            validate (fragmentBomb "query Q { ...F0 }" 20)
+            |> errorMessages)
+    errors
+    |> equals [ tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections ]
+
+[<Fact>]
+let ``Unused fragment bomb is rejected quickly`` () =
+    let errors = runIsolated (fun () -> validate (fragmentBomb "{ a }" 20) |> errorMessages)
+    errors
+    |> equals [ tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections ]
+
+[<Fact>]
+let ``Many operations spreading a large fragment are rejected`` () =
+    let document = StringBuilder ()
+    for i in 0..199 do
+        document.AppendLine $"query Q%i{i} {{ ...Big }}" |> ignore
+    document.Append "fragment Big on Query {" |> ignore
+    for i in 0..999 do
+        document.Append $" a%i{i}: a" |> ignore
+    document.AppendLine " }" |> ignore
+    let errors = runIsolated (fun () -> validate (document.ToString ()) |> errorMessages)
+    errors
+    |> equals [ tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections ]
+
+[<Fact>]
+let ``Recursive fragments fail`` () =
+    // Hot Chocolate: Ensure_Recursive_Fragments_Fail
+    let errors = runIsolated (fun () -> validate "fragment f on Query{...f} {...f}" |> errorMessages)
+    errors |> contains (cyclicReference "f") |> ignore
+
+[<Fact>]
+let ``Recursive fragments nested in fields fail`` () =
+    // Hot Chocolate: Ensure_Recursive_Fragments_Fail_2
+    let document =
+        """fragment f on Query {
+  ...f
+  field {
+    ...f
+    field {
+      ...f
+    }
+  }
+}
+
+{...f}"""
+    let errors = runIsolated (fun () -> validate document |> errorMessages)
+    errors |> contains (cyclicReference "f") |> ignore
+
+[<Fact>]
+let ``Fragment traversal bomb is rejected quickly`` () =
+    // Hot Chocolate: Fragment_Traversal_Bomb_Should_Complete_Quickly (CVE-2025-32032).
+    // Hot Chocolate accepts this document; it inlines 50^9 selections here, so the selection limit rejects it.
+    let names = "ABCDEFGHIJ"
+    let document = StringBuilder ()
+    document.AppendLine "{...A}" |> ignore
+    for i in 0 .. names.Length - 2 do
+        let spreads = String.replicate 50 $" ...%c{names[i + 1]}"
+        document.AppendLine $"fragment %c{names[i]} on Query {{%s{spreads} }}"
+        |> ignore
+    document.AppendLine $"fragment %c{names[names.Length - 1]} on Query {{ __typename }}"
+    |> ignore
+    let errors = runIsolated (fun () -> validate (document.ToString ()) |> errorMessages)
+    errors
+    |> equals [ tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections ]
+
+[<Fact>]
+let ``Fragment expansion bomb is rejected quickly`` () =
+    // Hot Chocolate: Fragment_Expansion_Bomb_Should_Complete_Quickly (CVE-2025-32032).
+    // Hot Chocolate accepts this document; it inlines 2^20 field selections here, so the selection limit rejects it.
+    let depth = 20
+    let document = StringBuilder ()
+    document.AppendLine "{ field { ...F0 } }" |> ignore
+    for i in 0 .. depth - 1 do
+        document.AppendLine $"fragment F%i{i} on Query {{ fa: field {{ ...F%i{i + 1} }} fb: field {{ ...F%i{i + 1} }} }}"
+        |> ignore
+    document.AppendLine $"fragment F%i{depth} on Query {{ __typename }}"
+    |> ignore
+    let errors = runIsolated (fun () -> validate (document.ToString ()) |> errorMessages)
+    errors
+    |> equals [ tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections ]
+
+[<Fact>]
+let ``Deep fragment expansion is valid`` () =
+    // Hot Chocolate: Deep_Fragment_Expansion
+    let document = StringBuilder ()
+    document.AppendLine "query { me { ...F0 } }" |> ignore
+    for i in 0..9 do
+        document.AppendLine $"fragment F%i{i} on User {{ a: friend {{ ...F%i{i + 1} }} b: friend {{ ...F%i{i + 1} }} }}"
+        |> ignore
+    document.AppendLine "fragment F10 on User { a: id b: id }"
+    |> ignore
+    let actual = runIsolated (fun () -> validate (document.ToString ()))
+    actual |> equals Success
+
+[<Fact>]
+let ``Inline fragments with many aliased typename fields validate quickly`` () =
+    // Hot Chocolate: Inline_Fragment_TypeName_Amplification_Should_Be_Rejected_By_Parser (CVE-2023-26144)
+    let document = StringBuilder ()
+    document.AppendLine "{" |> ignore
+    for _ in 0..9 do
+        document.Append "  ... on Query {" |> ignore
+        for j in 0..499 do
+            document.Append $" f%i{j}: __typename" |> ignore
+        document.AppendLine " }" |> ignore
+    document.AppendLine "}" |> ignore
+    let actual = runIsolated (fun () -> validate (document.ToString ()))
+    actual |> equals Success
+
+[<Fact>]
+let ``Long fragment chain is rejected without overflowing the stack`` () =
+    let errors = runIsolated (fun () -> validate (fragmentChain "{ ...F0 }" 10_000) |> errorMessages)
+    errors
+    |> equals [ tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections ]
+
+[<Fact>]
+let ``Fragment chain deeper than the nesting limit is rejected`` () =
+    let errors = runIsolated (fun () -> validate (fragmentChain "{ ...F0 }" 200) |> errorMessages)
+    errors
+    |> equals [ nestedTooDeeply DocumentLimitsDefaults.MaxNestingDepth ]
+
+[<Fact>]
+let ``Validation errors are capped`` () =
+    let fields = [ for i in 0..499 -> $"zz%i{i}" ] |> String.concat " "
+    let errors = validate $"{{ %s{fields} }}" |> errorMessages
+    errors
+    |> List.length
+    |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
+    errors
+    |> List.last
+    |> equals "Too many validation errors, error limit reached. Validation aborted."
+
+[<Fact>]
+let ``Collecting validation errors stops once the limit is exceeded`` () =
+    let called = ref 0
+    use _ = ErrorLimit.within 3
+    let result =
+        [ 1..1_000 ]
+        |> ValidationResult.collect (fun i ->
+            called.Value <- called.Value + 1
+            AstError.AsResult $"error %i{i}")
+    result
+    |> errorMessages
+    |> equals [ "error 1"; "error 2"; "error 3"; "error 4" ]
+    // One error beyond the limit is enough to know that validation reports too many
+    called.Value |> equals 4
+
+[<Fact>]
+let ``Error limit is restored when its scope ends`` () =
+    let inner () =
+        use _ = ErrorLimit.within 7
+        ErrorLimit.current () |> equals 7
+    let outer () =
+        use _ = ErrorLimit.within 3
+        inner ()
+        ErrorLimit.current () |> equals 3
+    ErrorLimit.current () |> equals Int32.MaxValue
+    outer ()
+    ErrorLimit.current () |> equals Int32.MaxValue
+
+[<Fact>]
+let ``Validation of many unknown arguments selected by many fragment spreads does not build all their errors`` () =
+    // The two million errors of this document take seconds and gigabytes to build, for the hundred that are reported
+    let arguments = String.Join (", ", Seq.init 1_000 (fun i -> $"x%i{i}: 1"))
+    let spreads = String.Join (" ", Seq.replicate 2_000 "...F")
+    let document = Parser.parse $"{{ %s{spreads} }} fragment F on Query {{ a(%s{arguments}) }}"
+    let struct (errors, allocated) =
+        runIsolated (fun () ->
+            allocatedBy (fun () ->
+                validateDocument introspectionSchema document
+                |> errorMessages))
+    errors
+    |> List.length
+    |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
+    errors
+    |> List.last
+    |> equals "Too many validation errors, error limit reached. Validation aborted."
+    Assert.InRange (allocated, 0L, 64L * 1024L * 1024L)
+
+[<Fact>]
+let ``Validation of a list argument selected by many fragment spreads checks its items once`` () =
+    // Checking the five million items of the inlined document built an error for each of them, gigabytes in all
+    let items = String.Join (", ", Seq.replicate 5_000 "1")
+    let spreads = String.Join (" ", Seq.replicate 1_000 "...F")
+    let document = Parser.parse $"{{ %s{spreads} }} fragment F on Query {{ list(x: [%s{items}]) }}"
+    let struct (result, allocated) =
+        runIsolated (fun () -> allocatedBy (fun () -> validateDocument introspectionSchema document))
+    result |> equals Success
+    Assert.InRange (allocated, 0L, 64L * 1024L * 1024L)
+
+[<Fact>]
+let ``Validation of duplicate arguments selected by many fragment spreads stays within the error limit`` () =
+    let arguments = String.Join (", ", Seq.replicate 5_000 "x: [1]")
+    let spreads = String.Join (" ", Seq.replicate 1_000 "...F")
+    let document = Parser.parse $"{{ %s{spreads} }} fragment F on Query {{ list(%s{arguments}) }}"
+    let struct (errors, allocated) =
+        runIsolated (fun () ->
+            allocatedBy (fun () ->
+                validateDocument introspectionSchema document
+                |> errorMessages))
+    errors
+    |> List.length
+    |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
+    Assert.InRange (allocated, 0L, 64L * 1024L * 1024L)
+
+[<Fact>]
+let ``Validation reports a failing field for every selection of it`` () =
+    // One selection for each spread, and one in the definition of the fragment
+    validate "{ ...F ...F ...F } fragment F on Query { zz }"
+    |> errorMessages
+    |> equals (List.replicate 4 "Field 'zz' is not defined in schema type 'Query'.")
+
+let private canNotCoerce name =
+    $"Argument field or value named '%s{name}' can not be coerced. It does not match a valid literal representation for the type."
+
+[<Fact>]
+let ``Validation checks the field of a fragment against the variables of each operation spreading it`` () =
+    validate """query A($v: Int) { ...F } query B($v: Int = "text") { ...F } fragment F on Query { list(x: [$v]) }"""
+    |> errorMessages
+    |> equals [ canNotCoerce "x" ]
+
+[<Fact>]
+let ``Validation of a list argument selected by many operations checks its literals once`` () =
+    // Checking the items again in each of the operations builds the fields of the input type for each of a million items
+    let items = String.Join (", ", Seq.replicate 1_000 """{ name: "x" }""")
+    let operations = String.Join (" ", Seq.init 1_000 (fun i -> $"query Q%i{i} {{ ...F }}"))
+    let document = Parser.parse $"%s{operations} fragment F on Query {{ items(x: [%s{items}]) }}"
+    let struct (result, allocated) =
+        runIsolated (fun () -> allocatedBy (fun () -> validateDocument introspectionSchema document))
+    result |> equals Success
+    Assert.InRange (allocated, 0L, 64L * 1024L * 1024L)
+
+[<Theory>]
+[<InlineData("query($a: Int = $a) { list(x: [$a]) }", 1)>]
+[<InlineData("query($a: Int = $b, $b: Int = $a) { list(x: [$a, $b]) }", 2)>]
+let ``Validation of a variable default that refers to a variable terminates`` (document : string) (errorCount : int) =
+    runIsolated (fun () -> validate document |> errorMessages)
+    |> equals (List.replicate errorCount (canNotCoerce "x"))
+
+[<Fact>]
+let ``Validation checks a field that a document built in code reuses on another type`` () =
+    let document =
+        match (Parser.parse "{ me { id } }").Definitions with
+        | [ OperationDefinition ({ SelectionSet = [ Field me ] } as operation) ] ->
+            // The selection of `id` is one object, selected on the type of `me` and again on the query type
+            { Definitions = [ OperationDefinition { operation with SelectionSet = [ Field me; yield! me.SelectionSet ] } ] }
+        | _ -> failwith "Unexpected document"
+    validateDocument introspectionSchema document
+    |> errorMessages
+    |> equals [ "Field 'id' is not defined in schema type 'Query'." ]
+
+[<Fact>]
+let ``Document size counts the directives of selections`` () =
+    let document =
+        "{ a @include(if: true) @skip(if: false) ... @include(if: true) { b } ...F @include(if: true) } \
+         fragment F on Query { c @include(if: true) }"
+    let struct (selections, _) = measureDocument Int64.MaxValue (Parser.parse document)
+    // The operation: a with two directives, the inline fragment with one and its b, the spread with one and the c with one
+    // that it inlines. The fragment definition: c with one directive
+    selections |> equals 12L
+
+[<Fact>]
+let ``Directives of a fragment spread many times are rejected`` () =
+    // Validation reports duplicate directives once, yet expands those of a fragment once for each spread of it
+    let directives = String.replicate 1_000 " @defer"
+    let spreads = String.Join (" ", Seq.replicate 5_000 "...F")
+    let document = Parser.parse $"{{ %s{spreads} }} fragment F on Query {{ ... on Query%s{directives} {{ a }} }}"
+    runIsolated (fun () -> validateDocument introspectionSchema document |> errorMessages)
+    |> equals [ tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections ]
+
+[<Fact>]
+let ``Validation reporting fifty thousand errors completes quickly`` () =
+    let fields = [ for i in 0..49_999 -> $"zz%i{i}" ] |> String.concat " "
+    let document = Parser.parse $"{{ %s{fields} }}"
+    let errors =
+        runIsolated (fun () ->
+            validateDocumentWithLimits Int32.MaxValue 128 Int32.MaxValue introspectionSchema document
+            |> errorMessages)
+    errors |> List.length |> equals 50_000
+
+[<Fact>]
+let ``Executor rejects a document with two hundred thousand fields`` () =
+    let query = "{ " + String.Join (" ", Seq.replicate 200_000 "a") + " }"
+    let executor = Executor (schema)
+    let result = runIsolated (fun () -> executor.CreateExecutionPlan query)
+    match result with
+    | Ok _ -> fail "Expected the execution plan to be rejected."
+    | Error (struct (_, errors)) ->
+        errors
+        |> List.map _.Message
+        |> equals [ tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections ]
+
+[<Fact>]
+let ``Field merging compares the same pair of fields once however many spreads lead to it`` () =
+    // Each level selects one field twice and spreads the next fragment twice in it, so the paths to the leaf double
+    // with every level while the document stays under the selection limit
+    let document = StringBuilder "{ ...F0 ...F0 }"
+    for i in 0 .. 9 do
+        document.Append $" fragment F%i{i} on Query {{ field {{ ...F%i{i + 1} ...F%i{i + 1} }} }}"
+        |> ignore
+    document.Append " fragment F10 on Query { a }" |> ignore
+    let document = Parser.parse (document.ToString ())
+    let struct (result, allocated) =
+        runIsolated (fun () -> allocatedBy (fun () -> validateDocument introspectionSchema document))
+    result |> equals Success
+    Assert.InRange (allocated, 0L, 64L * 1024L * 1024L)
+
+[<Fact>]
+let ``Invalid defaults of variables are not searched for a field that references none`` () =
+    let definitions = String.Join (", ", Seq.init 10_000 (fun i -> $"$v%i{i}: Int = \"x\""))
+    let fields = String.Join (" ", Seq.init 10_000 (fun i -> $"f%i{i}: a"))
+    runIsolated (fun () ->
+        getContext $"query(%s{definitions}) {{ ...F }} fragment F on Query {{ %s{fields} }}"
+        |> validateInputValues)
+    |> equals Success
+
+[<Fact>]
+let ``Invalid variable defaults do not check the literals of a shared field again`` () =
+    let items = String.Join (", ", Seq.replicate 1_000 """{ name: "x" }""")
+    let operations =
+        String.Join (" ", Seq.init 1_000 (fun i -> $"query Q%i{i}($v: Item = {{ name: 1 }}) {{ ...F }}"))
+    let context = getContext $"%s{operations} fragment F on Query {{ items(x: [%s{items}, $v]) }}"
+    let struct (result, allocated) =
+        runIsolated (fun () -> allocatedBy (fun () -> validateInputValues context))
+    result |> errorMessages |> List.length |> equals 1_000
+    Assert.InRange (allocated, 0L, 64L * 1024L * 1024L)
+
+[<Fact>]
+let ``Unused variable rule completes quickly for many variables and values`` () =
+    // Searching the whole document once per variable takes twenty thousand passes over a hundred thousand values
+    let variables =
+        [ for i in 0..19_999 -> $"$v%i{i}: Int" ]
+        |> String.concat " "
+    let values = [ for i in 0..99_999 -> string i ] |> String.concat ", "
+    let context = getContext $"query Q(%s{variables}) {{ a(list: [%s{values}]) }}"
+    let errors = runIsolated (fun () -> validateAllVariablesUsed context |> errorMessages)
+    errors |> List.length |> equals 20_000
+    errors
+    |> List.head
+    |> equals "A variable '$v0' is not used in operation 'Q'. Every variable must be used."
+
+[<Fact>]
+let ``Unused variable rule finds variables in nested values and fragments`` () =
+    let actual =
+        getContext
+            """query Q($inList: Int, $inObject: Int, $inFragment: Int, $unused: Int) {
+  a(list: [1, [$inList]], object: { nested: { value: $inObject } })
+  ...F
+}
+fragment F on Query { b(value: $inFragment) ...F }"""
+        |> validateAllVariablesUsed
+    actual
+    |> errorMessages
+    |> equals [ "A variable '$unused' is not used in operation 'Q'. Every variable must be used." ]
+
+[<Fact>]
+let ``Document size saturates at the cap instead of overflowing`` () =
+    // Seventy fragments that each spread the next one twice inline more selections than a 64-bit integer holds
+    let document = Parser.parse (fragmentBomb "{ ...F0 }" 70)
+    let struct (selections, _) = measureDocument Int64.MaxValue document
+    selections |> equals Int64.MaxValue
+
+[<Fact>]
+let ``Deeply nested default values are rejected without overflowing the stack`` () =
+    let mutable value = IntValue 1L
+    for _ in 1..100_000 do
+        value <- ListValue [ value ]
+    let document =
+        match (Parser.parse "query($a: Int) { hello }").Definitions with
+        | [ OperationDefinition operation ] ->
+            let variables = [ for variable in operation.VariableDefinitions -> { variable with DefaultValue = Some value } ]
+            { Definitions = [ OperationDefinition { operation with VariableDefinitions = variables } ] }
+        | _ -> failwith "Unexpected document"
+    runIsolated (fun () -> validateDocument introspectionSchema document |> errorMessages)
+    |> equals [ nestedTooDeeply DocumentLimitsDefaults.MaxNestingDepth ]
