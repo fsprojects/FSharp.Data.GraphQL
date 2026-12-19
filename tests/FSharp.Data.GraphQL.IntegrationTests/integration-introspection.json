@@ -1,5 +1,5 @@
 {
-  "documentId": 986164407,
+  "documentId": -282630597,
   "data": {
     "__schema": {
       "queryType": {
@@ -1895,22 +1895,70 @@
           "description": "Defers the resolution of this field or fragment",
           "locations": [
             "FIELD",
-            "FRAGMENT_DEFINITION",
             "FRAGMENT_SPREAD",
             "INLINE_FRAGMENT"
           ],
-          "args": []
+          "args": [
+            {
+              "name": "if",
+              "description": "Deferred or streamed only when true.",
+              "type": {
+                "kind": "SCALAR",
+                "name": "Boolean",
+                "ofType": null
+              },
+              "defaultValue": "true"
+            },
+            {
+              "name": "label",
+              "description": "An optional label identifying the deferred or streamed payload.",
+              "type": {
+                "kind": "SCALAR",
+                "name": "String",
+                "ofType": null
+              },
+              "defaultValue": null
+            }
+          ]
         },
         {
           "name": "stream",
           "description": "Streams the resolution of this field or fragment",
           "locations": [
-            "FIELD",
-            "FRAGMENT_DEFINITION",
-            "FRAGMENT_SPREAD",
-            "INLINE_FRAGMENT"
+            "FIELD"
           ],
-          "args": []
+          "args": [
+            {
+              "name": "if",
+              "description": "Deferred or streamed only when true.",
+              "type": {
+                "kind": "SCALAR",
+                "name": "Boolean",
+                "ofType": null
+              },
+              "defaultValue": "true"
+            },
+            {
+              "name": "label",
+              "description": "An optional label identifying the deferred or streamed payload.",
+              "type": {
+                "kind": "SCALAR",
+                "name": "String",
+                "ofType": null
+              },
+              "defaultValue": null
+            },
+            {
+              "name": "initialCount",
+              "description": "The number of list items delivered with the initial payload; the rest is streamed.",
+              "type": {
+                "kind": "SCALAR",
+                "name": "Int",
+                "ofType": null
+              },
+              "defaultValue": "0"
+            }
+          ]
         },
         {
           "name": "live",

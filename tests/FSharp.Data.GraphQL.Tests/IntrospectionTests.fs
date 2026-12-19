@@ -1599,3 +1599,125 @@ let ``Defer and stream directives expose the spec arguments`` () =
                 ]
             ]
         )
+
+type DefaultValueKind =
+    | FooBar
+    | Baz
+
+type DefaultValueDotNetKind =
+    | FooBar = 0
+    | Baz = 1
+
+type DefaultValueInput = { Count : int; Kind : DefaultValueKind }
+
+// The GraphQL names differ from the CLR names on purpose: a default value must be rendered with the GraphQL name
+let private defaultValueKindEnum =
+    Define.Enum ("DefaultValueKind", [ Define.EnumValue ("FOO_BAR", DefaultValueKind.FooBar); Define.EnumValue ("BAZ", DefaultValueKind.Baz) ])
+
+let private defaultValueDotNetKindEnum =
+    Define.Enum (
+        "DefaultValueDotNetKind",
+        [ Define.EnumValue ("FOO_BAR", DefaultValueDotNetKind.FooBar); Define.EnumValue ("BAZ", DefaultValueDotNetKind.Baz) ]
+    )
+
+let private defaultValueInputObject =
+    Define.InputObject<DefaultValueInput> (
+        "DefaultValueInput",
+        [ Define.Input ("count", IntType); Define.Input ("kind", defaultValueKindEnum, defaultValue = DefaultValueKind.FooBar) ]
+    )
+
+let private asDictionary (value : objnull) = value :?> System.Collections.Generic.IDictionary<string, obj>
+
+let private asDictionaries (value : objnull) =
+    value :?> System.Collections.IEnumerable |> Seq.cast<System.Collections.Generic.IDictionary<string, obj>>
+
+/// Introspects a schema whose only field takes the given argument and returns the `defaultValue` reported for it.
+let private introspectArgumentDefaultValue (argument : InputFieldDef) : objnull =
+    let root =
+        Define.Object ("Query", [ Define.Field ("onlyField", StringType, "The only field", [ argument ], (fun _ _ -> "Only value")) ])
+    let result = sync <| Executor(Schema (root)).AsyncExecute (inputFieldQuery, getMockInputContext)
+    let mutable defaultValue = null
+    ensureDirect result <| fun data errors ->
+        empty errors
+        let field = (asDictionary data["__type"])["fields"] |> asDictionaries |> Seq.exactlyOne
+        let arg = field["args"] |> asDictionaries |> Seq.exactlyOne
+        defaultValue <- arg["defaultValue"]
+    defaultValue
+
+// __InputValue.defaultValue is "a GraphQL-formatted string representing the default value", so an enum default
+// must be the bare enum value name, not JSON and not the CLR name
+
+[<Fact>]
+let ``Enum argument default value backed by an F# union is rendered as the GraphQL enum value name`` () =
+    let defaultValue = introspectArgumentDefaultValue (Define.Input ("in", defaultValueKindEnum, defaultValue = DefaultValueKind.FooBar))
+    Assert.Equal<objnull> ("FOO_BAR", defaultValue)
+
+[<Fact>]
+let ``Enum argument default value backed by a .NET enum is rendered as the GraphQL enum value name`` () =
+    let defaultValue =
+        introspectArgumentDefaultValue (Define.Input ("in", defaultValueDotNetKindEnum, defaultValue = DefaultValueDotNetKind.FooBar))
+    Assert.Equal<objnull> ("FOO_BAR", defaultValue)
+
+[<Fact>]
+let ``Nullable enum argument default value is rendered as the GraphQL enum value name`` () =
+    let defaultValue =
+        introspectArgumentDefaultValue (Define.Input ("in", Nullable defaultValueKindEnum, defaultValue = Some DefaultValueKind.FooBar))
+    Assert.Equal<objnull> ("FOO_BAR", defaultValue)
+
+[<Fact>]
+let ``Enum list argument default value is rendered as a GraphQL list of enum value names`` () =
+    let defaultValue =
+        introspectArgumentDefaultValue (
+            Define.Input ("in", ListOf defaultValueKindEnum, defaultValue = [ DefaultValueKind.FooBar; DefaultValueKind.Baz ])
+        )
+    Assert.Equal<objnull> ("[ FOO_BAR, BAZ ]", defaultValue)
+
+[<Fact>]
+let ``Input object argument default value is rendered as a GraphQL object literal with enum value names`` () =
+    let defaultValue =
+        introspectArgumentDefaultValue (
+            Define.Input ("in", defaultValueInputObject, defaultValue = { Count = 1; Kind = DefaultValueKind.FooBar })
+        )
+    Assert.Equal<objnull> ("{ count: 1, kind: FOO_BAR }", defaultValue)
+
+[<Fact>]
+let ``Enum input object field default value is rendered as the GraphQL enum value name`` () =
+    let root =
+        Define.Object (
+            "Query",
+            [
+                Define.Field (
+                    "onlyField",
+                    StringType,
+                    "The only field",
+                    [ Define.Input ("in", defaultValueInputObject) ],
+                    (fun _ _ -> "Only value")
+                )
+            ]
+        )
+    let query = """{ __type(name: "DefaultValueInput") { inputFields { name defaultValue } } }"""
+    let result = sync <| Executor(Schema (root)).AsyncExecute (query, getMockInputContext)
+    ensureDirect result <| fun data errors ->
+        empty errors
+        let kindField =
+            (asDictionary data["__type"])["inputFields"]
+            |> asDictionaries
+            |> Seq.find (fun field -> String.Equals (string field["name"], "kind", StringComparison.Ordinal))
+        Assert.Equal<objnull> ("FOO_BAR", kindField["defaultValue"])
+
+// Declared out of alphabetical order, so that a printer that sorts the fields cannot pass
+type DefaultValueOrderInput = { Zeta : int; Alpha : DefaultValueKind }
+
+let private defaultValueOrderInputObject =
+    Define.InputObject<DefaultValueOrderInput> (
+        "DefaultValueOrderInput",
+        [ Define.Input ("zeta", IntType); Define.Input ("alpha", defaultValueKindEnum) ]
+    )
+
+[<Fact>]
+let ``Input object argument default value lists the fields in declaration order`` () =
+    let defaultValue =
+        introspectArgumentDefaultValue (
+            Define.Input ("in", defaultValueOrderInputObject, defaultValue = { Zeta = 1; Alpha = DefaultValueKind.Baz })
+        )
+    Assert.Equal<objnull> ("{ zeta: 1, alpha: BAZ }", defaultValue)
