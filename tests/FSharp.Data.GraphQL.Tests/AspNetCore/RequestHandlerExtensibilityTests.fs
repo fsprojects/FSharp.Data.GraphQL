@@ -10,6 +10,7 @@ open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Logging
 open Microsoft.Extensions.Options
 open Microsoft.Extensions.Primitives
+open Microsoft.Net.Http.Headers
 open Xunit
 
 open FSharp.Data.GraphQL
@@ -88,6 +89,18 @@ let private assertOkResponse (outcome : Result<IResult, IResult>) =
         Assert.IsType<Microsoft.AspNetCore.Http.HttpResults.Ok<GQLResponse>> iresult
         |> ignore
     | Error iresult -> fail $"Expected HandleAsync to succeed, but it returned an error result: %A{iresult}"
+
+[<Fact>]
+let ``CORS preflight is not to be executed by an override of HandleAsync`` () =
+    let handler, _, scope = createHandler<RecordingHandler> HttpMethods.Options ValueNone
+    use _ = scope
+    let ctx =
+        (scope :?> IServiceScope).ServiceProvider.GetRequiredService<IHttpContextAccessor>().HttpContext
+    ctx.Request.Headers[HeaderNames.Origin] <- StringValues "https://example.com"
+    ctx.Request.Headers[HeaderNames.AccessControlRequestMethod] <- StringValues HttpMethods.Post
+    match handler.CheckCsrfPrevention () with
+    | Error result -> Assert.IsType<Microsoft.AspNetCore.Http.HttpResults.NoContent> result |> ignore
+    | Ok () -> fail "Expected a CORS preflight to be answered instead of executed"
 
 [<Fact>]
 let ``GET request is dispatched to overridden ExecuteIntrospectionQuery`` () : Task = task {

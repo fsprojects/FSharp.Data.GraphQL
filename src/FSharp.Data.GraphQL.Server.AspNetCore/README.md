@@ -118,7 +118,9 @@ services.AddGraphQL<Root> (
 )
 ```
 
-A custom `GraphQLRequestHandler<'Root>` that overrides `HandleAsync` without calling the base implementation should call `CheckCsrfPrevention ()` first.
+A custom `GraphQLRequestHandler<'Root>` that overrides `HandleAsync` without calling the base implementation should call `CheckCsrfPrevention ()` first and answer with its error: a `400 Bad Request` for a blocked request, or a `204 No Content` for a CORS preflight.
+
+The Giraffe `HttpHandlers.graphQL` and Oxpecker `HttpEndpoints.graphQL` helpers route only `GET` and `POST` requests, so a preflight never reaches the handler through them. Answer preflights with the ASP.NET Core CORS middleware (`UseCors`), registered before these endpoints, or cross-origin requests with custom headers will fail.
 
 There's a demo chat application backend in the `samples/chat-app` folder that showcases the use of `FSharp.Data.GraphQL.Server.AspNetCore` in a real-time application scenario, that is: with usage of GraphQL subscriptions (but not only).
 The tried and trusted `star-wars-api` also shows how to use subscriptions, but is a more basic example in that regard. As a side note, the implementation in `star-wars-api` was used as a starting point for the development of `FSharp.Data.GraphQL.Server.AspNetCore`.

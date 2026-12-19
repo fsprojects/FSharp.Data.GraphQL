@@ -365,6 +365,22 @@ let ``A configured request header a browser sends without a preflight is rejecte
     Assert.EndsWith ($"sends these without a preflight: {headerName}.", error.Message, StringComparison.Ordinal)
 }
 
+[<Theory>]
+[<InlineData("")>]
+[<InlineData("X-App-Preflight ")>]
+[<InlineData("X App Preflight")>]
+[<InlineData("X-App-Preflight:")>]
+let ``A configured request header that is not an HTTP header name is rejected`` (headerName : string) : Task = task {
+    let withInvalidHeader (options : GraphQLOptions<Root>) = {
+        options with
+            CsrfPrevention = ValueSome { RequestHeaders = ImmutableHashSet.Create (headerName) }
+    }
+    let! error =
+        Assert.ThrowsAsync<OptionsValidationException> (fun () ->
+            send withInvalidHeader HttpMethods.Post (ValueSome MediaTypeNames.Application.Json) [] [||] :> Task)
+    Assert.EndsWith ($"these are not: '{headerName}'.", error.Message, StringComparison.Ordinal)
+}
+
 [<Fact>]
 let ``No configured request header lets only requests a browser preflights through`` () : Task = task {
     let withoutHeaders (options : GraphQLOptions<Root>) = {
