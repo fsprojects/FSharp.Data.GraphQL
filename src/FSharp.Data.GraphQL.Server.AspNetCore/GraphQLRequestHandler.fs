@@ -158,6 +158,17 @@ module internal CsrfPrevention =
             }
         )
 
+    /// The characters that a token of an HTTP field name consists of besides ASCII letters and digits
+    [<Literal>]
+    let private TokenPunctuation = "!#$%&'*+-.^_`|~"
+
+    let private isHeaderName (headerName : string) =
+        headerName.Length > 0
+        && headerName
+           |> Seq.forall (fun character ->
+               Char.IsAsciiLetterOrDigit character
+               || TokenPunctuation.Contains (character, StringComparison.Ordinal))
+
     /// Whether a request to another site can carry the header without a CORS preflight, so that the header does not tell a
     /// request a browser preflighted from a forged one
     let private canBeSentWithoutPreflight (headerName : string) =
@@ -166,13 +177,22 @@ module internal CsrfPrevention =
         || headerName.StartsWith ("Sec-", StringComparison.OrdinalIgnoreCase)
 
     /// <summary>
-    /// Throws <see cref="OptionsValidationException"/> when a configured request header does not make a browser preflight
-    /// the request that carries it, as such a header would let a forged request through.
+    /// Throws <see cref="OptionsValidationException"/> when a configured request header is not an HTTP header name, which
+    /// no client could send, or does not make a browser preflight the request that carries it, as such a header would let
+    /// a forged request through.
     /// </summary>
     let validateRequestHeaders (optionsType : Type) (options : CsrfPreventionOptions voption) =
         match options with
         | ValueNone -> ()
         | ValueSome csrfPrevention ->
+            let invalid =
+                csrfPrevention.RequestHeaders
+                |> Seq.filter (isHeaderName >> not)
+                |> Seq.map (fun headerName -> $"'{headerName}'")
+                |> Seq.toArray
+            if invalid.Length > 0 then
+                let message = $"The CSRF prevention request headers must be HTTP header names, but these are not: {joinSorted invalid}."
+                raise (OptionsValidationException (Options.DefaultName, optionsType, [ message ]))
             let unsuitable =
                 csrfPrevention.RequestHeaders
                 |> Seq.filter canBeSentWithoutPreflight
@@ -449,26 +469,30 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
     /// Rejects a request a browser could have sent from a page of another site without a CORS preflight: a request with no
     /// <c>Content-Type</c>, or with <c>application/x-www-form-urlencoded</c>, <c>multipart/form-data</c> or
     /// <c>text/plain</c>, whatever its method, that carries none of the <see cref="CsrfPreventionOptions.RequestHeaders"/>
-    /// with a non-empty value. A CORS preflight itself always passes, and so does every request when
-    /// <see cref="GraphQLOptions{Root}.CsrfPrevention"/> is <c>ValueNone</c>.
-    /// <para><see cref="HandleAsync"/> answers a CORS preflight itself, without executing anything.</para>
+    /// with a non-empty value. Every other request passes when <see cref="GraphQLOptions{Root}.CsrfPrevention"/> is
+    /// <c>ValueNone</c>.
+    /// <para>
+    /// A CORS preflight carries no operation, so it is not to be executed either, whatever the options.
+    /// </para>
     /// </summary>
     /// <remarks>
     /// <see cref="HandleAsync"/> calls this before it reads the request, so an override of <see cref="HandleAsync"/> that
     /// does not call the base implementation should call this first too.
     /// </remarks>
     /// <returns>
-    /// <c>Ok</c> when the request may be executed, or <c>Error</c> with a <c>400 Bad Request</c> GraphQL response whose
-    /// error explains how to get through.
+    /// <c>Ok</c> when the request may be executed, or <c>Error</c> with the response to answer it with instead:
+    /// <c>204 No Content</c> for a CORS preflight, or a <c>400 Bad Request</c> GraphQL response whose error explains how
+    /// to get through for a blocked request.
     /// </returns>
     member _.CheckCsrfPrevention () : Result<unit, IResult> =
         match options.CurrentValue.CsrfPrevention with
+        // An override of HandleAsync that dispatched a preflight would answer it with the introspection of the schema
+        | _ when CsrfPrevention.isCorsPreflight ctx.Request -> Error (TypedResults.NoContent () :> IResult)
         | ValueNone -> Ok ()
         | ValueSome csrfPrevention ->
             let request = ctx.Request
             if
-                not (CsrfPrevention.isCorsPreflight request)
-                && CsrfPrevention.isPreflightFreeContentType request.ContentType
+                CsrfPrevention.isPreflightFreeContentType request.ContentType
                 && not (CsrfPrevention.hasAnyHeader request.Headers csrfPrevention.RequestHeaders)
             then
                 // At the debug level: a page of another site decides how many such requests the browsers visiting it send
