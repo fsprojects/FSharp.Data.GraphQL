@@ -65,6 +65,17 @@ let private ensureRejected (description : string) (result : Result<ExecutionPlan
     | Ok _ -> fail $"Expected %s{description} to be rejected by validation, but an execution plan was created"
     | Error struct (_, errors) -> hasError coercionErrorMessage errors
 
+/// Counts the requests that hold a validation, so that a test releases it only once every caller shares it
+let private countFlightJoins (cache : MemoryValidationResultCache) =
+    let joins = new CountdownEvent (1)
+    cache.FlightJoined <- fun () -> joins.AddCount ()
+    fun (expected : int) ->
+        // The count starts at one, as an event whose count reached zero cannot be added to
+        Assert.True (
+            SpinWait.SpinUntil ((fun () -> joins.CurrentCount > expected), timeout),
+            $"Expected %d{expected} requests to hold the validation, but got %d{joins.CurrentCount - 1}"
+        )
+
 [<Fact>]
 let ``Document whose hash collides with a cached valid document is still rejected`` () =
     let struct (valid, invalid) = collidingDocuments ()
@@ -151,7 +162,9 @@ let ``Document size estimates the memory of the nodes and strings of the documen
 
 [<Fact>]
 let ``Concurrent requests for one key run the validation once`` () : Task = task {
-    let cache = MemoryValidationResultCache () :> IValidationResultCache
+    let memoryValidationCache = MemoryValidationResultCache ()
+    let waitForJoins = countFlightJoins memoryValidationCache
+    let cache = memoryValidationCache :> IValidationResultCache
     let key = keyOf "{ f(x: 1) }"
     let callers = 8
     let runs = ref 0
@@ -172,9 +185,7 @@ let ``Concurrent requests for one key run the validation once`` () : Task = task
                 TaskCreationOptions.LongRunning
             ))
     Assert.True (firstRunStarted.Wait timeout, "No caller started the validation")
-    // Give the other callers time to request the key while the first validation is still running; the assertion
-    // below holds however late they come, since a late caller finds the cached result
-    do! Task.Delay 200
+    waitForJoins callers
     release.Set ()
     let! results = Task.WhenAll requests
     Assert.All (results, fun result -> Assert.True (result.IsSuccess, $"Expected every caller to get the shared result, but got %A{result}"))
@@ -229,17 +240,17 @@ type private TestClock () =
     interface ISystemClock with
         member clock.UtcNow = clock.UtcNow
 
-/// A memory cache that counts the lookups made in it, so that a test knows when a request has passed its lookup
+/// A memory cache that counts the entries offered to it
 type private CountingMemoryCache (inner : IMemoryCache) =
-    let mutable lookups = 0
+    let mutable offers = 0
 
-    member _.Lookups = Volatile.Read &lookups
+    member _.Offers = Volatile.Read &offers
 
     interface IMemoryCache with
-        member _.TryGetValue (key : obj, value : byref<obj>) =
-            Interlocked.Increment &lookups |> ignore
-            inner.TryGetValue (key, &value)
-        member _.CreateEntry key = inner.CreateEntry key
+        member _.TryGetValue (key : obj, value : byref<obj>) = inner.TryGetValue (key, &value)
+        member _.CreateEntry key =
+            Interlocked.Increment &offers |> ignore
+            inner.CreateEntry key
         member _.Remove key = inner.Remove key
         member _.Dispose () = inner.Dispose ()
 
@@ -295,8 +306,9 @@ let ``Validation results declare the size of their documents to a memory cache w
 let ``Validation that outlasts the sliding expiration is shared and its result is cached from when it finished`` () : Task = task {
     let clock = TestClock ()
     use memoryCache = new MemoryCache (MemoryCacheOptions (Clock = clock))
-    let counting = new CountingMemoryCache (memoryCache)
-    let cache = MemoryValidationResultCache (counting, TimeSpan.FromSeconds 30.0) :> IValidationResultCache
+    let memoryValidationCache = MemoryValidationResultCache (memoryCache, TimeSpan.FromSeconds 30.0)
+    let waitForJoins = countFlightJoins memoryValidationCache
+    let cache = memoryValidationCache :> IValidationResultCache
     let key = keyOf "{ f(x: 1) }"
     let runs = ref 0
     use started = new ManualResetEventSlim false
@@ -311,11 +323,7 @@ let ``Validation that outlasts the sliding expiration is shared and its result i
     // The validation takes twice the sliding expiration
     clock.Advance (TimeSpan.FromSeconds 60.0)
     let second = startRequest cache producer key
-    // The first request looks the key up, and its validation once more as it starts; the third lookup is the second request's
-    Assert.True (SpinWait.SpinUntil ((fun () -> counting.Lookups >= 3), timeout), "The second request did not look the key up")
-    // Lets the second request go on from its lookup to the validation in flight; coming later it finds the cached
-    // result, so the assertions below hold either way
-    do! Task.Delay 200
+    waitForJoins 2
     release.Set ()
     let! _ = Task.WhenAll [| first; second |]
     Assert.Equal (1, runs.Value)
@@ -330,8 +338,9 @@ let ``Concurrent requests share one validation whose result cannot be cached`` (
     let key = keyOf "{ f(x: 1) }"
     // No room for the document, so its result is never cached
     use memoryCache = new MemoryCache (MemoryCacheOptions (SizeLimit = key.DocumentSize - 1L, CompactionPercentage = 0.0))
-    let counting = new CountingMemoryCache (memoryCache)
-    let cache = MemoryValidationResultCache (counting) :> IValidationResultCache
+    let memoryValidationCache = MemoryValidationResultCache (memoryCache)
+    let waitForJoins = countFlightJoins memoryValidationCache
+    let cache = memoryValidationCache :> IValidationResultCache
     let callers = 8
     let runs = ref 0
     use started = new ManualResetEventSlim false
@@ -343,16 +352,63 @@ let ``Concurrent requests share one validation whose result cannot be cached`` (
         Success
     let requests = Array.init callers (fun _ -> startRequest cache producer key)
     Assert.True (started.Wait timeout, "No request started the validation")
-    // Every request looks the key up once, and the validation once more as it starts
-    Assert.True (SpinWait.SpinUntil ((fun () -> counting.Lookups > callers), timeout), "Not every request looked the key up")
-    // Lets the requests go on from their lookups to the validation in flight before it finishes
-    do! Task.Delay 200
+    waitForJoins callers
     release.Set ()
     let! results = Task.WhenAll requests
     Assert.All (results, fun result -> Assert.True (result.IsSuccess, $"Expected every request to get the shared result, but got %A{result}"))
     Assert.Equal (1, runs.Value)
     Assert.Equal (0, memoryCache.Count)
 }
+
+[<Fact>]
+let ``Flight ends with its validation, whichever request runs it`` () : Task = task {
+    let memoryValidationCache = MemoryValidationResultCache ()
+    let cache = memoryValidationCache :> IValidationResultCache
+    let key = keyOf "{ f(x: 1) }"
+    use joined = new ManualResetEventSlim false
+    use resume = new ManualResetEventSlim false
+    let joins = ref 0
+    // Pauses the request that starts the flight before it runs the validation
+    memoryValidationCache.FlightJoined <-
+        fun () ->
+            if Interlocked.Increment joins = 1 then
+                joined.Set ()
+                resume.Wait timeout |> ignore
+    let runs = ref 0
+    let producer () =
+        if Interlocked.Increment runs = 1 then
+            failwith "Validation failed"
+        else
+            Success
+    let first = startRequest cache producer key
+    Assert.True (joined.Wait timeout, "The first request did not start a validation")
+    // The second request runs the validation of the first one's flight, which throws
+    throws<Exception> (fun () -> cache.GetOrAdd producer key |> ignore)
+    |> ignore
+    // The third one validates again although the first one has not returned yet
+    let result = cache.GetOrAdd producer key
+    Assert.True (result.IsSuccess, $"Expected a request after a failed validation to succeed, but got %A{result}")
+    Assert.Equal (2, runs.Value)
+    resume.Set ()
+    let! _ = Assert.ThrowsAnyAsync<Exception> (fun () -> first :> Task)
+    ()
+}
+
+[<Fact>]
+let ``Document over the size limit of a supplied memory cache is not offered to it`` () =
+    let small = keyOf "{ f }"
+    let large = keyOf "{ f(x: 1) }"
+    let sizeLimit = small.DocumentSize + 1L
+    use memoryCache = new MemoryCache (MemoryCacheOptions (SizeLimit = sizeLimit))
+    let counting = new CountingMemoryCache (memoryCache)
+    let cache =
+        MemoryValidationResultCache (counting, TimeSpan.FromMinutes 1.0, sizeLimit) :> IValidationResultCache
+    let producer () = Success
+    let result = cache.GetOrAdd producer large
+    Assert.True (result.IsSuccess, $"Expected the large document to be validated, but got %A{result}")
+    Assert.Equal (0, counting.Offers)
+    cache.GetOrAdd producer small |> ignore
+    Assert.Equal (1, counting.Offers)
 
 [<Fact>]
 let ``Executor caches validation results in a keyed memory cache of the service provider`` () =
@@ -371,8 +427,8 @@ let ``Executor caches validation results in a keyed memory cache of the service 
     |> ensureAccepted "the document"
     Assert.Equal (1, (memoryCache :?> MemoryCache).Count)
 
-/// A schema that counts how often its introspected representation is read
-let private countIntrospectedReads (schema : ISchema<unit>) (reads : int ref) = {
+/// A schema whose introspected representation is that of the schema currently set, as a custom schema can change it
+let private replaceableSchema (schema : ISchema<unit>) (current : ISchema ref) = {
     new ISchema<unit> with
         member _.Query = schema.Query
         member _.Mutation = schema.Mutation
@@ -386,9 +442,7 @@ let private countIntrospectedReads (schema : ISchema<unit>) (reads : int ref) = 
         member _.TryFindType typeName = schema.TryFindType typeName
         member _.GetPossibleTypes typeDef = schema.GetPossibleTypes typeDef
         member _.IsPossibleType abstractDef objectDef = schema.IsPossibleType abstractDef objectDef
-        member _.Introspected =
-            Interlocked.Increment reads |> ignore
-            schema.Introspected
+        member _.Introspected = current.Value.Introspected
         member _.ParseError path error = schema.ParseError path error
         member _.SubscriptionProvider = schema.SubscriptionProvider
         member _.LiveFieldSubscriptionProvider = schema.LiveFieldSubscriptionProvider
@@ -399,13 +453,13 @@ let private countIntrospectedReads (schema : ISchema<unit>) (reads : int ref) = 
 }
 
 [<Fact>]
-let ``Executor does not read the introspected schema per request`` () =
-    let reads = ref 0
-    let executor =
-        Executor (countIntrospectedReads (createSchema (Define.Input ("x", Nullable IntType)) :> ISchema<unit>) reads)
-    let readsAfterConstruction = reads.Value
-    for value in 1..3 do
-        executor.CreateExecutionPlan $"{{ f(x: %d{value}) }}"
-        |> ensureAccepted $"the document with x = %d{value}"
-    // The executor reads the introspected schema only while it is created
-    Assert.Equal (readsAfterConstruction, reads.Value)
+let ``Executor validates against the current introspected schema`` () =
+    let schema = createSchema (Define.Input ("x", Nullable IntType)) :> ISchema<unit>
+    let current = ref (schema :> ISchema)
+    let executor = Executor (replaceableSchema schema current)
+    let document = parse "{ f(x: true) }"
+    executor.CreateExecutionPlan document
+    |> ensureRejected "a Boolean literal for an Int argument"
+    current.Value <- createSchema (Define.Input ("x", Nullable BooleanType))
+    executor.CreateExecutionPlan document
+    |> ensureAccepted "the document after the argument became a Boolean one"

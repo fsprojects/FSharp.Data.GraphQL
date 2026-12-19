@@ -295,9 +295,11 @@ type Executor<'Root>
     /// to construct execution plan, which then is cached and reused when needed.
     /// </summary>
     /// <remarks>
-    /// Key a cache of execution plans by the document itself, not by <see cref="ExecutionPlan.DocumentId"/> alone: that is
-    /// a hash code, which different documents can share, so a cache keyed by it could execute a document that was never
-    /// validated with the plan of another.
+    /// Key a cache of execution plans by the document itself together with the operation name and whatever else planning
+    /// depends on, such as the metadata that planning middlewares read, and execute a plan only with the executor that
+    /// made it. Never key it by <see cref="ExecutionPlan.DocumentId"/> alone: that is a hash code, which different
+    /// documents can share, so a cache keyed by it could execute a document that was never validated with the plan of
+    /// another.
     /// </remarks>
     /// <param name="ast">The parsed GraphQL query string.</param>
     /// <param name="operationName">The name of the operation that should be executed on the parsed document.</param>
@@ -313,9 +315,11 @@ type Executor<'Root>
     /// to construct execution plan, which then is cached and reused when needed.
     /// </summary>
     /// <remarks>
-    /// Key a cache of execution plans by the query string itself, not by <see cref="ExecutionPlan.DocumentId"/> alone: that
-    /// is a hash code, which different documents can share, so a cache keyed by it could execute a document that was never
-    /// validated with the plan of another.
+    /// Key a cache of execution plans by the query string itself together with the operation name and whatever else
+    /// planning depends on, such as the metadata that planning middlewares read, and execute a plan only with the executor
+    /// that made it. Never key it by <see cref="ExecutionPlan.DocumentId"/> alone: that is a hash code, which different
+    /// documents can share, so a cache keyed by it could execute a document that was never validated with the plan of
+    /// another.
     /// </remarks>
     /// <param name="queryOrMutation">The GraphQL query string.</param>
     /// <param name="operationName">The name of the operation that should be executed on the parsed document.</param>
