@@ -2,6 +2,7 @@ module FSharp.Data.GraphQL.Tests.MiddlewareTests
 
 open System
 open System.Linq
+open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Collections.Immutable
 open System.Text.Json
@@ -288,6 +289,8 @@ let getExecutor (expectedFilter : ObjectListFilter voption) (reportToMetadata : 
             fields = [
                 Define.Field ("A", Nullable AType, "A Field", [ Define.Input ("id", IntType) ], resolve = (fun ctx _ -> getA (ctx.Arg ("id"))))
                 Define.Field ("B", Nullable BType, "B Field", [ Define.Input ("id", IntType) ], resolve = (fun ctx _ -> getB (ctx.Arg ("id"))))
+                // A list field with an argument named like the one that the filter middleware defines, but of another type
+                Define.Field ("Names", Nullable (ListOf StringType), "Names Field", [ Define.Input ("filter", Nullable StringType) ], resolve = (fun _ _ -> Some [ "A"; "B" ]))
                 Define.Field (
                     "Properties",
                     ListOf PropertyType,
@@ -1497,3 +1500,444 @@ let ``Object list filter: Must return empty filter when no discriminated union t
     let query = parse """query testQuery() { Properties { __typename } }"""
     let result = execute query
     ensureDirect result <| fun _ errors -> empty errors
+
+[<Fact>]
+let ``Object list filter: Must return the filters of every list field in Metadata`` () =
+    let query =
+        parse
+            """query testQuery {
+                A (id : 1) {
+                    first : subjects (filter : { id : 2 }) { ...Value }
+                    second : subjects (filter : { id : 6 }) { ...Value }
+                }
+        }
+
+        fragment Value on Subject {
+                ...on A {
+                    id
+                }
+                ...on B {
+                    id
+                }
+        }"""
+    let result = execute query
+    ensureDirect result <| fun _ errors -> empty errors
+    let filters =
+        result.Metadata.TryFind<ObjectListFilters>("filters")
+        |> wantValueSome
+    filters.Count |> equals 2
+    filters[[ box "A"; box "first" ]]
+    |> equals (Equals ({ FieldName = "id"; Value = 2L }, null))
+    filters[[ box "A"; box "second" ]]
+    |> equals (Equals ({ FieldName = "id"; Value = 6L }, null))
+
+[<Fact>]
+let ``Object list filter: Must return the filters of list fields in deferred fragments in Metadata`` () =
+    // A deferred fragment at the root and one under a field: the plan has no field of the document for either
+    let query =
+        parse
+            """query testQuery {
+                ... @defer {
+                    A (id : 1) {
+                        first : subjects (filter : { id : 2 }) { ...Value }
+                    }
+                }
+                B (id : 4) {
+                    ... @defer {
+                        second : subjects (filter : { id : 6 }) { ...Value }
+                    }
+                }
+        }
+
+        fragment Value on Subject {
+                ...on A {
+                    id
+                }
+                ...on B {
+                    id
+                }
+        }"""
+    let result = execute query
+    ensureDeferred result <| fun _ errors _ -> empty errors
+    let filters =
+        result.Metadata.TryFind<ObjectListFilters>("filters")
+        |> wantValueSome
+    filters.Count |> equals 2
+    filters[[ box "A"; box "first" ]]
+    |> equals (Equals ({ FieldName = "id"; Value = 2L }, null))
+    filters[[ box "B"; box "second" ]]
+    |> equals (Equals ({ FieldName = "id"; Value = 6L }, null))
+
+[<Fact>]
+let ``Object list filter: Must return the filters of deferred and streamed fields in Metadata`` () =
+    // The query weight middleware counts a deferred or streamed field twice, so each query selects one list
+    let filtersOf (selection : string) =
+        let query =
+            parse (
+                "query testQuery { "
+                + selection
+                + " } fragment Value on Subject { ...on A { id } ...on B { id } }"
+            )
+        let result = execute query
+        ensureDeferred result <| fun _ errors _ -> empty errors
+        result.Metadata.TryFind<ObjectListFilters>("filters")
+        |> wantValueSome
+        |> Seq.map (fun (KeyValue (path, filter)) -> path, filter)
+        |> List.ofSeq
+    // A streamed list field under a deferred field
+    filtersOf "A (id : 1) @defer { first : subjects (filter : { id : 2 }) @stream { ...Value } }"
+    |> equals [ [ box "A"; box "first" ], Equals ({ FieldName = "id"; Value = 2L }, null) ]
+    // A deferred list field
+    filtersOf "B (id : 4) { second : subjects (filter : { id : 6 }) @defer { ...Value } }"
+    |> equals [ [ box "B"; box "second" ], Equals ({ FieldName = "id"; Value = 6L }, null) ]
+
+[<Fact>]
+let ``Query weight: Fractional weights are added up by the plan, so a request at the threshold up to the rounding passes`` () =
+    // A field weighted 0.1 selects fields weighted 0.2 and 0.3, and the fields of the root have no weight, so it is
+    // selected under a field of the root. Added one after another in selection order the weights make 0.6000000000000001,
+    // but the plan adds the weights of the selected fields to each other first, 0.2 + 0.3, and the result to the weight
+    // of the field itself, which makes 0.6
+    let childType =
+        Define.Object<obj>(
+            "Child",
+            [
+                Define.Field("second", StringType, (fun _ _ -> "2")).WithQueryWeight(0.2)
+                Define.Field("third", StringType, (fun _ _ -> "3")).WithQueryWeight(0.3)
+            ]
+        )
+    let parentType =
+        Define.Object<obj>("Parent", [ Define.Field("first", childType, (fun _ _ -> obj ())).WithQueryWeight(0.1) ])
+    let queryType = Define.Object<obj>("Query", [ Define.Field("parent", parentType, (fun _ _ -> obj ())) ])
+    let executeWithThreshold (threshold : float) =
+        let executor = Executor (Schema queryType, [ Define.QueryWeightMiddleware (threshold, true) ])
+        executor.AsyncExecute ("{ parent { first { second third } } }", getMockInputContext)
+        |> sync
+    let accepted = executeWithThreshold 0.6
+    ensureDirect accepted <| fun _ errors -> empty errors
+    accepted.Metadata.TryFind<float>("queryWeight")
+    |> equals (ValueSome 0.6)
+    // A threshold below the weight still rejects the request
+    let rejected = executeWithThreshold 0.59
+    ensureRequestError rejected <| fun errors -> errors |> equals expectedThresholdErrors
+
+/// The text of a number that tells it from the numbers next to it, unlike the text of the %A format
+let roundTrip (value : float) = value.ToString ("R", Globalization.CultureInfo.InvariantCulture)
+
+[<Fact>]
+let ``Query weight: A rejected request reports the sum at the first field where the check exceeds the threshold`` () =
+    // The check adds the weights of the fields of a selection set to each other first, so it finds 0.2 + (0.3 + 0.1) =
+    // 0.6000000000000001 at the field weighted 0.1, above the threshold of 0.6, whereas added one after another in
+    // selection order, (0.2 + 0.3) + 0.1, the weights make 0.6 there. The weight reported for the request is the sum the
+    // check found at the field, not the 5.6 of the heavy field that is selected after it
+    Assert.Equal ("0.6000000000000001", roundTrip (0.2 + (0.3 + 0.1)))
+    Assert.Equal ("0.6", roundTrip (0.2 + 0.3 + 0.1))
+    let reportedWeight (secondField : OutputDef<obj> -> FieldDef<obj>) =
+        let deepestType =
+            Define.Object<obj>("Deepest", [ Define.Field("leaf", StringType, (fun _ _ -> "l")).WithQueryWeight(0.1) ])
+        let parentType =
+            Define.Object<obj>(
+                "Parent",
+                [
+                    Define.Field("first", StringType, (fun _ _ -> "f")).WithQueryWeight(0.2)
+                    secondField deepestType
+                    Define.Field("heavy", StringType, (fun _ _ -> "h")).WithQueryWeight(5.0)
+                ]
+            )
+        let queryType = Define.Object<obj>("Query", [ Define.Field("parent", parentType, (fun _ _ -> obj ())) ])
+        let executor = Executor (Schema queryType, [ Define.QueryWeightMiddleware (0.6, true) ])
+        let result =
+            executor.AsyncExecute ("{ parent { first second { leaf } heavy } }", getMockInputContext)
+            |> sync
+        ensureRequestError result <| fun errors -> errors |> equals expectedThresholdErrors
+        result.Metadata.TryFind<float>("queryWeight")
+        |> ValueOption.map roundTrip
+    // The second field is an object field, then a list field
+    reportedWeight (fun deepestType -> Define.Field("second", deepestType, (fun _ _ -> obj ())).WithQueryWeight(0.3))
+    |> equals (ValueSome "0.6000000000000001")
+    reportedWeight (fun deepestType ->
+        Define
+            .Field("second", ListOf deepestType, (fun _ _ -> Seq.singleton (obj ())))
+            .WithQueryWeight(0.3))
+    |> equals (ValueSome "0.6000000000000001")
+
+/// A selection of a query of the randomized query weight tests: the response name of the field, the field and its selection set
+type WeightedSelection = { Alias : string; Field : string; Selection : WeightedSelection list }
+
+/// The weights of the fields of the type of the randomized query weight tests: decimal fractions, which are not exact in
+/// binary, so that a sum of them depends on the order in which its terms are added
+let randomWeights = dict [
+    // The fields of the root of an operation have no weight
+    "root", 0.0
+    // Object fields
+    "n0", 0.1
+    "n1", 0.2
+    "n2", 0.3
+    "n3", 0.7
+    // List fields
+    "l0", 0.4
+    "l1", 0.6
+    // Fields of a scalar type
+    "s0", 0.1
+    "s1", 0.2
+    "s2", 0.3
+    "s3", 0.7
+]
+
+/// The weight of a selection: the weights of the selections of its selection set are added to each other first, and the
+/// result to the weight of its field, which is how the check adds the weights up
+let rec weightOfSelection (selection : WeightedSelection) =
+    randomWeights[selection.Field]
+    + (selection.Selection
+       |> List.fold (fun sum child -> sum + weightOfSelection child) 0.0)
+
+/// The sums that the check compares to the threshold, one for every field of the selections, in the order of the document:
+/// the weight of the field added to the sum of the fields selected before it, then added to the weight of the field that
+/// holds it and to the sum of the fields selected before that one, and so on to the root, innermost fields first
+let sumsOfSelections (selections : WeightedSelection list) =
+    // The enclosing fields hold the sum selected before them and their weight, the innermost one first
+    let rec sumsOfSet (enclosing : (float * float) list) (before : float) (selections : WeightedSelection list) =
+        match selections with
+        | [] -> []
+        | selection :: following ->
+            let weight = randomWeights[selection.Field]
+            let sum =
+                enclosing
+                |> List.fold (fun inner (beforeEnclosing, enclosingWeight) -> beforeEnclosing + (enclosingWeight + inner)) (before + weight)
+            [
+                yield sum
+                yield! sumsOfSet ((before, weight) :: enclosing) 0.0 selection.Selection
+                yield! sumsOfSet enclosing (before + weightOfSelection selection) following
+            ]
+    sumsOfSet [] 0.0 selections
+
+let rec printSelection (selection : WeightedSelection) =
+    let children = selection.Selection |> List.map printSelection |> String.concat " "
+    match selection.Selection with
+    | [] -> $"{selection.Alias} : {selection.Field}"
+    | _ -> $"{selection.Alias} : {selection.Field} {{ {children} }}"
+
+let rec generateSelections (random : Random) (depth : int) (prefix : string) =
+    [
+        for position in 0 .. random.Next (1, 5) - 1 do
+            let alias = $"{prefix}{position}"
+            let kind = random.Next 10
+            if depth = 4 || kind < 4 then
+                { Alias = alias; Field = $"s{random.Next 4}"; Selection = [] }
+            elif kind < 8 then
+                { Alias = alias; Field = $"n{random.Next 4}"; Selection = generateSelections random (depth + 1) $"{alias}_" }
+            else
+                { Alias = alias; Field = $"l{random.Next 2}"; Selection = generateSelections random (depth + 1) $"{alias}_" }
+    ]
+
+/// An executor of a schema with a type that has object fields, list fields and fields of a scalar type, all of them weighted
+let weightedExecutor () =
+    let rec nodeType : ObjectDef<obj> =
+        DefineRec.Object<obj>(
+            "Node",
+            fieldsFn =
+                fun () -> [
+                    for index in 0..3 do
+                        Define
+                            .Field($"n{index}", nodeType, (fun _ _ -> obj ()))
+                            .WithQueryWeight(randomWeights[$"n{index}"])
+                    for index in 0..1 do
+                        Define
+                            .Field($"l{index}", ListOf nodeType, (fun _ _ -> Seq.singleton (obj ())))
+                            .WithQueryWeight(randomWeights[$"l{index}"])
+                    for index in 0..3 do
+                        Define
+                            .Field($"s{index}", StringType, (fun _ _ -> "s"))
+                            .WithQueryWeight(randomWeights[$"s{index}"])
+                ]
+        )
+    let queryType = Define.Object<obj>("Query", [ Define.Field("root", nodeType, (fun _ _ -> obj ())) ])
+    Executor (Schema queryType)
+
+/// The result of the query weight middleware for the plan, without an executor, whose building for every threshold would
+/// take most of the time of the test: a plan that the middleware accepts is passed on and gets no data
+let applyQueryWeightMiddleware (plan : ExecutionPlan) (threshold : float) =
+    let middleware =
+        (Define.QueryWeightMiddleware (threshold, true)).ExecuteOperationAsync
+        |> wantValueSome
+    let context : ExecutionContext = {
+        Schema = Unchecked.defaultof<ISchema>
+        RootValue = null
+        ExecutionPlan = plan
+        GetInputContext = getMockInputContext
+        Variables = ImmutableDictionary<string, obj>.Empty
+        Errors = ConcurrentDictionary<ResolveFieldContext, ConcurrentBag<IGQLError>> ()
+        FieldExecuteMap = FieldExecuteMap (fun _ -> Unchecked.defaultof<ExecuteField>)
+        Metadata = Metadata.Empty
+    }
+    let accept (context : ExecutionContext) =
+        AsyncVal.wrap (GQLExecutionResult.Direct (plan.DocumentId, null, [], context.Metadata))
+    middleware getMockInputContext context accept |> AsyncVal.get
+
+[<Fact>]
+let ``Query weight: Randomized queries are rejected and weighed like the sums that the check adds up`` () =
+    let executor = weightedExecutor ()
+    // The seed is fixed, so the queries are the same on every run
+    let random = Random 20_261_217
+    for _ in 1..300 do
+        let selections = [
+            // Several fields of the operation, as the sum of the weights of the fields before a field is that of the plan
+            for root in 0 .. random.Next (0, 4) -> {
+                Alias = $"r{root}"
+                Field = "root"
+                Selection = generateSelections random 1 $"r{root}_"
+            }
+        ]
+        let query = "{ " + (selections |> List.map printSelection |> String.concat " ") + " }"
+        let plan =
+            match executor.CreateExecutionPlan query with
+            | Ok plan -> plan
+            | Error (struct (_, errors)) ->
+                failwith $"Expected an execution plan, but the query was rejected:%s{Environment.NewLine}%s{query}%s{Environment.NewLine}%A{errors}"
+        let sums = sumsOfSelections selections
+        let total = selections |> List.fold (fun sum selection -> sum + weightOfSelection selection) 0.0
+        // Thresholds at a sum, and next to it on either side, where the sum added in another order is on the other side
+        let thresholds = [
+            for _ in 1..3 do
+                let sum = sums[random.Next sums.Length]
+                yield sum
+                yield Math.BitDecrement sum
+                yield Math.BitIncrement sum
+        ]
+        for threshold in List.distinct thresholds do
+            // A rejected request reports the first sum above the threshold, and an accepted one the sum of all weights
+            let exceeding = sums |> List.tryFind (fun sum -> not (sum <= threshold))
+            let describe (rejected : bool) (weight : float voption) = {|
+                Query = query
+                Threshold = roundTrip threshold
+                Rejected = rejected
+                QueryWeight = weight |> ValueOption.map roundTrip
+            |}
+            let expected = describe exceeding.IsSome (ValueSome (exceeding |> Option.defaultValue total))
+            let result = applyQueryWeightMiddleware plan threshold
+            let rejected =
+                match result with
+                | RequestError errors when errors = expectedThresholdErrors -> true
+                | Direct _ -> false
+                | _ ->
+                    fail $"Expected the request to be accepted or rejected for its weight, but got%s{Environment.NewLine}%A{result.Content}"
+                    false
+            equals expected (describe rejected (result.Metadata.TryFind<float>("queryWeight")))
+
+/// The plan of a query with two fields of the same type: the first selects a field of the weight, and the second selects a
+/// field that can not be measured, as its definition is missing, so that reading its weight fails
+let private planWithUnmeasurableSecondField (heavyWeight : float) =
+    let childType =
+        Define.Object<obj>(
+            "Child",
+            [
+                Define.Field("heavy", StringType, (fun _ _ -> "h")).WithQueryWeight(heavyWeight)
+                Define.Field("light", StringType, (fun _ _ -> "l")).WithQueryWeight(0.5)
+            ]
+        )
+    let queryType = Define.Object<obj>("Query", [ Define.Field("child", childType, (fun _ _ -> obj ())) ])
+    let executor = Executor (Schema queryType)
+    let plan =
+        match executor.CreateExecutionPlan "{ first: child { heavy } second: child { light } }" with
+        | Ok plan -> plan
+        | Error (struct (_, errors)) -> failwith $"Expected an execution plan, but the query was rejected:%s{Environment.NewLine}%A{errors}"
+    match plan.Fields with
+    | [ first; second ] ->
+        match second.Kind with
+        | SelectFields [ light ] ->
+            let unmeasurable = { light with Definition = Unchecked.defaultof<_> }
+            { plan with Fields = [ first; { second with Kind = SelectFields [ unmeasurable ] } ] }
+        | kind -> failwith $"Expected the second field to select a field, but it is %A{kind}"
+    | fields -> failwith $"Expected two fields, but got %i{fields.Length}"
+
+[<Fact>]
+let ``Query weight: A rejected request is not measured past the first field of the operation that exceeds the threshold`` () =
+    // The weight below the first field of the operation takes the sum over the threshold, so the request is rejected with
+    // that weight, whatever the fields after it weigh: the weight of the field below the second field can not even be read
+    let plan = planWithUnmeasurableSecondField 5.0
+    let result = applyQueryWeightMiddleware plan 1.0
+    match result with
+    | RequestError errors -> errors |> equals expectedThresholdErrors
+    | _ -> fail $"Expected the request to be rejected for its weight, but got%s{Environment.NewLine}%A{result.Content}"
+    result.Metadata.TryFind<float>("queryWeight")
+    |> equals (ValueSome 5.0)
+
+[<Fact>]
+let ``Query weight: A weight that is not a number takes the sum over the threshold, so the fields after it are not measured`` () =
+    // A number that is not one is not within the threshold, so the request is rejected where the weight is found, as it is
+    // for a weight that is higher than the threshold
+    let plan = planWithUnmeasurableSecondField nan
+    let result = applyQueryWeightMiddleware plan 1.0
+    match result with
+    | RequestError errors -> errors |> equals expectedThresholdErrors
+    | _ -> fail $"Expected the request to be rejected for its weight, but got%s{Environment.NewLine}%A{result.Content}"
+    result.Metadata.TryFind<float>("queryWeight")
+    |> ValueOption.map roundTrip
+    |> equals (ValueSome "NaN")
+
+[<Fact>]
+let ``Query weight: An infinite weight of a leaf field is within an infinite threshold`` () =
+    // A leaf has no sum below it: standing for it with minus infinity would make its infinite weight add up to NaN
+    let childType =
+        Define.Object<obj>("Child", [ Define.Field("leaf", StringType, (fun _ _ -> "l")).WithQueryWeight(infinity) ])
+    let queryType = Define.Object<obj>("Query", [ Define.Field("child", childType, (fun _ _ -> obj ())) ])
+    let executor = Executor (Schema queryType, [ Define.QueryWeightMiddleware (infinity, true) ])
+    let result = executor.AsyncExecute ("{ child { leaf } }", getMockInputContext) |> sync
+    ensureDirect result <| fun _ errors -> empty errors
+    result.Metadata.TryFind<float>("queryWeight")
+    |> equals (ValueSome infinity)
+
+[<Fact>]
+let ``Object list filter: Must not read a filter argument of another type as an object list filter`` () =
+    // The middleware defines the filter argument for the list fields of A and B only, and the list field Names has an
+    // argument of its own, which is a string and is named filter too
+    let filtersOf (query : string) (variables : ImmutableDictionary<string, JsonElement>) =
+        let result = executeWithVariables (parse query, variables)
+        match result with
+        | Direct (_, errors)
+        | Deferred (_, errors, _) -> empty errors
+        | _ -> fail $"Expected the data of the query, but got%s{Environment.NewLine}%A{result.Content}"
+        result.Metadata.TryFind<ObjectListFilters>("filters")
+        |> wantValueSome
+        |> Seq.map (fun (KeyValue (path, filter)) -> path, filter)
+        |> List.ofSeq
+    let noVariables = ImmutableDictionary<string, JsonElement>.Empty
+    let text = noVariables.Add ("f", JsonDocument.Parse("\"x\"").RootElement)
+    filtersOf "{ Names (filter : \"x\") }" noVariables |> equals []
+    filtersOf "query ($f : String) { Names (filter : $f) }" text |> equals []
+    // The fields whose plans the middleware looks into
+    filtersOf "{ Names (filter : \"x\") @stream }" noVariables |> equals []
+    filtersOf "{ Names (filter : \"x\") @defer }" noVariables |> equals []
+    filtersOf "{ ... @defer { Names (filter : \"x\") } }" noVariables |> equals []
+    // The filter of a list field of A is still reported
+    filtersOf "{ A (id : 1) { subjects (filter : { id : 2 }) { __typename } } Names (filter : \"x\") }" noVariables
+    |> equals [ [ box "A"; box "subjects" ], Equals ({ FieldName = "id"; Value = 2L }, null) ]
+
+[<Fact>]
+let ``Object list filter: Must not return the filters of excluded deferred fragments in Metadata`` () =
+    let query =
+        parse
+            """query testQuery {
+                B (id : 4) {
+                    ... @defer @include(if: false) @skip(if: false) {
+                        first : subjects (filter : { id : 2 }) { ...Value }
+                    }
+                    ... @defer {
+                        third : subjects (filter : { id : 6 }) { ...Value }
+                    }
+                }
+        }
+
+        fragment Value on Subject {
+                ...on A {
+                    id
+                }
+                ...on B {
+                    id
+                }
+        }"""
+    let result = execute query
+    ensureDeferred result <| fun _ errors _ -> empty errors
+    let filters =
+        result.Metadata.TryFind<ObjectListFilters>("filters")
+        |> wantValueSome
+    filters.Count |> equals 1

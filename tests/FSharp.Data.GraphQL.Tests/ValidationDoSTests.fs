@@ -5,6 +5,7 @@ module FSharp.Data.GraphQL.Tests.ValidationDoSTests
 
 open System
 open System.Text
+open System.Text.Json.Serialization
 open Xunit
 
 open FSharp.Data.GraphQL
@@ -47,6 +48,15 @@ and QueryType : ObjectDef<obj> =
                     Define.Field (name, StringType, (fun _ _ -> ""))
                 Define.Field ("list", StringType, [ Define.Input ("x", ListOf IntType) ], (fun _ _ -> ""))
                 Define.Field ("items", StringType, [ Define.Input ("x", ListOf ItemType) ], (fun _ _ -> ""))
+                Define.Field (
+                    "values",
+                    StringType,
+                    [
+                        Define.Input ("list", Nullable (ListOf (Nullable IntType)))
+                        Define.Input ("v", Nullable IntType)
+                    ],
+                    (fun _ _ -> "")
+                )
             ]
     )
 
@@ -64,6 +74,10 @@ let private validate = Parser.parse >> validateDocument introspectionSchema
 
 /// Generous enough for slow CI machines, yet far below the minutes or hours that an exponential validation takes
 let private timeout = TimeSpan.FromSeconds 10.0
+
+/// For a rule whose quadratic code allocates too little in Release for the allocation budget to tell it from the linear
+/// one: with the largest document the limits allow, the quadratic code needs two seconds, the linear code a fifth of one
+let private quickTimeout = TimeSpan.FromSeconds 1.0
 
 let private runIsolated (f : unit -> 'T) : 'T = runOnSmallStack timeout f
 
@@ -129,6 +143,13 @@ let private allocatedBy (f : unit -> 'T) : struct ('T * int64) =
     let before = GC.GetAllocatedBytesForCurrentThread ()
     let result = f ()
     struct (result, GC.GetAllocatedBytesForCurrentThread () - before)
+
+/// What a rule may allocate for the documents of these tests, far less than the gigabytes that the quadratic ones allocate
+let private allocationBudget = 64L * 1024L * 1024L
+
+/// The validation context of the document in the schema
+let private getContextIn (schema : ISchema) (document : string) =
+    getValidationContext (SchemaInfo.FromIntrospectionSchema schema.Introspected) (Parser.parse document)
 
 [<Fact>]
 let ``Subscription root field rule terminates on a fragment that spreads itself`` () =
@@ -486,7 +507,7 @@ let ``Validation of many unknown arguments selected by many fragment spreads doe
     errors
     |> List.last
     |> equals "Too many validation errors, error limit reached. Validation aborted."
-    Assert.InRange (allocated, 0L, 64L * 1024L * 1024L)
+    Assert.InRange (allocated, 0L, allocationBudget)
 
 [<Fact>]
 let ``Validation of a list argument selected by many fragment spreads checks its items once`` () =
@@ -542,11 +563,13 @@ let ``Validation of a list argument selected by many operations checks its liter
     Assert.InRange (allocated, 0L, 64L * 1024L * 1024L)
 
 [<Theory>]
-[<InlineData("query($a: Int = $a) { list(x: [$a]) }", 1)>]
-[<InlineData("query($a: Int = $b, $b: Int = $a) { list(x: [$a, $b]) }", 2)>]
-let ``Validation of a variable default that refers to a variable terminates`` (document : string) (errorCount : int) =
+[<InlineData("query($a: Int = $a) { list(x: [$a]) }", "a")>]
+[<InlineData("query($a: Int = $b, $b: Int = $a) { list(x: [$a, $b]) }", "a,b")>]
+let ``Validation of a variable default that refers to a variable terminates`` (document : string) (variableNames : string) =
     runIsolated (fun () -> validate document |> errorMessages)
-    |> equals (List.replicate errorCount (canNotCoerce "x"))
+    |> equals [
+        for name in variableNames.Split ',' -> $"The default value of variable '$%s{name}' uses a variable. Default values must be constants."
+    ]
 
 [<Fact>]
 let ``Validation checks a field that a document built in code reuses on another type`` () =
@@ -684,3 +707,784 @@ let ``Deeply nested default values are rejected without overflowing the stack`` 
         | _ -> failwith "Unexpected document"
     runIsolated (fun () -> validateDocument introspectionSchema document |> errorMessages)
     |> equals [ nestedTooDeeply DocumentLimitsDefaults.MaxNestingDepth ]
+
+[<Fact>]
+let ``Validation of many operations completes quickly`` () =
+    // Counting every operation name against all definitions is quadratic in the number of operations
+    let document = StringBuilder ()
+    for i in 0..23_999 do
+        document.AppendLine $"query Q%i{i} {{ a }}" |> ignore
+    let actual = runIsolated (fun () -> validate (document.ToString ()))
+    actual |> equals Success
+
+[<Fact>]
+let ``Operation name uniqueness ignores a fragment with the same name`` () =
+    let actual = validate "query A { ...A } fragment A on Query { a }"
+    actual |> equals Success
+
+[<Fact>]
+let ``Operation name uniqueness reports each duplicated name once in definition order`` () =
+    let actual =
+        getContext "query B { a } query A { a } query B { b } query A { c } query B { d }"
+        |> validateOperationNameUniqueness
+    actual
+    |> errorMessages
+    |> equals [
+        "Operation 'B' has 3 definitions. Each operation name must be unique."
+        "Operation 'A' has 2 definitions. Each operation name must be unique."
+    ]
+
+/// Two fields with the same response name at every level, each selecting the subtree one level shallower, down to the leaves
+let rec private sameNameTree (depth : int) (leaf : bool -> string) (isLeft : bool) =
+    if depth = 0 then
+        leaf isLeft
+    else
+        $"field {{ %s{sameNameTree (depth - 1) leaf true} }} field {{ %s{sameNameTree (depth - 1) leaf false} }}"
+
+[<Fact>]
+let ``Field merging of nested fields with the same response name completes quickly`` () =
+    // Merging the selections of both fields and comparing them again reaches the same pairs exponentially often
+    let tree = sameNameTree 13 (fun _ -> "hello") true
+    let document = $"{{ %s{tree} }}"
+    let actual = runIsolated (fun () -> validate document)
+    actual |> equals Success
+
+/// The tree of same-named fields whose leaves select different fields under the same response name
+let private conflictingTree depth =
+    let tree = sameNameTree depth (fun isLeft -> if isLeft then "x: hello" else "x: a") true
+    $"{{ %s{tree} }}"
+
+let private differentFields (responseName : string) =
+    $"Field name or alias '%s{responseName}' is referring to fields 'hello' and 'a', but they are different fields in the scope of the parent type."
+
+/// The number of response names, each selecting two different fields
+let private conflictingNames (count : int) =
+    let selections = String.Join (" ", Seq.init count (fun i -> $"x%i{i}: hello x%i{i}: a"))
+    $"{{ %s{selections} }}"
+
+[<Fact>]
+let ``Field merging rule reports a conflict of many fields selected under the same response names once`` () =
+    let context = getContext (conflictingTree 13)
+    let errors = runIsolated (fun () -> validateFieldSelectionMerging context |> errorMessages)
+    errors |> equals [ differentFields "x" ]
+
+[<Fact>]
+let ``Field merging rule stops after the error limit`` () =
+    let context = getContext (conflictingNames 300)
+    let errors =
+        runIsolated (fun () ->
+            validateFieldSelectionMergingWithin DocumentLimitsDefaults.MaxValidationErrors context
+            |> errorMessages)
+    errors |> List.length |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
+    errors |> List.head |> equals (differentFields "x0")
+
+[<Fact>]
+let ``Field merging rule reports as many errors as validation is asked for`` () =
+    let errors =
+        Parser.parse (conflictingNames 300)
+        |> validateDocumentWithLimits DocumentLimitsDefaults.MaxRecursiveSelections DocumentLimitsDefaults.MaxNestingDepth 200 introspectionSchema
+        |> errorMessages
+    errors |> List.length |> equals 201
+    errors
+    |> List.last
+    |> equals "Too many validation errors, error limit reached. Validation aborted."
+
+/// <summary>
+/// The context of the document in a schema whose field items returns the interface Item, implemented by the object types
+/// T0 to T5, whose field value has a type of its own each: Int, Long, Boolean, Float, String and ID.
+/// </summary>
+let private getValueTypesContext (document : string) =
+    let itemType = Define.Interface<obj> ("Item", [ Define.Field ("id", StringType) ])
+    let implementation (name : string) (value : FieldDef<obj>) =
+        Define.Object<obj>(
+            name,
+            [ Define.Field ("id", StringType, (fun _ _ -> "")); value ],
+            interfaces = [ itemType ],
+            isTypeOf = (fun _ -> false)
+        )
+    let types = [
+        implementation "T0" (Define.Field ("value", IntType, (fun _ _ -> 0)))
+        implementation "T1" (Define.Field ("value", LongType, (fun _ _ -> 0L)))
+        implementation "T2" (Define.Field ("value", BooleanType, (fun _ _ -> false)))
+        implementation "T3" (Define.Field ("value", FloatType, (fun _ _ -> 0.0)))
+        implementation "T4" (Define.Field ("value", StringType, (fun _ _ -> "")))
+        implementation "T5" (Define.Field ("value", IDType, (fun _ _ -> "")))
+    ]
+    let queryType =
+        Define.Object<obj>("Query", [ Define.Field ("items", Nullable itemType, (fun _ _ -> Option<obj>.None)) ])
+    let config = { SchemaConfig.Default with Types = List.ofSeq (Seq.cast<NamedDef> types) }
+    getContextIn (Schema (queryType, config = config)) document
+
+let private differentReturnTypes (responseName : string) =
+    $"Field name or alias '%s{responseName}' appears two times, but they do not have the same return types in the scope of the parent type."
+
+[<Fact>]
+let ``Field merging rule counts the errors of all the response names against the error limit`` () =
+    // The six object types give each response name six types of fields, which makes five errors of their own, and the error
+    // limit is five: the first response name uses the whole of it, so the second one can report one error more at most,
+    // instead of the five errors that it would report alone
+    let limit = 5
+    let selectionsOf (responseName : string) =
+        String.Join (" ", Seq.init 6 (fun i -> $"... on T%i{i} {{ %s{responseName}: value }}"))
+    let first = selectionsOf "first"
+    let second = selectionsOf "second"
+    let context = getValueTypesContext $"fragment F on Item {{ %s{first} %s{second} }}"
+    let errors =
+        runIsolated (fun () -> validateFieldSelectionMergingWithin limit context |> errorMessages)
+    errors
+    |> equals [ yield! List.replicate limit (differentReturnTypes "first"); differentReturnTypes "second" ]
+
+[<Fact>]
+let ``Field merging of many fields with the same response name completes quickly`` () =
+    // Comparing every pair of these fields would take hundreds of millions of comparisons
+    let fields = String.Join (" ", Seq.replicate 24_000 "hello")
+    let actual = runIsolated (fun () -> validate $"{{ %s{fields} }}")
+    actual |> equals Success
+
+[<Fact>]
+let ``Field merging of many fields with the same response name under different types completes quickly`` () =
+    // The two object types select different fields under one response name, so the fields have to be told apart
+    // without comparing every pair of them
+    let dogs = String.replicate 6_000 " ... on Dog { x: nickname }"
+    let cats = String.replicate 6_000 " ... on Cat { x: name }"
+    let context = AstValidationTests.getContext $"fragment F on Pet {{%s{dogs}%s{cats} }}"
+    let actual = runIsolated (fun () -> validateFieldSelectionMerging context)
+    actual |> equals Success
+
+/// <summary>
+/// The context of the document in a schema whose field a returns the interface I1, implemented by the object types T0 to
+/// T(count - 1), whose field b returns the interface I2, implemented by the object types U0 to U(count - 1), which have
+/// the field x with the argument p.
+/// </summary>
+let private getTwoLevelContext (count : int) (document : string) =
+    let interfaceType (name : string) = Define.Interface<obj> (name, [ Define.Field ("id", StringType) ])
+    let firstInterface = interfaceType "I1"
+    let secondInterface = interfaceType "I2"
+    let implementation (name : string) (interfaceType : InterfaceDef<obj>) (field : FieldDef<obj>) =
+        Define.Object<obj>(
+            name,
+            [ Define.Field ("id", StringType, (fun _ _ -> "")); field ],
+            interfaces = [ interfaceType ],
+            isTypeOf = (fun _ -> false)
+        )
+    let firstLevel = [
+        for i in 0 .. count - 1 ->
+            implementation $"T%i{i}" firstInterface (Define.Field ("b", Nullable secondInterface, (fun _ _ -> Option<obj>.None)))
+    ]
+    let secondLevel = [
+        for i in 0 .. count - 1 ->
+            implementation $"U%i{i}" secondInterface (Define.Field ("x", IntType, [ Define.Input ("p", IntType) ], (fun _ _ -> 0)))
+    ]
+    let queryType =
+        Define.Object<obj>("Query", [ Define.Field ("a", Nullable firstInterface, (fun _ _ -> Option<obj>.None)) ])
+    let types = [ yield! Seq.cast<NamedDef> firstLevel; yield! Seq.cast<NamedDef> secondLevel ]
+    getContextIn (Schema (queryType, config = { SchemaConfig.Default with Types = types })) document
+
+[<Fact>]
+let ``Field merging of many fields with other arguments under different object types completes quickly`` () =
+    // The field a is selected twice, so that the fields it selects are compared. Under it, the field x is selected with
+    // an argument of its own under every pair of the object types of the two levels, and fields of different object types
+    // are never of the same object, so none of them conflicts with another. The document has as many of these fields as
+    // the limit of 25,000 selections allows, 12,100, and comparing each with every one before it takes tens of millions of
+    // comparisons: seconds in Release, and gigabytes in Debug
+    let count = 110
+    let selections = StringBuilder ()
+    for i in 0 .. count - 1 do
+        selections.Append $" ... on T%i{i} {{ b {{" |> ignore
+        for j in 0 .. count - 1 do
+            selections.Append $" ... on U%i{j} {{ x(p: %i{i * count + j}) }}" |> ignore
+        selections.Append " } }" |> ignore
+    let context = getTwoLevelContext count $"{{ a {{ id }} a {{%s{selections.ToString ()} }} }}"
+    let actual = runOnSmallStack quickTimeout (fun () -> validateFieldSelectionMerging context)
+    actual |> equals Success
+
+[<Fact>]
+let ``Field merging compares a field selected under an interface with the fields selected under its object types`` () =
+    // A field selected under the interface can be of an object of any of its object types, so it conflicts with the
+    // field that Dog selects and with the field that Cat selects, whichever of them comes first, whereas Dog and Cat
+    // never conflict with each other
+    let conflict = "Field name or alias 'r' is referring to fields 'name' and 'nickname', but they are different fields in the scope of the parent type."
+    let interfaceFirst =
+        AstValidationTests.getContext "fragment F on Pet { r: name ... on Dog { r: nickname } ... on Cat { r: nickname } }"
+        |> validateFieldSelectionMerging
+        |> errorMessages
+    interfaceFirst |> equals [ conflict; conflict ]
+    let interfaceLast =
+        AstValidationTests.getContext "fragment F on Pet { ... on Dog { r: nickname } ... on Cat { r: nickname } r: name }"
+        |> validateFieldSelectionMerging
+        |> errorMessages
+    interfaceLast
+    |> equals [ "Field name or alias 'r' is referring to fields 'nickname' and 'name', but they are different fields in the scope of the parent type." ]
+
+[<Fact>]
+let ``Field merging of many differing fields with the same response name stops after the error limit quickly`` () =
+    let fields = String.Join (" ", Seq.init 24_000 (fun i -> $"x: values(v: %i{i})"))
+    let context = getContext $"{{ %s{fields} }}"
+    let errors = runIsolated (fun () -> validateFieldSelectionMerging context |> errorMessages)
+    errors |> List.length |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
+
+[<Fact>]
+let ``Field merging rule reports a conflict between two fields once`` () =
+    // The children of the two fields are compared once from each of them, in the opposite order
+    let errors =
+        getContext "{ field { x: hello } field { x: field { a } } }"
+        |> validateFieldSelectionMerging
+        |> errorMessages
+    errors
+    |> equals [
+        differentReturnTypes "x"
+        "Field name or alias 'x' is referring to fields 'hello' and 'field', but they are different fields in the scope of the parent type."
+    ]
+
+[<Fact>]
+let ``Fragment spread rules look the fragments up by name`` () =
+    // Searching all fragment definitions for every spread is quadratic in the number of fragments
+    let document = StringBuilder ()
+    document.Append "{" |> ignore
+    for i in 0..39_999 do
+        document.Append $" ...F%i{i}" |> ignore
+    document.AppendLine " }" |> ignore
+    for i in 0..39_999 do
+        document.AppendLine $"fragment F%i{i} on Query {{ a }}"
+        |> ignore
+    let context = getContext (document.ToString ())
+    let struct (spreadTargets, labels) =
+        runIsolated (fun () -> struct (validateFragmentSpreadTargetDefined context, validateDeferStreamDirectiveLabels context))
+    spreadTargets |> equals Success
+    labels |> equals Success
+
+[<Fact>]
+let ``Rules that follow fragment spreads do not overflow the stack on a long fragment cycle`` () =
+    // The subscription root field rule and the unused variable rule follow every spread, those of fragments that form a
+    // cycle included, so they must not nest a call for every fragment of the cycle
+    let length = 24_000
+    let document = StringBuilder ()
+    document.AppendLine "subscription S($v: Int) { ...F0 }"
+    |> ignore
+    for i in 0 .. length - 1 do
+        let next = (i + 1) % length
+        let selections =
+            if i = length / 2 then
+                $"ping(v: $v) ...F%i{next}"
+            else
+                $"...F%i{next}"
+        document.AppendLine $"fragment F%i{i} on Subscription {{ %s{selections} }}"
+        |> ignore
+    let context = AstValidationTests.getContext (document.ToString ())
+    let struct (rootFields, variables) =
+        runIsolated (fun () -> struct (validateSubscriptionSingleRootField context, validateAllVariablesUsed context))
+    rootFields |> equals Success
+    variables |> equals Success
+
+[<Fact>]
+let ``Subscription root field rule counts the fields of fragments that form a cycle`` () =
+    let actual =
+        AstValidationTests.getContext "subscription S { ...F } fragment F on Subscription { a: ping b: ping ...F }"
+        |> validateSubscriptionSingleRootField
+    actual
+    |> errorMessages
+    |> equals [ "Subscription operations should have only one root field. Operation 'S' has 2 fields (b, a)." ]
+
+[<Fact>]
+let ``Input value rule checks the values of a fragment once for all the operations spreading it`` () =
+    let items = String.Join (", ", Seq.init 4_000 string)
+    let document = StringBuilder ()
+    for i in 0..11_999 do
+        document.AppendLine $"query Q%i{i}($v: Int) {{ ...B }}"
+        |> ignore
+    document.AppendLine $"fragment B on Query {{ values(list: [%s{items}], v: $v) }}"
+    |> ignore
+    let ast = Parser.parse (document.ToString ())
+    let actual = runIsolated (fun () -> validateDocument introspectionSchema ast)
+    actual |> equals Success
+
+[<Fact>]
+let ``Input value rule checks the default value of each variable used in a value once`` () =
+    // Searching the variable definitions for every use of a variable is quadratic in the number of variables
+    let definitions = String.Join (" ", Seq.init 40_000 (fun i -> $"$v%i{i}: Int = 1"))
+    let usages = String.Join (", ", Seq.init 40_000 (fun i -> $"$v%i{i}"))
+    let ast = Parser.parse $"query Q(%s{definitions}) {{ values(list: [%s{usages}]) }}"
+    let actual = runIsolated (fun () -> validateDocument introspectionSchema ast)
+    actual |> equals Success
+
+[<Fact>]
+let ``Input value rule checks a variable used many times in a value once for each operation`` () =
+    // A variable is listed once however often a value uses it: listing every use makes each operation that spreads the
+    // fragment check the same default value once for every use
+    let usages = String.Join (", ", Seq.replicate 2_000 "$v")
+    let document = StringBuilder ()
+    for i in 0..1_999 do
+        document.AppendLine $"query Q%i{i}($v: Int = 1) {{ ...B }}" |> ignore
+    document.AppendLine $"fragment B on Query {{ values(list: [%s{usages}]) }}"
+    |> ignore
+    let context = getContext (document.ToString ())
+    let struct (actual, allocated) = runIsolated (fun () -> allocatedBy (fun () -> validateInputValues context))
+    actual |> equals Success
+    Assert.InRange (allocated, 0L, allocationBudget)
+
+[<Fact>]
+let ``Input value rule checks only the variables an operation defines against the variables of a value`` () =
+    // Every operation defines one variable, and the fragment it spreads uses a hundred and fifty thousand: looking each of
+    // them up among the variables of the operation takes time proportional to their number for every operation
+    let usages = String.Join (", ", Seq.init 150_000 (fun i -> $"$v%i{i}"))
+    let document = StringBuilder ()
+    for i in 0..9_999 do
+        document.AppendLine $"query Q%i{i}($v0: Int = 1) {{ ...B }}" |> ignore
+    document.AppendLine $"fragment B on Query {{ values(list: [%s{usages}]) }}"
+    |> ignore
+    let context = getContext (document.ToString ())
+    let actual = runIsolated (fun () -> validateInputValues context)
+    actual |> equals Success
+
+[<Fact>]
+let ``Input value rule looks the fields of an input object up by name`` () =
+    // The object gives every field of its type, so searching all the fields of the type for each of them takes time
+    // quadratic in their number
+    let count = 80_000
+    let inputType =
+        Define.InputObject<obj> ("Big", [ for i in 0 .. count - 1 -> Define.Input ($"f%i{i}", Nullable IntType) ])
+    let queryType =
+        Define.Object<obj>("Query", [ Define.Field ("one", StringType, [ Define.Input ("arg", inputType) ], (fun _ _ -> "")) ])
+    let fields = String.Join (", ", Seq.init count (fun i -> $"f%i{i}: 1"))
+    let context = getContextIn (Schema queryType) $"{{ one(arg: {{ %s{fields} }}) }}"
+    let actual = runIsolated (fun () -> validateInputValues context)
+    actual |> equals Success
+
+[<Fact>]
+let ``Input value rule stops after the error limit`` () =
+    // Every operation spreading the fragment would report each invalid value of it again, and the invalid values of a
+    // list are the errors of one argument
+    let strings = String.Join (", ", Seq.init 2_000 (fun i -> $"\"s%i{i}\""))
+    let document = StringBuilder ()
+    for i in 0..1_999 do
+        document.AppendLine $"query Q%i{i} {{ ...B }}" |> ignore
+    document.AppendLine $"fragment B on Query {{ values(list: [%s{strings}]) }}"
+    |> ignore
+    let context = getContext (document.ToString ())
+    let errors =
+        runIsolated (fun () ->
+            use _ = ErrorLimit.within DocumentLimitsDefaults.MaxValidationErrors
+            validateInputValues context |> errorMessages)
+    // The fragment is checked first, and the invalid values of it are cut off at the limit, so no operation spreading it
+    // is checked
+    errors
+    |> List.length
+    |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
+
+[<Fact>]
+let ``Input value rule stops after the error limit in a value using an invalid default value many times`` () =
+    // Every use of the variable in the list is an error of its own
+    let usages = String.Join (", ", Seq.replicate 2_000 "$v")
+    let context = getContext $"query Q($v: Int = \"s\") {{ values(list: [%s{usages}]) }}"
+    let errors =
+        runIsolated (fun () ->
+            use _ = ErrorLimit.within DocumentLimitsDefaults.MaxValidationErrors
+            validateInputValues context |> errorMessages)
+    errors
+    |> List.length
+    |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
+
+/// The input object that the lists of the queries of the tests below are made of: walking a value of it takes memory, so
+/// that walking a list of them again and again is told from walking it once by the memory it takes
+let private itemType =
+    Define.InputObject<obj> ("Item", [ for name in [ "a"; "b"; "c"; "d"; "e" ] -> Define.Input (name, Nullable IntType) ])
+
+/// A query with a field that takes a list of items, and a field that takes a hundred and fifty of them
+let private itemSchema =
+    let items (name : string) = Define.Input (name, Nullable (ListOf (Nullable itemType)))
+    Schema (
+        Define.Object<obj>(
+            "Query",
+            [
+                Define.Field ("one", StringType, [ items "items" ], (fun _ _ -> ""))
+                Define.Field ("many", StringType, [ for i in 0..149 -> items $"items%i{i}" ], (fun _ _ -> ""))
+            ]
+        )
+    )
+
+/// The text of the given number of valid items of a list
+let private validItems (count : int) = String.Join (", ", Seq.replicate count "{ a: 1, b: 2, c: 3, d: 4, e: 5 }")
+
+let private cannotCoerce (name : string) =
+    $"Argument field or value named '%s{name}' can not be coerced. It does not match a valid literal representation for the type."
+
+let private nullForNonNull (name : string) =
+    $"Argument '%s{name}' value can not be coerced. It's type is non-nullable but the argument has a null value."
+
+let private missingField (name : string) (typeName : string) (field : string) =
+    $"Can not coerce argument '%s{name}'. Argument definition '%s{typeName}' have a required field '%s{field}', but that field does not exist in the literal value for the argument."
+
+let private unknownField (name : string) (field : string) =
+    $"Can not coerce argument '%s{name}'. The field '%s{field}' is not a valid field in the argument definition."
+
+/// The path of an error as the names of its segments
+let private errorPath (error : GQLProblemDetails) =
+    match error.Path with
+    | Include path -> path |> List.map string
+    | Skip -> []
+
+let private errorsOf (result : ValidationResult<GQLProblemDetails>) =
+    match result with
+    | ValidationError errors -> errors
+    | Success ->
+        fail "Expected validation errors, but the document is valid."
+        []
+
+[<Fact>]
+let ``Input value rule finds what is wrong with a value of a fragment once for all the operations spreading it`` () =
+    // Each operation spreading the fragment reports the invalid item at the end of the list again, up to the error limit,
+    // and finding it takes walking all the valid items before it
+    let document = StringBuilder ()
+    for i in 0..299 do
+        document.AppendLine $"query Q%i{i} {{ ...B }}" |> ignore
+    document.AppendLine $"fragment B on Query {{ one(items: [%s{validItems 3_000}, \"s\"]) }}"
+    |> ignore
+    let context = getContextIn itemSchema (document.ToString ())
+    let struct (result, allocated) =
+        runIsolated (fun () ->
+            use _ = ErrorLimit.within DocumentLimitsDefaults.MaxValidationErrors
+            allocatedBy (fun () -> validateInputValues context))
+    let errors = errorsOf result
+    errors
+    |> List.map _.Message
+    |> equals (List.replicate (DocumentLimitsDefaults.MaxValidationErrors + 1) (cannotCoerce "items"))
+    // Each is reported at the selection that uses the value: the fragment first, then the operations in order
+    errors
+    |> List.take 3
+    |> List.map errorPath
+    |> equals [ [ "B"; "one" ]; [ "Q0"; "one" ]; [ "Q1"; "one" ] ]
+    Assert.InRange (allocated, 0L, allocationBudget)
+
+[<Fact>]
+let ``Input value rule finds what is wrong with a default value once however many arguments use it`` () =
+    // The errors of the default value name the argument that uses the variable, but what is wrong with the value does not
+    // depend on the argument: walking it again for each argument, up to the error limit, takes time and memory for each
+    let uses = String.Join (", ", Seq.init 150 (fun i -> $"items%i{i}: $v"))
+    let context = getContextIn itemSchema $"query Q($v: [Item] = [%s{validItems 3_000}, \"s\"]) {{ many(%s{uses}) }}"
+    let struct (result, allocated) =
+        runIsolated (fun () ->
+            use _ = ErrorLimit.within DocumentLimitsDefaults.MaxValidationErrors
+            allocatedBy (fun () -> validateInputValues context))
+    result
+    |> errorsOf
+    |> List.map _.Message
+    |> equals [ for i in 0 .. DocumentLimitsDefaults.MaxValidationErrors -> cannotCoerce $"items%i{i}" ]
+    Assert.InRange (allocated, 0L, allocationBudget)
+
+[<Fact>]
+let ``Input value rule does not go through the variables of an invalid value for every operation reporting it`` () =
+    // The fragment uses a hundred thousand variables and one invalid item, and each operation defines only the first
+    // variable: reporting the invalid item for each of them must not go through all the variables again
+    let usages = String.Join (", ", Seq.init 100_000 (fun i -> $"$v%i{i}"))
+    let document = StringBuilder ()
+    for i in 0..299 do
+        document.AppendLine $"query Q%i{i}($v0: Int = 1) {{ ...B }}" |> ignore
+    document.AppendLine $"fragment B on Query {{ values(list: [\"s\", %s{usages}]) }}"
+    |> ignore
+    let context = getContext (document.ToString ())
+    let struct (result, allocated) =
+        runIsolated (fun () ->
+            use _ = ErrorLimit.within DocumentLimitsDefaults.MaxValidationErrors
+            allocatedBy (fun () -> validateInputValues context))
+    result
+    |> errorsOf
+    |> List.map _.Message
+    |> equals (List.replicate (DocumentLimitsDefaults.MaxValidationErrors + 1) (cannotCoerce "list"))
+    Assert.InRange (allocated, 0L, allocationBudget)
+
+[<Fact>]
+let ``Input value rule does not go through the variables of a value for every operation defining one with an invalid default value`` () =
+    // The value is right, and each operation defines the first of the hundred thousand variables that it uses with a default
+    // value that is not: the use of that variable is found without going through the others for each of the operations
+    let usages = String.Join (", ", Seq.init 100_000 (fun i -> $"$v%i{i}"))
+    let document = StringBuilder ()
+    for i in 0..299 do
+        document.AppendLine $"query Q%i{i}($v0: Int = \"s\") {{ ...B }}" |> ignore
+    document.AppendLine $"fragment B on Query {{ values(list: [%s{usages}]) }}"
+    |> ignore
+    let context = getContext (document.ToString ())
+    let struct (result, allocated) =
+        runIsolated (fun () ->
+            use _ = ErrorLimit.within DocumentLimitsDefaults.MaxValidationErrors
+            allocatedBy (fun () -> validateInputValues context))
+    let errors = errorsOf result
+    errors
+    |> List.map _.Message
+    |> equals (List.replicate (DocumentLimitsDefaults.MaxValidationErrors + 1) (cannotCoerce "list"))
+    // The fragment has no variables, so only the operations report the default value, each in order
+    errors
+    |> List.take 2
+    |> List.map errorPath
+    |> equals [ [ "Q0"; "values" ]; [ "Q1"; "values" ] ]
+    Assert.InRange (allocated, 0L, allocationBudget)
+
+/// A query with a field whose arguments are an input object with required and optional fields, a list of them, and a
+/// number that must be given
+let private shapeSchema =
+    let point =
+        Define.InputObject<obj> (
+            "Point",
+            [
+                Define.Input ("x", IntType)
+                Define.Input ("y", IntType)
+                Define.Input ("label", Nullable StringType)
+            ]
+        )
+    Schema (
+        Define.Object<obj>(
+            "Query",
+            [
+                Define.Field (
+                    "shape",
+                    StringType,
+                    [
+                        Define.Input ("point", Nullable point)
+                        Define.Input ("points", Nullable (ListOf point))
+                        Define.Input ("id", IntType)
+                    ],
+                    (fun _ _ -> "")
+                )
+            ]
+        )
+    )
+
+/// The fragment is wrong in every way a value can be, and uses variables whose default values are wrong in the operations
+/// in other ways
+let private wrongValueDocument =
+    """fragment F on Query {
+  shape(point: { x: $x, label: 1, extra: 2 }, points: [{ x: 1, y: $y }, $p, null, "s", $p], id: null)
+}
+query Q1($x: Int = "bad", $y: Int = 1.5, $p: Point = { x: "no" }) { ...F }
+query Q2($x: Int = 1, $p: Point = { x: 1, y: 2 }) { ...F }
+query Q3 { ...F }
+query Q4($x: Nope = 1, $y: Int = 1) { ...F }"""
+
+[<Fact>]
+let ``Input value rule reports every error of a value in order for each operation spreading it`` () =
+    // The errors of each use are reported at the path of the operation that spreads the fragment, in the order of the
+    // value, and the errors of a default value are reported where the variable is used
+    let context = getContextIn shapeSchema wrongValueDocument
+    // What is wrong with the value, apart from the variables in it
+    let wrongValue = [
+        missingField "point" "Point" "y"
+        unknownField "point" "extra"
+        cannotCoerce "label"
+    ]
+    let wrongItems = [ nullForNonNull "points"; cannotCoerce "points"; nullForNonNull "id" ]
+    let expected = [
+        // The fragment is checked without the variables of an operation
+        yield! [ for message in wrongValue -> "F>shape", message ]
+        yield! [ for message in wrongItems -> "F>shape", message ]
+        // The default values of all the variables are wrong: the first is used in an input object, the second in an item
+        // of a list, and the third twice in the list, where it is an input object whose default value lacks a field
+        yield! [ for message in wrongValue -> "Q1>shape", message ]
+        yield! [
+            "Q1>shape", cannotCoerce "x"
+            "Q1>shape", cannotCoerce "y"
+            "Q1>shape", missingField "points" "Point" "y"
+            "Q1>shape", cannotCoerce "x"
+            "Q1>shape", nullForNonNull "points"
+            "Q1>shape", cannotCoerce "points"
+            "Q1>shape", missingField "points" "Point" "y"
+            "Q1>shape", cannotCoerce "x"
+            "Q1>shape", nullForNonNull "id"
+        ]
+        // The default values of the variables defined are right
+        yield! [ for message in wrongValue -> "Q2>shape", message ]
+        yield! [ for message in wrongItems -> "Q2>shape", message ]
+        // There are no variables
+        yield! [ for message in wrongValue -> "Q3>shape", message ]
+        yield! [ for message in wrongItems -> "Q3>shape", message ]
+        // The type of a variable that is not an input type, which no default value can match
+        yield! [ for message in wrongValue -> "Q4>shape", message ]
+        yield! [
+            "Q4>shape", cannotCoerce "x"
+            "Q4>shape", nullForNonNull "points"
+            "Q4>shape", cannotCoerce "points"
+            "Q4>shape", nullForNonNull "id"
+        ]
+    ]
+    let errors = runIsolated (fun () -> validateInputValues context |> errorsOf)
+    errors
+    |> List.map (fun error -> String.Join (">", errorPath error), error.Message)
+    |> equals expected
+
+[<Fact>]
+let ``Input value rule reports the same first errors of a value in order whatever the error limit is`` () =
+    // Whichever error the limit stops at, the errors up to it are those that are reported without a limit, which keeps the
+    // positions of the uses of the variables and of the errors of the values merged in order
+    let context = getContextIn shapeSchema wrongValueDocument
+    let reported () =
+        validateInputValues context
+        |> errorsOf
+        |> List.map (fun error -> errorPath error, error.Message)
+    let allErrors = runIsolated reported
+    Assert.NotEmpty allErrors
+    for limit in 0 .. allErrors.Length do
+        let limited =
+            runIsolated (fun () ->
+                use _ = ErrorLimit.within limit
+                reported ())
+        // One error beyond the limit is enough to know that validation reports too many
+        equals (limit, List.truncate (limit + 1) allErrors) (limit, List.truncate (limit + 1) limited)
+
+/// The errors, up to the error limit, of a query whose variable $p has a default value with three errors, each of which
+/// every use of the variable reports for the argument that uses it
+let private reportedWithDefaultValueErrors (limit : int) (selection : string) =
+    let context = getContextIn shapeSchema $"query Q($p: Point = {{ extra: 1 }}) {{ %s{selection} }}"
+    runIsolated (fun () ->
+        use _ = ErrorLimit.within limit
+        validateInputValues context |> errorsOf)
+
+[<Fact>]
+let ``Input value rule stops at the error limit within the errors of the second use of a default value`` () =
+    let limit = 3
+    let errors = reportedWithDefaultValueErrors limit "shape(points: [$p, $p], id: 1)"
+    // The first use of the variable reports its three errors, and the second one the error beyond the limit, not all three
+    errors
+    |> List.map _.Message
+    |> equals [
+        missingField "points" "Point" "x"
+        missingField "points" "Point" "y"
+        unknownField "points" "extra"
+        missingField "points" "Point" "x"
+    ]
+    errors
+    |> List.map errorPath
+    |> equals (List.replicate (limit + 1) [ "Q"; "shape" ])
+
+[<Fact>]
+let ``Input value rule stops at the error limit within the errors of a use of a default value that follows other errors`` () =
+    let limit = 3
+    let errors = reportedWithDefaultValueErrors limit "shape(points: [1, 2, $p], id: 1)"
+    // The two items that are not input objects are errors, so the use of the variable reports two of its three errors
+    errors
+    |> List.map _.Message
+    |> equals [
+        cannotCoerce "points"
+        cannotCoerce "points"
+        missingField "points" "Point" "x"
+        missingField "points" "Point" "y"
+    ]
+    errors
+    |> List.map errorPath
+    |> equals (List.replicate (limit + 1) [ "Q"; "shape" ])
+
+[<Fact>]
+let ``Unused variable rule does not follow the fragments of an operation without variables`` () =
+    // There is nothing to report, so collecting the variables the fragment uses for each of the operations takes
+    // millions of steps for no reason
+    let usages = String.Join (", ", Seq.init 10_000 (fun i -> $"$v%i{i}"))
+    let document = StringBuilder ()
+    for i in 0..2_999 do
+        document.AppendLine $"query Q%i{i} {{ ...B }}" |> ignore
+    document.AppendLine $"fragment B on Query {{ values(list: [%s{usages}]) }}"
+    |> ignore
+    let context = getContext (document.ToString ())
+    let struct (actual, allocated) = runIsolated (fun () -> allocatedBy (fun () -> validateAllVariablesUsed context))
+    actual |> equals Success
+    Assert.InRange (allocated, 0L, allocationBudget)
+
+[<Fact>]
+let ``Unused variable rule asks a fragment only about the variables not found yet`` () =
+    // Each operation defines one variable, which only the fragment can use, and the fragment uses thousands of variables
+    let usages = String.Join (", ", Seq.init 10_000 (fun i -> $"$v%i{i}"))
+    let document = StringBuilder ()
+    for i in 0..2_999 do
+        document.AppendLine $"query Q%i{i}($v0: Int) {{ ...B }}" |> ignore
+    document.AppendLine "query Unused($unused: Int) { ...B }" |> ignore
+    document.AppendLine $"fragment B on Query {{ values(list: [%s{usages}]) }}"
+    |> ignore
+    let context = getContext (document.ToString ())
+    let struct (actual, allocated) = runIsolated (fun () -> allocatedBy (fun () -> validateAllVariablesUsed context))
+    actual
+    |> errorMessages
+    |> equals [ "A variable '$unused' is not used in operation 'Unused'. Every variable must be used." ]
+    Assert.InRange (allocated, 0L, allocationBudget)
+
+[<Fact>]
+let ``Variables whose default value uses a variable are reported instead of followed`` () =
+    // The input value rule followed the default value of a variable used in an argument, and so a variable used in a
+    // default value, forever: both when the default value can be coerced and when it cannot
+    let coercible =
+        runIsolated (fun () -> validate "query Q($a: Int = $a, $b: [Int] = [1, $a]) { values(v: $a) other: values(list: $b) }")
+    coercible
+    |> errorMessages
+    |> equals [
+        "The default value of variable '$a' in operation 'Q' uses a variable. Default values must be constants."
+        "The default value of variable '$b' in operation 'Q' uses a variable. Default values must be constants."
+    ]
+    let invalid = runIsolated (fun () -> validate "query Q($b: [Int] = [\"s\", $b]) { values(list: $b) }")
+    invalid
+    |> errorMessages
+    |> equals [
+        "Argument field or value named 'list' can not be coerced. It does not match a valid literal representation for the type."
+        "The default value of variable '$b' in operation 'Q' uses a variable. Default values must be constants."
+    ]
+
+[<Fact>]
+let ``Field merging allows one alias for different composite types of one shape under different object types`` () =
+    // Fields of different object types are never of the same object, so only the wrappers and the leaves of what they
+    // select have to match, not the names of the composite types
+    let childType (name : string) (valueType : ScalarDefinition<'Value, 'Value>) (value : 'Value) =
+        Define.Object<obj>(name, [ Define.Field ("value", valueType, (fun _ _ -> value)) ])
+    let itemType = Define.Interface<obj> ("Item", [ Define.Field ("id", StringType) ])
+    let implementation (name : string) (child : ObjectDef<obj>) =
+        Define.Object<obj>(
+            name,
+            [ Define.Field ("id", StringType, (fun _ _ -> "")); Define.Field ("child", child, (fun _ _ -> obj ())) ],
+            interfaces = [ itemType ],
+            isTypeOf = (fun _ -> false)
+        )
+    let types = [
+        implementation "T0" (childType "C0" StringType "")
+        implementation "T1" (childType "C1" StringType "")
+        implementation "T2" (childType "C2" IntType 0)
+    ]
+    let queryType =
+        Define.Object<obj>("Query", [ Define.Field ("items", Nullable itemType, (fun _ _ -> Option<obj>.None)) ])
+    let schema = Schema (queryType, config = { SchemaConfig.Default with Types = List.ofSeq (Seq.cast<NamedDef> types) })
+    let errorsOfSelecting (selections : string) =
+        // The rule goes into the selection set of a field only when the field is selected more than once
+        getContextIn schema $"{{ items {{ %s{selections} }} items {{ id }} }}"
+        |> validateFieldSelectionMerging
+    errorsOfSelecting "... on T0 { child { value } } ... on T1 { child { value } } ... on T0 { child { value } }"
+    |> equals Success
+    errorsOfSelecting "... on T0 { child { value } } ... on T2 { child { value } }"
+    |> errorMessages
+    |> equals [ differentReturnTypes "value" ]
+
+[<Fact>]
+let ``Collectors called by a collector share what is left of the error limit`` () =
+    use _ = ErrorLimit.within 3
+    let called = ref 0
+    let result =
+        [ 2; 10; 10 ]
+        |> ValidationResult.collect (fun count ->
+            [ 1..count ]
+            |> ValidationResult.collect (fun i ->
+                called.Value <- called.Value + 1
+                AstError.AsResult $"error %i{i}"))
+    result
+    |> errorMessages
+    |> equals [ "error 1"; "error 2"; "error 1"; "error 2" ]
+    // The first collector of the items leaves one error up to the limit, so the second one stops at the one beyond it
+    called.Value |> equals 4
+    ErrorLimit.current () |> equals 3
+
+[<Fact>]
+let ``Input value rule finds one error more only after a field that uses up the error limit`` () =
+    let limit = DocumentLimitsDefaults.MaxValidationErrors
+    let usages = String.Join (", ", Seq.replicate limit "$v")
+    let context =
+        getContext $"query Q($v: Int = \"s\") {{ a: values(list: [%s{usages}]) b: values(list: [%s{usages}]) }}"
+    let errors =
+        runIsolated (fun () ->
+            use _ = ErrorLimit.within limit
+            validateInputValues context |> errorMessages)
+    errors |> List.length |> equals (limit + 1)
+
+[<Fact>]
+let ``Input value rule takes the default value of the first definition of a variable`` () =
+    validateInputValues (getContext "query Q($v: Int, $v: Int = \"s\") { values(v: $v) }")
+    |> equals Success

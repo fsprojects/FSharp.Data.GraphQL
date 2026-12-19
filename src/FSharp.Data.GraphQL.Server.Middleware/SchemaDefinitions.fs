@@ -160,6 +160,8 @@ let rec private coerceObjectListFilterInput (variables : Variables) inputValue :
         | NullValue -> ValueNone |> Ok
         | VariableName variableName ->
             match variables.TryGetValue variableName with
+            // A nullable variable that the request omits or sets to null holds null, which is no filter
+            | true, null -> ValueNone |> Ok
             | true, (:? ObjectListFilter as filter) -> ValueSome filter |> Ok
             | true, value ->
                 System.Diagnostics.Debug.Fail "We expect the root value is parsed into ObjectListFilter"
