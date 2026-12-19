@@ -1564,6 +1564,7 @@ fragment Conversion on Mutation {
             "Directive 'defer' cannot be applied to a fragment selecting root fields of the mutation type 'Mutation'."
     match validateWholeDocument query with
     | ValidationError errors ->
+        // TODO: Compare without materialization when migrated to MStest
         let deferErrors = errors |> List.filter ((=) expected)
         // Both the inline fragment and the fragment spread are rejected
         Assert.Equal (2, deferErrors.Length)

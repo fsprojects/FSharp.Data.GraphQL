@@ -1640,26 +1640,26 @@ module Ast =
         (fragmentDefinitions : FragmentDefinition list)
         (visitedFragments : string list)
         (selectionSet : Selection list)
-        : (FieldPath * Directive) list =
+        : seq<struct (FieldPath * Directive)> =
         let usagesOf (directives : Directive list) (path : FieldPath) =
             directives
-            |> List.filter isIncrementalDirective
-            |> List.map (fun directive -> path, directive)
+            |> Seq.filter isIncrementalDirective
+            |> Seq.map (fun directive -> struct (path, directive))
         selectionSet
-        |> List.collect (function
+        |> Seq.collect (function
             | Field field -> usagesOf field.Directives [ box field.AliasOrName ]
             | InlineFragment fragment ->
-                [
+                seq {
                     yield! usagesOf fragment.Directives []
                     yield! rootIncrementalDirectiveUsages fragmentDefinitions visitedFragments fragment.SelectionSet
-                ]
+                }
             | FragmentSpread spread when not (visitedFragments |> List.contains spread.Name) ->
                 match fragmentDefinitions |> List.tryFind (fun fragment -> fragment.Name = ValueSome spread.Name) with
                 | Some fragment ->
-                    [
+                    seq {
                         yield! usagesOf spread.Directives []
                         yield! rootIncrementalDirectiveUsages fragmentDefinitions (spread.Name :: visitedFragments) fragment.SelectionSet
-                    ]
+                    }
                 | None -> usagesOf spread.Directives []
             | FragmentSpread spread -> usagesOf spread.Directives [])
 
@@ -1719,8 +1719,8 @@ module Ast =
         |> ValidationResult.collect (function
             | OperationDefinition def when def.OperationType = Mutation ->
                 rootIncrementalDirectiveUsages fragmentDefinitions [] def.SelectionSet
-                |> List.filter (fun (_, directive) -> not (isDisabledIncrementalDirective directive))
-                |> ValidationResult.collect (fun (path, directive) ->
+                |> Seq.filter (fun struct (_, directive) -> not (isDisabledIncrementalDirective directive))
+                |> ValidationResult.collect (fun struct (path, directive) ->
                     match path with
                     // Only a fragment at the root has no path of its own
                     | [] ->

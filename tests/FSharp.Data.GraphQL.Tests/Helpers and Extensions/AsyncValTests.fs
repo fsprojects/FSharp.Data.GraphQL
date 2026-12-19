@@ -124,6 +124,7 @@ let ``AsyncVal sequential collection collects all exceptions into AggregareExcep
 
 [<Fact>]
 let ``AsyncVal lazy sequential collection maps each item only after the previous one has completed`` () : Task = task {
+    // Arrange: the second item completes only when the test lets it
     let mapped = ResizeArray<int> ()
     let gate = TaskCompletionSource<int> (TaskCreationOptions.RunContinuationsAsynchronously)
     let mapping item =
@@ -131,20 +132,28 @@ let ``AsyncVal lazy sequential collection maps each item only after the previous
         match item with
         | 2 -> AsyncVal.ofAsync (Async.AwaitTask gate.Task)
         | _ -> AsyncVal.wrap item
+
+    // Act: collect up to the pending item
     let collected = [| 1; 2; 3; 4 |] |> AsyncVal.collectSequentialWith mapping
     Assert.True (AsyncVal.isAsync collected, $"Expected the collection to become asynchronous at the asynchronous item, but got %O{collected}")
     let result = collected |> AsyncVal.toTask
-    Assert.Equal<int list> ([ 1; 2 ], mapped |> Seq.toList)
+
+    // Assert: the items after the pending one are not mapped yet
+    Assert.Equal<int> ([| 1; 2 |], mapped)
+
+    // Act: complete the pending item
     gate.SetResult 2
     let! values = result
-    Assert.Equal<int[]> ([| 1; 2; 3; 4 |], values)
-    Assert.Equal<int list> ([ 1; 2; 3; 4 ], mapped |> Seq.toList)
+
+    // Assert: every item is mapped and collected in order
+    Assert.Equal<int> ([| 1; 2; 3; 4 |], values)
+    Assert.Equal<int> ([| 1; 2; 3; 4 |], mapped)
 }
 
 [<Fact>]
 let ``AsyncVal lazy sequential collection stays immediate when every item is`` () =
     match [| 1; 2; 3 |] |> AsyncVal.collectSequentialWith AsyncVal.wrap with
-    | Value values -> Assert.Equal<int[]> ([| 1; 2; 3 |], values)
+    | Value values -> Assert.Equal<int> ([| 1; 2; 3 |], values)
     | collected -> fail $"Expected an immediate value, but got %O{collected}"
 
 [<Fact>]
@@ -159,7 +168,7 @@ let ``AsyncVal lazy sequential collection does not map the items after an immedi
     match [| 1; 2; 3 |] |> AsyncVal.collectSequentialWith mapping with
     | Failure failure -> Assert.Same (error, failure)
     | collected -> fail $"Expected the failure of the second item, but got %O{collected}"
-    Assert.Equal<int list> ([ 1; 2 ], mapped |> Seq.toList)
+    Assert.Equal<int> ([| 1; 2 |], mapped)
 
 [<Fact>]
 let ``AsyncVal lazy sequential collection does not map the items after an asynchronous failure`` () : Task = task {
@@ -172,7 +181,7 @@ let ``AsyncVal lazy sequential collection does not map the items after an asynch
         | _ -> AsyncVal.ofAsync (async { return item })
     let! ex = throwsAsyncVal<Exception> ([| 1; 2; 3 |] |> AsyncVal.collectSequentialWith mapping |> AsyncVal.map ignore)
     Assert.Same (error, ex)
-    Assert.Equal<int list> ([ 1; 2 ], mapped |> Seq.toList)
+    Assert.Equal<int> ([| 1; 2 |], mapped)
 }
 
 [<Fact>]

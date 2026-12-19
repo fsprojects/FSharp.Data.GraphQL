@@ -5,6 +5,7 @@ module FSharp.Data.GraphQL.Tests.MutationTests
 
 open System
 open System.Collections.Concurrent
+open System.Collections.Generic
 open System.Threading.Tasks
 open Xunit
 open FSharp.Data.GraphQL
@@ -64,7 +65,7 @@ let ``Execute handles mutation execution ordering: evaluates mutations serially`
       }
     }"""
 
-    let root = {NumberHolder = {Number = 6}}
+    let root = { NumberHolder = { Number = 6 } }
     let mutationResult = sync <| Executor(schema).AsyncExecute(parse query, getMockInputContext, root)
     let expected =
       NameValueLookup.ofList [
@@ -148,7 +149,7 @@ type ResolutionLog () =
         )
 
     /// The events recorded so far, in the order they happened.
-    member _.Events = events |> Seq.toList
+    member _.Events : IReadOnlyCollection<_> = events
 
     /// Records an event.
     member _.Record (event : string) = events.Enqueue event
@@ -258,12 +259,12 @@ let ``Execute resolves each mutation root field only after the previous one, nes
     let execution = Executor(resolutionOrderSchema).AsyncExecute (parse query, getMockInputContext, log) |> Async.StartImmediateAsTask
     // Released in the order a serial execution reaches them; a resolver the engine starts early is recorded before the
     // previous field finishes
-    for name in [ "first"; "third"; "fourth.details"; "fifth"; "fifth.details" ] do
+    for name in [| "first"; "third"; "fourth.details"; "fifth"; "fifth.details" |] do
         do! log.Release name
     let! result = execution
 
-    Assert.Equal<string list> (
-        [
+    Assert.Equal<string> (
+        [|
             "start first"; "finish first"
             "start second"; "finish second"
             "start third"; "finish third"
@@ -271,7 +272,7 @@ let ``Execute resolves each mutation root field only after the previous one, nes
             "start fourth.details"; "finish fourth.details"
             "start fifth"; "finish fifth"
             "start fifth.details"; "finish fifth.details"
-        ],
+        |],
         log.Events
     )
     let expected =
@@ -304,17 +305,17 @@ let ``Execute resolves mutation root fields with disabled defer directives seria
     }"""
     let log = ResolutionLog ()
     let execution = Executor(resolutionOrderSchema).AsyncExecute (parse query, getMockInputContext, log) |> Async.StartImmediateAsTask
-    for name in [ "first"; "second"; "third"; "fourth" ] do
+    for name in [| "first"; "second"; "third"; "fourth" |] do
         do! log.Release name
     let! result = execution
 
-    Assert.Equal<string list> (
-        [
+    Assert.Equal<string> (
+        [|
             "start first"; "finish first"
             "start second"; "finish second"
             "start third"; "finish third"
             "start fourth"; "finish fourth"
-        ],
+        |],
         log.Events
     )
     let expected =
@@ -343,7 +344,7 @@ let ``Execute reports a root resolver throwing before it returns its value as an
     let log = ResolutionLog ()
     let result = Executor(resolutionOrderSchema).AsyncExecute (parse query, getMockInputContext, log) |> sync
 
-    Assert.Equal<string list> ([ "start first"; "finish first"; "throw second"; "start third"; "finish third" ], log.Events)
+    Assert.Equal<string> ([| "start first"; "finish first"; "throw second"; "start third"; "finish third" |], log.Events)
     let expected = NameValueLookup.ofList [ "first", accountOf "first"; "second", null; "third", accountOf "third" ]
     ensureDirect result
     <| fun data errors ->
@@ -377,7 +378,7 @@ let ``Execute resolves query root fields concurrently`` () : Task = task {
     // Both start while neither has been released, which a serial execution never does
     do! log.WaitStarted "first"
     do! log.WaitStarted "second"
-    Assert.Equal<string list> ([ "start first"; "start second" ], log.Events |> List.sort)
+    Assert.Equal<string> ([| "start first"; "start second" |], Seq.sort log.Events)
     do! log.Release "first"
     do! log.Release "second"
     let! result = execution

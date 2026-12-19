@@ -392,15 +392,16 @@ let rec private rootFieldsOfFragment (info : ExecutionInfo) =
 let private mergeFieldResults (collected : ResolverResult<KeyValuePair<string, obj>>[]) : ResolverResult<KeyValuePair<string, obj>[]> =
     let data = Array.zeroCreate (collected.Length)
 
+    // TODO: Measure and consider improvement
     let merge r acc =
         match (r, acc) with
-        | Ok (field, d, e), Ok (i, deferred, errs) ->
+        | Ok (field, d, errsField), Ok (i, deferred, errsMerged) ->
             Array.set data i field
             // Folded from the last field back, so the current field comes before the ones already merged
-            Ok (i - 1, ValueOption.mergeWith (fun later current -> AnnouncedEvents.merge current later) deferred d, e @ errs)
-        | Error e, Ok (_, _, errs) -> Error (e @ errs)
-        | Ok (_, _, e), Error errs -> Error (e @ errs)
-        | Error e, Error errs -> Error (e @ errs)
+            Ok (i - 1, ValueOption.mergeWith (fun later current -> AnnouncedEvents.merge current later) deferred d, errsField @ errsMerged)
+        | Error errsField, Ok (_, _, errsMerged) -> Error (errsField @ errsMerged)
+        | Ok (_, _, errsField), Error errsMerged -> Error (errsField @ errsMerged)
+        | Error errsField, Error errsMerged -> Error (errsField @ errsMerged)
     Array.foldBack merge collected (Ok (data.Length - 1, ValueNone, []))
     |> ResolverResult.mapValue (fun _ -> data)
 
