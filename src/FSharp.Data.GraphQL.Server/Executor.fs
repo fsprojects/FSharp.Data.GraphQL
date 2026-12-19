@@ -99,10 +99,6 @@ type Executor<'Root>(schema: ISchema<'Root>, middlewares : IExecutorMiddleware s
         | Success -> ()
         | ValidationError errors -> raise (GQLMessageException (System.String.Join("\n", errors)))
 
-    // Read once, after the compile middlewares above have run: documents are validated against this instance, and the
-    // validation cache identifies the schema by it instead of hashing the whole introspected schema on every request
-    let introspectedSchema = schema.Introspected
-
     let eval (executionPlan: ExecutionPlan, data: 'Root voption, variables: ImmutableDictionary<string, JsonElement>, getInputContext : InputExecutionContextProvider): Async<GQLExecutionResult> =
         let documentId = executionPlan.DocumentId
         let prepareOutput res =
@@ -164,6 +160,9 @@ type Executor<'Root>(schema: ISchema<'Root>, middlewares : IExecutorMiddleware s
                         )]
                 do!
                     // The document itself is the key, not its documentId: that is a hash code, which another document can share
+                    // Read once for both the key and the validation: the cache identifies the schema by the instance
+                    // instead of hashing the whole of it, and a schema can replace the instance when it changes
+                    let introspectedSchema = schema.Introspected
                     let key = ValidationResultKey (introspectedSchema, ast)
                     let producer = fun () -> Validation.Ast.validateDocument introspectedSchema ast
                     validationCache.GetOrAdd producer key
@@ -244,9 +243,11 @@ type Executor<'Root>(schema: ISchema<'Root>, middlewares : IExecutorMiddleware s
     /// to construct execution plan, which then is cached and reused when needed.
     /// </summary>
     /// <remarks>
-    /// Key a cache of execution plans by the document itself, not by <see cref="ExecutionPlan.DocumentId"/> alone: that is
-    /// a hash code, which different documents can share, so a cache keyed by it could execute a document that was never
-    /// validated with the plan of another.
+    /// Key a cache of execution plans by the document itself together with the operation name and whatever else planning
+    /// depends on, such as the metadata that planning middlewares read, and execute a plan only with the executor that
+    /// made it. Never key it by <see cref="ExecutionPlan.DocumentId"/> alone: that is a hash code, which different
+    /// documents can share, so a cache keyed by it could execute a document that was never validated with the plan of
+    /// another.
     /// </remarks>
     /// <param name="ast">The parsed GraphQL query string.</param>
     /// <param name="operationName">The name of the operation that should be executed on the parsed document.</param>
@@ -262,9 +263,11 @@ type Executor<'Root>(schema: ISchema<'Root>, middlewares : IExecutorMiddleware s
     /// to construct execution plan, which then is cached and reused when needed.
     /// </summary>
     /// <remarks>
-    /// Key a cache of execution plans by the query string itself, not by <see cref="ExecutionPlan.DocumentId"/> alone: that
-    /// is a hash code, which different documents can share, so a cache keyed by it could execute a document that was never
-    /// validated with the plan of another.
+    /// Key a cache of execution plans by the query string itself together with the operation name and whatever else
+    /// planning depends on, such as the metadata that planning middlewares read, and execute a plan only with the executor
+    /// that made it. Never key it by <see cref="ExecutionPlan.DocumentId"/> alone: that is a hash code, which different
+    /// documents can share, so a cache keyed by it could execute a document that was never validated with the plan of
+    /// another.
     /// </remarks>
     /// <param name="queryOrMutation">The GraphQL query string.</param>
     /// <param name="operationName">The name of the operation that should be executed on the parsed document.</param>

@@ -24,12 +24,15 @@ module internal ProviderDesignTimeCache =
     // The keys are the static arguments of the providers of a project, which the developer writes, so the cache needs no size limit
     let private cache = new MemoryCache (MemoryCacheOptions ())
     let getOrAdd (key : ProviderKey) (defMaker : unit -> ProvidedTypeDefinition) =
-        cache.GetOrCreate (
-            key,
-            fun entry ->
-                entry.SlidingExpiration <- Nullable slidingExpiration
-                defMaker ()
-        )
+        // A memory cache may run the factory for each of concurrent requests and hand each its own type, while every
+        // use of the same static arguments has to get one provided type
+        lock cache (fun () ->
+            cache.GetOrCreate (
+                key,
+                fun entry ->
+                    entry.SlidingExpiration <- Nullable slidingExpiration
+                    defMaker ()
+            ))
 
 module internal QueryValidationDesignTimeCache =
     let cache : IValidationResultCache = upcast MemoryValidationResultCache()

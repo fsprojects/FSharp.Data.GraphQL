@@ -308,8 +308,8 @@ type IValidationResultCache =
 /// <para>
 /// The cache holds the documents of its keys, so every entry declares the estimated memory of its document in bytes
 /// (<see cref="ValidationResultKey.DocumentSize"/>) as its size. A cache created without an <see cref="IMemoryCache"/>
-/// owns one that limits the total of those sizes: an entry that does not fit is not cached, and the least recently used
-/// entries are evicted to make room for the next ones. This bounds the memory clients can make the cache hold by sending
+/// owns one that limits the total of those sizes: an entry that does not fit is not cached, which may start a background
+/// compaction that evicts the least recently used entries, without guaranteeing room for the next attempt. This bounds the memory clients can make the cache hold by sending
 /// distinct documents; the validation results are not counted.
 /// </para>
 /// <para>
@@ -317,13 +317,13 @@ type IValidationResultCache =
 /// <see cref="MemoryCacheOptions.SizeLimit"/> in bytes: without one it grows with every distinct document clients send.
 /// A memory cache with a size limit requires every entry to declare its size, and in the same unit, so pass one that
 /// holds validation results only, such as a keyed service, rather than the cache the rest of the application shares.
+/// Pass its size limit too, so that a document larger than the whole limit is not offered to it: a memory cache may
+/// compact, evicting other results, when an entry does not fit.
 /// </para>
 /// </remarks>
-type MemoryValidationResultCache private (cache : IMemoryCache, slidingExpiration : TimeSpan, ownSizeLimit : int64 voption) =
+type MemoryValidationResultCache private (cache : IMemoryCache, slidingExpiration : TimeSpan, sizeLimit : int64 voption) =
 
     static let createOwnCache (sizeLimit : int64) : IMemoryCache =
-        if sizeLimit <= 0L then
-            raise (ArgumentOutOfRangeException (nameof sizeLimit, sizeLimit, "The size limit must be positive."))
         // Evicting a tenth of the limit at a time, instead of the twentieth of the default, lets more additions pass
         // before the next compaction of a cache kept full by new documents
         new MemoryCache (MemoryCacheOptions (SizeLimit = Nullable sizeLimit, CompactionPercentage = 0.1))
@@ -334,26 +334,33 @@ type MemoryValidationResultCache private (cache : IMemoryCache, slidingExpiratio
         | _ -> ()
         if slidingExpiration <= TimeSpan.Zero then
             raise (ArgumentOutOfRangeException (nameof slidingExpiration, slidingExpiration, "The sliding expiration must be positive."))
+        match sizeLimit with
+        | ValueSome limit when limit <= 0L ->
+            raise (ArgumentOutOfRangeException (nameof sizeLimit, limit, "The size limit must be positive."))
+        | _ -> ()
 
     // The validations running now. A memory cache does not run the factory of a key once for concurrent requests, so the
     // requests for a key share its validation here, and only a finished result is put into the memory cache: a
     // validation in flight can neither expire nor be evicted, however long it takes and however full the cache is
     let flights = ConcurrentDictionary<ValidationResultKey, Lazy<ValidationResult<GQLProblemDetails>>> ()
 
+    // Lets tests know that a request holds the validation it is about to run or to wait for
+    let mutable flightJoined : unit -> unit = ignore
+
     let tryGet (key : obj) =
         match cache.TryGetValue key with
         | true, (:? ValidationResult<GQLProblemDetails> as result) -> ValueSome result
         | _ -> ValueNone
 
-    let fitsOwnCache (key : ValidationResultKey) =
-        match ownSizeLimit with
+    let fitsSizeLimit (key : ValidationResultKey) =
+        match sizeLimit with
         // A memory cache compacts itself whenever an entry does not fit, and a document larger than the whole limit
         // never fits, so it is not offered at all: it would evict the other documents on every request
-        | ValueSome sizeLimit -> key.DocumentSize <= sizeLimit
+        | ValueSome limit -> key.DocumentSize <= limit
         | ValueNone -> true
 
     let store (key : ValidationResultKey) (result : ValidationResult<GQLProblemDetails>) =
-        if fitsOwnCache key then
+        if fitsSizeLimit key then
             // The entry is added when it is disposed
             use entry = cache.CreateEntry (box key)
             entry.SlidingExpiration <- Nullable slidingExpiration
@@ -364,31 +371,36 @@ type MemoryValidationResultCache private (cache : IMemoryCache, slidingExpiratio
         let flight =
             Lazy<ValidationResult<GQLProblemDetails>> (
                 (fun () ->
-                    // A flight that finished after this request looked the key up, and before it started its own, has
-                    // stored the result already
-                    match tryGet (box key) with
-                    | ValueSome result -> result
-                    | ValueNone ->
-                        let result = producer ()
-                        store key result
-                        result),
+                    try
+                        // A flight that finished after this request looked the key up, and before it started its own,
+                        // has stored the result already
+                        match tryGet (box key) with
+                        | ValueSome result -> result
+                        | ValueNone ->
+                            let result = producer ()
+                            store key result
+                            result
+                    finally
+                        // The evaluation ends its flight, whichever request runs it, after the result is stored, so
+                        // that a request finding no flight finds the result instead. The flight of a validation that
+                        // threw ends too: the requests sharing it get its exception, and the next one validates again.
+                        // No flight can have replaced this one, as only this removes it
+                        flights.TryRemove key |> ignore),
                 LazyThreadSafetyMode.ExecutionAndPublication
             )
         let shared = flights.GetOrAdd (key, flight)
-        try
-            shared.Value
-        finally
-            // The request that started the flight ends it, after the result is stored, so that a request finding no
-            // flight finds the result instead. The flight of a validation that threw ends too: the requests sharing it
-            // get its exception, and the next one validates again
-            if obj.ReferenceEquals (shared, flight) then
-                flights.TryRemove key |> ignore
+        flightJoined ()
+        shared.Value
 
     /// The sliding expiration of a cache created without one: 30 seconds.
     static member DefaultSlidingExpiration = TimeSpan.FromSeconds 30.0
 
     /// The size limit of a cache created without arguments: 16 MiB of estimated memory, a few thousand typical documents.
     static member DefaultSizeLimit = 16L * 1024L * 1024L
+
+    /// Called by each request once it holds the validation it is about to run or to wait for
+    member internal _.FlightJoined
+        with set (value : unit -> unit) = flightJoined <- value
 
     /// <summary>
     /// Creates a cache that owns its memory cache, with the <see cref="MemoryValidationResultCache.DefaultSlidingExpiration"/>
@@ -413,6 +425,16 @@ type MemoryValidationResultCache private (cache : IMemoryCache, slidingExpiratio
     /// <param name="cache">The memory cache to hold the validation results in, which should have a size limit in bytes.</param>
     /// <param name="slidingExpiration">How long an entry stays cached after it was last used.</param>
     new (cache : IMemoryCache, slidingExpiration : TimeSpan) = MemoryValidationResultCache (cache, slidingExpiration, ValueNone)
+
+    /// <summary>
+    /// Creates a cache that holds its entries in the given memory cache, and does not offer it the documents that exceed
+    /// its size limit.
+    /// </summary>
+    /// <param name="cache">The memory cache to hold the validation results in.</param>
+    /// <param name="slidingExpiration">How long an entry stays cached after it was last used.</param>
+    /// <param name="sizeLimit">The size limit of <paramref name="cache"/>, in bytes of estimated memory.</param>
+    new (cache : IMemoryCache, slidingExpiration : TimeSpan, sizeLimit : int64) =
+        MemoryValidationResultCache (cache, slidingExpiration, ValueSome sizeLimit)
 
     interface IValidationResultCache with
         /// <inheritdoc />
