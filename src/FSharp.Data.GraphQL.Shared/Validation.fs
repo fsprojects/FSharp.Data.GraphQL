@@ -845,27 +845,66 @@ module Ast =
         let applicableTypes = Set.intersect parentPossibleTypes fragmentPossibleTypes
         applicableTypes.Count > 0
 
-    let rec private sameResponseShape (fieldA : SelectionInfo, fieldB : SelectionInfo) =
-        if fieldA.FieldType = fieldB.FieldType then
-            let fieldsForName = Dictionary<string, SelectionInfo list> ()
-            fieldA.SelectionSet
-            |> List.iter (fun selection -> Dictionary.addWith (List.append) selection.AliasOrName [ selection ] fieldsForName)
-            fieldB.SelectionSet
-            |> List.iter (fun selection -> Dictionary.addWith (List.append) selection.AliasOrName [ selection ] fieldsForName)
-            fieldsForName
-            |> ValidationResult.collect (fun (KeyValue (_, selectionSet)) ->
-                if selectionSet.Length < 2 then
-                    Success
-                else
-                    List.pairwise selectionSet
-                    |> ValidationResult.collect sameResponseShape)
-        else
-            AstError.AsResult (
-                $"Field name or alias '%s{fieldA.AliasOrName}' appears two times, but they do not have the same return types in the scope of the parent type.",
-                fieldA.Path
-            )
+    /// <summary>
+    /// The pairs of selections that have passed the two checks of the field selection merging rule.
+    /// </summary>
+    /// <remarks>
+    /// Fragment spreads inline one field many times, so without this the same pairs are compared again on every path that
+    /// leads to them, which grows exponentially with the nesting of the spreads. Only success is remembered, as a failure
+    /// reports the path, and failures are bounded by the error limit.
+    /// </remarks>
+    type private ComparedPairs () =
+        let ids = Dictionary<struct (Field * string * bool), int> (selectedFieldComparer)
 
-    let rec private fieldsInSetCanMerge (set : SelectionInfo list) =
+        let idOf (selection : SelectionInfo) =
+            let field = selectedField selection
+            match ids.TryGetValue field with
+            | true, id -> id
+            | false, _ ->
+                let id = ids.Count
+                ids[field] <- id
+                id
+
+        member val Shapes = HashSet<struct (int * int)> ()
+        member val Merges = HashSet<struct (int * int)> ()
+
+        member _.Check (passed : HashSet<struct (int * int)>, fieldA : SelectionInfo, fieldB : SelectionInfo, check) =
+            let pair = struct (idOf fieldA, idOf fieldB)
+            if passed.Contains pair then
+                Success
+            else
+                let result : ValidationResult<GQLProblemDetails> = check ()
+                if result.IsSuccess then
+                    passed.Add pair |> ignore
+                result
+
+    let rec private sameResponseShape (compared : ComparedPairs) (fieldA : SelectionInfo, fieldB : SelectionInfo) =
+        compared.Check (
+            compared.Shapes,
+            fieldA,
+            fieldB,
+            fun () ->
+                if fieldA.FieldType = fieldB.FieldType then
+                    let fieldsForName = Dictionary<string, SelectionInfo list> ()
+                    fieldA.SelectionSet
+                    |> List.iter (fun selection -> Dictionary.addWith (List.append) selection.AliasOrName [ selection ] fieldsForName)
+                    fieldB.SelectionSet
+                    |> List.iter (fun selection -> Dictionary.addWith (List.append) selection.AliasOrName [ selection ] fieldsForName)
+                    fieldsForName
+                    |> ValidationResult.collect (fun (KeyValue (_, selectionSet)) ->
+                        if selectionSet.Length < 2 then
+                            Success
+                        else
+                            List.pairwise selectionSet
+                            |> ValidationResult.collect (sameResponseShape compared))
+                else
+                    AstError.AsResult (
+                        $"Field name or alias '%s{fieldA.AliasOrName}' appears two times, but they do not have the same return types in the scope of the parent type.",
+                        fieldA.Path
+                    )
+        )
+
+    let rec private fieldsInSetCanMerge (compared : ComparedPairs) (set : SelectionInfo list) =
         let fieldsForName = set |> List.groupBy _.AliasOrName
         fieldsForName
         |> ValidationResult.collect (fun (aliasOrName, selectionSet) ->
@@ -874,33 +913,40 @@ module Ast =
             else
                 List.pairwise selectionSet
                 |> ValidationResult.collect (fun (fieldA, fieldB) ->
-                    let hasSameShape = sameResponseShape (fieldA, fieldB)
-                    if
-                        fieldA.FragmentOrParentType = fieldB.FragmentOrParentType
-                        || fieldA.FragmentOrParentType.Kind <> TypeKind.OBJECT
-                        || fieldB.FragmentOrParentType.Kind <> TypeKind.OBJECT
-                    then
-                        if fieldA.Field.Name <> fieldB.Field.Name then
-                            hasSameShape
-                            @@ AstError.AsResult (
-                                $"Field name or alias '%s{aliasOrName}' is referring to fields '%s{fieldA.Field.Name}' and '%s{fieldB.Field.Name}', but they are different fields in the scope of the parent type.",
-                                fieldA.Path
-                            )
-                        else if fieldA.Field.Arguments <> fieldB.Field.Arguments then
-                            hasSameShape
-                            @@ AstError.AsResult (
-                                $"Field name or alias '%s{aliasOrName}' refers to field '%s{fieldA.Field.Name}' two times, but each reference has different argument sets.",
-                                fieldA.Path
-                            )
-                        else
-                            let mergedSet = fieldA.SelectionSet @ fieldB.SelectionSet
-                            hasSameShape @@ (fieldsInSetCanMerge mergedSet)
-                    else
-                        hasSameShape))
+                    compared.Check (
+                        compared.Merges,
+                        fieldA,
+                        fieldB,
+                        fun () ->
+                            let hasSameShape = sameResponseShape compared (fieldA, fieldB)
+                            if
+                                fieldA.FragmentOrParentType = fieldB.FragmentOrParentType
+                                || fieldA.FragmentOrParentType.Kind <> TypeKind.OBJECT
+                                || fieldB.FragmentOrParentType.Kind <> TypeKind.OBJECT
+                            then
+                                if fieldA.Field.Name <> fieldB.Field.Name then
+                                    hasSameShape
+                                    @@ AstError.AsResult (
+                                        $"Field name or alias '%s{aliasOrName}' is referring to fields '%s{fieldA.Field.Name}' and '%s{fieldB.Field.Name}', but they are different fields in the scope of the parent type.",
+                                        fieldA.Path
+                                    )
+                                else if fieldA.Field.Arguments <> fieldB.Field.Arguments then
+                                    hasSameShape
+                                    @@ AstError.AsResult (
+                                        $"Field name or alias '%s{aliasOrName}' refers to field '%s{fieldA.Field.Name}' two times, but each reference has different argument sets.",
+                                        fieldA.Path
+                                    )
+                                else
+                                    let mergedSet = fieldA.SelectionSet @ fieldB.SelectionSet
+                                    hasSameShape @@ (fieldsInSetCanMerge compared mergedSet)
+                            else
+                                hasSameShape
+                    )))
 
     let internal validateFieldSelectionMerging (ctx : ValidationContext) =
+        let compared = ComparedPairs ()
         ctx.Definitions
-        |> ValidationResult.collect (fun def -> fieldsInSetCanMerge def.SelectionSet)
+        |> ValidationResult.collect (fun def -> fieldsInSetCanMerge compared def.SelectionSet)
 
     let rec private checkLeafFieldSelection (selection : SelectionInfo) =
         let rec validateByKind (fieldType : IntrospectionTypeRef) (selectionSetLength : int) =
@@ -1334,29 +1380,38 @@ module Ast =
                 invalid.Add (variable.VariableName, variable)
         invalid
 
-    /// Checks the argument values of the selected field and records the names of the variables that they reference.
+    /// <summary>
+    /// The variables that the argument values of a field reference, each with the name of the argument or input field
+    /// that takes it, for a field whose literal values can be coerced.
+    /// </summary>
+    type private VariableUses = {
+        Names : HashSet<string>
+        Occurrences : ResizeArray<struct (string * string)>
+    }
+
+    /// Checks the argument values of the selected field, leaving each variable that they reference to the given check.
     let private checkInputValue
         (schemaInfo : SchemaInfo)
-        (invalidDefaults : Dictionary<string, VariableDefinition>)
-        (usedVariables : HashSet<string>)
+        (checkVariable : string -> string -> ValidationResult<GQLProblemDetails>)
         (selection : SelectionInfo)
         =
-        let checkVariable (argName : string) (varName : string) =
-            usedVariables.Add varName |> ignore
-            match invalidDefaults.TryGetValue varName with
-            | true, variable -> checkVariableDefault schemaInfo selection.Path argName variable
-            | false, _ -> Success
         selection.Field.Arguments
         |> ValidationResult.collect (fun arg ->
             match selection.InputValues |> Array.vtryFind (fun x -> x.Name = arg.Name) with
             | ValueSome input -> checkIsCoercible schemaInfo selection.Path checkVariable input.Type arg.Name arg.Value
             | ValueNone -> Success)
 
+    /// Whether any of the variables has an invalid default. The smaller of the two is walked, as either can be large
+    let private usesInvalidDefault (invalidDefaults : Dictionary<string, VariableDefinition>) (uses : VariableUses) =
+        if uses.Names.Count <= invalidDefaults.Count then
+            uses.Names |> Seq.exists invalidDefaults.ContainsKey
+        else
+            invalidDefaults.Keys |> Seq.exists uses.Names.Contains
+
     let internal validateInputValues (ctx : ValidationContext) =
-        // The values of a field that passes this check pass it in every definition, apart from the defaults of the
-        // variables that they reference. So a field that passed is checked again only for a definition where the default
-        // of one of those variables is invalid, instead of again for every definition that spreads its fragment
-        let passedFields = Dictionary<struct (Field * string * bool), HashSet<string>> (selectedFieldComparer)
+        // The literal values of a field that can be coerced can be coerced in every definition, so they are checked once.
+        // Only the defaults of the variables that the field references differ between the definitions
+        let passedLiterals = Dictionary<struct (Field * string * bool), VariableUses> (selectedFieldComparer)
         ctx.Definitions
         |> ValidationResult.collect (fun def ->
             let struct (variables, selectionSet) =
@@ -1366,16 +1421,34 @@ module Ast =
             let invalidDefaults = getVariablesWithInvalidDefaults ctx.Schema variables
             selectionSet
             |> ValidationResult.collect (fun selection ->
+                let checkDefault (argName : string) (varName : string) =
+                    match invalidDefaults.TryGetValue varName with
+                    | true, variable -> checkVariableDefault ctx.Schema selection.Path argName variable
+                    | false, _ -> Success
+                let checkDefaults (uses : VariableUses) =
+                    if invalidDefaults.Count = 0 || not (usesInvalidDefault invalidDefaults uses) then
+                        Success
+                    else
+                        uses.Occurrences
+                        |> ValidationResult.collect (fun struct (argName, varName) -> checkDefault argName varName)
                 let field = selectedField selection
-                match passedFields.TryGetValue field with
-                | true, usedVariables when invalidDefaults.Count = 0 || not (invalidDefaults.Keys |> Seq.exists usedVariables.Contains) ->
-                    Success
-                | _ ->
-                    let usedVariables = HashSet<string> (StringComparer.Ordinal)
-                    let result = checkInputValue ctx.Schema invalidDefaults usedVariables selection
-                    if result.IsSuccess then
-                        passedFields[field] <- usedVariables
-                    result))
+                match passedLiterals.TryGetValue field with
+                | true, uses -> checkDefaults uses
+                | false, _ ->
+                    let uses = {
+                        Names = HashSet<string> (StringComparer.Ordinal)
+                        Occurrences = ResizeArray ()
+                    }
+                    let record (argName : string) (varName : string) =
+                        uses.Names.Add varName |> ignore
+                        uses.Occurrences.Add (struct (argName, varName))
+                        Success
+                    if (checkInputValue ctx.Schema record selection).IsSuccess then
+                        passedLiterals[field] <- uses
+                        checkDefaults uses
+                    else
+                        // Checked again along with the defaults, so that the errors keep the order of the values
+                        checkInputValue ctx.Schema checkDefault selection))
 
     let rec private getDistinctDirectiveNamesInSelection (path : FieldPath) (selection : Selection) : (FieldPath * Set<string>) list =
         match selection with

@@ -617,3 +617,38 @@ let ``Executor rejects a document with two hundred thousand fields`` () =
         errors
         |> List.map _.Message
         |> equals [ tooManySelections DocumentLimitsDefaults.MaxRecursiveSelections ]
+
+[<Fact>]
+let ``Field merging compares the same pair of fields once however many spreads lead to it`` () =
+    // Each level selects one field twice and spreads the next fragment twice in it, so the paths to the leaf double
+    // with every level while the document stays under the selection limit
+    let document = StringBuilder "{ ...F0 ...F0 }"
+    for i in 0 .. 9 do
+        document.Append $" fragment F%i{i} on Query {{ field {{ ...F%i{i + 1} ...F%i{i + 1} }} }}"
+        |> ignore
+    document.Append " fragment F10 on Query { a }" |> ignore
+    let document = Parser.parse (document.ToString ())
+    let struct (result, allocated) =
+        runIsolated (fun () -> allocatedBy (fun () -> validateDocument introspectionSchema document))
+    result |> equals Success
+    Assert.InRange (allocated, 0L, 64L * 1024L * 1024L)
+
+[<Fact>]
+let ``Invalid defaults of variables are not searched for a field that references none`` () =
+    let definitions = String.Join (", ", Seq.init 10_000 (fun i -> $"$v%i{i}: Int = \"x\""))
+    let fields = String.Join (" ", Seq.init 10_000 (fun i -> $"f%i{i}: a"))
+    runIsolated (fun () ->
+        getContext $"query(%s{definitions}) {{ ...F }} fragment F on Query {{ %s{fields} }}"
+        |> validateInputValues)
+    |> equals Success
+
+[<Fact>]
+let ``Invalid variable defaults do not check the literals of a shared field again`` () =
+    let items = String.Join (", ", Seq.replicate 1_000 """{ name: "x" }""")
+    let operations =
+        String.Join (" ", Seq.init 1_000 (fun i -> $"query Q%i{i}($v: Item = {{ name: 1 }}) {{ ...F }}"))
+    let context = getContext $"%s{operations} fragment F on Query {{ items(x: [%s{items}, $v]) }}"
+    let struct (result, allocated) =
+        runIsolated (fun () -> allocatedBy (fun () -> validateInputValues context))
+    result |> errorMessages |> List.length |> equals 1_000
+    Assert.InRange (allocated, 0L, 64L * 1024L * 1024L)
