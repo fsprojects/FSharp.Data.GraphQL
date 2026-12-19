@@ -133,6 +133,8 @@ module internal CsrfPrevention =
                 HeaderNames.Origin
                 HeaderNames.Pragma
                 "Priority"
+                // Android WebView adds it to requests on its own
+                HeaderNames.XRequestedWith
                 "Purpose"
                 HeaderNames.Range
                 HeaderNames.Referer

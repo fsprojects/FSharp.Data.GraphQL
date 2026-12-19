@@ -101,15 +101,14 @@ A browser never sends a custom header to another site without a preflight, which
 
 WebSocket connections are handled by the WebSocket middleware and are not checked. A browser opens a WebSocket connection to another site with the cookies of that site too, so a server that authenticates its WebSocket connections through cookies must check their `Origin` header itself.
 
-The protection is on by default. Configure it through `GraphQLOptions.CsrfPrevention`, either to accept other headers or, for a server that is never called by browsers or that does not authenticate requests through cookies, to turn it off. A header you accept must be one that makes a browser preflight the request: names a browser sends without a preflight, such as `Content-Type`, `Origin` or any `Sec-` header, are rejected with an `OptionsValidationException`, and every client has to set your header itself:
+The protection is on by default. Configure it through `GraphQLOptions.CsrfPrevention`, either to accept other headers or, for a server that is never called by browsers or that does not authenticate requests through cookies, to turn it off. A header you accept must be one that makes a browser preflight the request: names a browser can send without a preflight, such as `Content-Type`, `Origin`, `X-Requested-With` or any `Sec-` header, are rejected with an `OptionsValidationException`, and every client has to set your header itself:
 
 ```fsharp
 services.AddGraphQL<Root> (
     Schema.executor,
     rootFactory,
-    // Accept only GraphQL-Preflight and X-Requested-With: CsrfPreventionHeaders comes from FSharp.Data.GraphQL,
-    // HeaderNames from Microsoft.Net.Http.Headers
-    configure = fun options -> { options with CsrfPrevention = ValueSome { RequestHeaders = ImmutableHashSet.Create (CsrfPreventionHeaders.GraphQLPreflight, HeaderNames.XRequestedWith) } }
+    // Accept only GraphQL-Preflight and a header of your application: CsrfPreventionHeaders comes from FSharp.Data.GraphQL
+    configure = fun options -> { options with CsrfPrevention = ValueSome { RequestHeaders = ImmutableHashSet.Create (CsrfPreventionHeaders.GraphQLPreflight, "X-My-App-Preflight") } }
     // Or turn the protection off
     // configure = fun options -> { options with CsrfPrevention = ValueNone }
 )
