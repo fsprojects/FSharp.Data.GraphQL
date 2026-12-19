@@ -19,8 +19,8 @@ open FsToolkit.ErrorHandling
 
 open FSharp.Data.GraphQL
 
-/// Answers every problem with a request body with a problem details result of a fixed status code,
-/// so that no body turns into an unhandled exception or repeats itself back to the client.
+/// Converts recognized request body errors to problem details without repeating the body.
+/// Server I/O failures are left to the host.
 module internal RequestBody =
 
     /// <summary>
@@ -73,7 +73,7 @@ module internal RequestBody =
                     MaxQuotedReasonLength - 1
                 else
                     MaxQuotedReasonLength
-            String.Concat (reason.AsSpan (0, length), "...".AsSpan ())
+            String.Concat (reason.AsSpan (0, length), "...".AsSpan())
 
     /// A problem details response for the path of the request
     let problem (request : HttpRequest) (statusCode : int) (title : string) (detail : string) : IResult =
@@ -295,6 +295,7 @@ module internal RequestBody =
     /// Reads the GraphQL request JSON from the operations field of a form request, after checking its map field
     let readOperationsAsync (cancellationToken : CancellationToken) (request : HttpRequest) : Task<Result<string, IResult>> = taskResult {
         let! form = readFormAsync cancellationToken request
+        cancellationToken.ThrowIfCancellationRequested ()
 
         let invalidMultipart detail = problem request StatusCodes.Status400BadRequest InvalidMultipartTitle detail
 
@@ -314,6 +315,7 @@ module internal RequestBody =
 
         do!
             match form.TryGetValue MapField with
+            | true, values when values.Count > 1 -> Error (invalidMultipart "The 'map' field must occur at most once.")
             | true, values when values.Count > 0 ->
                 match values[0] with
                 | null -> Error (invalidMultipart "The 'map' field is empty.")
@@ -333,11 +335,14 @@ type HttpContext with
     /// </summary>
     /// <remarks>
     /// <para>
-    /// Every problem with the body is answered with a problem details result rather than an exception:
+    /// Recognized problems with the body are answered with a problem details result:
     /// 400 for a body that is not JSON of the expected shape, for a form without an <c>operations</c> field or with
     /// a <c>map</c> field that is not an object of variable paths, and for a body the form reader cannot parse;
     /// 413 for a body over the server's request body size limit or over a
-    /// <see cref="Microsoft.AspNetCore.Http.Features.FormOptions"/> limit.
+    /// <see cref="Microsoft.AspNetCore.Http.Features.FormOptions"/> limit. A header line that exceeds a remaining
+    /// header budget of 100 may instead receive 400 because the form reader reports it identically to an oversized
+    /// malformed delimiter line.
+    /// The form buffer limit only applies when the form reader installs the buffer.
     /// </para>
     /// <para>
     /// The result never repeats the body. It quotes at most the first 256 characters of the reason the deserializer
@@ -360,22 +365,19 @@ type HttpContext with
         let serializerOptions = ctx.RequestServices.GetRequiredService<IOptions<IGraphQLOptions>>().Value.SerializerOptions
         let request = ctx.Request
 
-        let ofDeserialized (value : 'T) =
-            match box value with
-            | null -> Error (RequestBody.invalidJson request expectedJson "The JSON value is null.")
-            | _ -> Ok value
-
         try
             if request.HasFormContentType then
                 match! RequestBody.readOperationsAsync ctx.RequestAborted request with
                 | Error problem -> return Error problem
-                | Ok operations -> return JsonSerializer.Deserialize<'T> (operations, serializerOptions) |> ofDeserialized
+                | Ok operations ->
+                    ctx.RequestAborted.ThrowIfCancellationRequested ()
+                    return Ok (JsonSerializer.Deserialize<'T>(operations, serializerOptions))
             else
                 if not request.Body.CanSeek then
                     request.EnableBuffering ()
 
-                let! value = JsonSerializer.DeserializeAsync<'T> (request.Body, serializerOptions, ctx.RequestAborted)
-                return ofDeserialized value
+                let! value = JsonSerializer.DeserializeAsync<'T>(request.Body, serializerOptions, ctx.RequestAborted)
+                return Ok value
         with
         | :? JsonException as ex -> return Error (RequestBody.invalidJson request expectedJson ex.Message)
         | :? BadHttpRequestException as ex -> return Error (RequestBody.ofBadHttpRequest request ex)

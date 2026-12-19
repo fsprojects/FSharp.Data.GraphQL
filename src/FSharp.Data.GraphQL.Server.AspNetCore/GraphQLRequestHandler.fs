@@ -185,8 +185,8 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
     /// </remarks>
     /// <returns>
     /// Result of check of <see cref="OperationType"/>, or a problem details result when the request body cannot be
-    /// read as a GraphQL request: 400 for a malformed body, 413 for a body over a server or form limit
-    /// (see <see cref="HttpContextExtensions.TryBindJsonAsync"/>).
+    /// read as a GraphQL request: usually 400 for a malformed body or 413 for a body over a server or form limit.
+    /// Other status codes supplied by the host are preserved (see <see cref="HttpContextExtensions.TryBindJsonAsync"/>).
     /// </returns>
     member _.CheckOperationType () = taskResult {
 
@@ -278,7 +278,8 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
     }
 
     /// Handle the request and return the result: the GraphQL response, or a problem details result
-    /// (400 or 413) when the request body cannot be read as a GraphQL request
+    /// (usually 400 or 413) when the request body cannot be read as a GraphQL request. Other status codes supplied
+    /// by the host or an overridden handler are preserved.
     abstract HandleAsync : unit -> Task<Result<IResult, IResult>>
 
     default handler.HandleAsync () : Task<Result<IResult, IResult>> = taskResult {

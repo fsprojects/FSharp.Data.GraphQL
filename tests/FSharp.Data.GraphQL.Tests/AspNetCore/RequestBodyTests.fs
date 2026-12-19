@@ -66,6 +66,18 @@ let private clientStyleParts map = [
 /// What a result wrote into the HTTP response
 type private WrittenResponse = { StatusCode : int; ContentType : string; Body : string }
 
+type private CompletingResponseFeature () =
+    inherit HttpResponseFeature ()
+
+    let callbacks = ResizeArray<Func<obj, Task> * obj>()
+
+    override _.OnCompleted (callback, state) = callbacks.Add (callback, state)
+
+    interface IDisposable with
+        member _.Dispose () =
+            for callback, state in Seq.rev callbacks do
+                callback.Invoke(state).GetAwaiter().GetResult()
+
 /// <summary>
 /// A request body that the server refuses to read, as Kestrel's body stream does once a read breaks a server limit such as
 /// <see cref="Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerLimits.MaxRequestBodySize"/> or the connection ends too early
@@ -145,8 +157,10 @@ let private writeAsync (ctx : HttpContext) (result : IResult) : Task<WrittenResp
 
 /// Creates the default handler of a POST request with the given body, with the HTTP context and the scope it runs in
 let private createPostHandler (contentType : string) (body : Stream) (configureRequest : HttpContext -> unit) =
+    let responseFeature = new CompletingResponseFeature ()
     let handler, _, ctx, scope =
         createHandlerFor<DefaultGraphQLRequestHandler<Root>>(fun ctx ->
+            ctx.Features.Set<IHttpResponseFeature> responseFeature
             ctx.Request.Method <- HttpMethods.Post
             ctx.Request.ContentType <- contentType
             ctx.Request.Body <- body
@@ -156,13 +170,14 @@ let private createPostHandler (contentType : string) (body : Stream) (configureR
 
             configureRequest ctx)
 
-    struct (handler, ctx, scope)
+    struct (handler, ctx, scope, responseFeature)
 
 /// Sends a POST request with the given body through the default handler and writes the result it
 /// answers with, success or error, into a response the test can inspect.
 let private postAsync (contentType : string) (body : Stream) (configureRequest : HttpContext -> unit) : Task<WrittenResponse> = task {
-    let struct (handler, ctx, scope) = createPostHandler contentType body configureRequest
+    let struct (handler, ctx, scope, responseFeature) = createPostHandler contentType body configureRequest
     use _ = scope
+    use _ = responseFeature
 
     let! outcome = task {
         try
@@ -185,8 +200,9 @@ let private postAsync (contentType : string) (body : Stream) (configureRequest :
 /// with the response the handler gave instead when it throws nothing.
 /// </summary>
 let private postForExceptionAsync (contentType : string) (body : Stream) (configureRequest : HttpContext -> unit) : Task<exn> = task {
-    let struct (handler, ctx, scope) = createPostHandler contentType body configureRequest
+    let struct (handler, ctx, scope, responseFeature) = createPostHandler contentType body configureRequest
     use _ = scope
+    use _ = responseFeature
 
     let! outcome : Result<Result<IResult, IResult>, exn> = task {
         try
@@ -307,6 +323,70 @@ let ``Multipart request with a map that is not JSON is answered with 400`` () : 
     response
     |> assertProblem StatusCodes.Status400BadRequest RequestBody.InvalidMultipartTitle
     response |> assertDoesNotEcho Marker
+}
+
+[<Theory>]
+[<InlineData(true)>]
+[<InlineData(false)>]
+let ``Form request with duplicate map fields is answered with 400`` (multipart : bool) : Task = task {
+    let contentType, body =
+        if multipart then
+            MultipartContentType,
+            multipartBody [
+                formPart RequestBody.OperationsField ValidOperations
+                formPart RequestBody.MapField "{}"
+                formPart RequestBody.MapField "[]"
+            ]
+        else
+            MediaTypeNames.Application.FormUrlEncoded,
+            String.Join (
+                "&",
+                urlEncodedField RequestBody.OperationsField ValidOperations,
+                urlEncodedField RequestBody.MapField "{}",
+                urlEncodedField RequestBody.MapField "[]"
+            )
+
+    let! response = postTextAsync contentType body
+    response
+    |> assertProblem StatusCodes.Status400BadRequest RequestBody.InvalidMultipartTitle
+}
+
+[<Theory>]
+[<InlineData(true)>]
+[<InlineData(false)>]
+let ``JSON null binds to an empty nullable`` (form : bool) : Task = task {
+    let contentType, body =
+        if form then
+            MediaTypeNames.Application.FormUrlEncoded, urlEncodedField RequestBody.OperationsField "null"
+        else
+            MediaTypeNames.Application.Json, "null"
+
+    let _, _, ctx, scope =
+        createHandlerFor<DefaultGraphQLRequestHandler<Root>>(fun ctx ->
+            ctx.Request.ContentType <- contentType
+            ctx.Request.Body <- bodyStream body)
+    use _ = scope
+
+    match! ctx.TryBindJsonAsync<Nullable<int>> "null" with
+    | Ok value -> Assert.False (value.HasValue, "Expected an empty nullable for JSON null")
+    | Error result -> fail $"Expected JSON null to bind successfully, but got %A{result}"
+}
+
+[<Fact>]
+let ``Cached form binding observes cancellation`` () : Task = task {
+    let _, _, ctx, scope =
+        createHandlerFor<DefaultGraphQLRequestHandler<Root>>(fun ctx ->
+            ctx.Request.ContentType <- MediaTypeNames.Application.FormUrlEncoded
+            ctx.Request.Body <- bodyStream (urlEncodedField RequestBody.OperationsField ValidOperations))
+    use _ = scope
+    let! _ = ctx.Request.ReadFormAsync ()
+    use cancellation = new CancellationTokenSource ()
+    cancellation.Cancel ()
+    ctx.RequestAborted <- cancellation.Token
+
+    let! _ =
+        Assert.ThrowsAnyAsync<OperationCanceledException>(fun () -> ctx.TryBindJsonAsync<JsonElement> "{}" :> Task)
+    ()
 }
 
 [<Theory>]
@@ -563,8 +643,10 @@ let ``Multipart request over the form buffer limit is answered with 413 when bou
     // The request handler buffers a body without a limit before it binds it, so the buffer limit of the form options
     // only applies when an application binds the body itself
     let body = multipartBody (clientStyleParts """{"0":["variables.file"]}""")
+    use responseFeature = new CompletingResponseFeature ()
     let _, _, ctx, scope =
         createHandlerFor<DefaultGraphQLRequestHandler<Root>>(fun ctx ->
+            ctx.Features.Set<IHttpResponseFeature> responseFeature
             ctx.Request.Method <- HttpMethods.Post
             ctx.Request.ContentType <- MultipartContentType
             ctx.Request.Body <- new ForwardOnlyRequestBody (Encoding.UTF8.GetBytes body)
@@ -635,20 +717,13 @@ let ``URL-encoded request whose body fails with an IOException of the server is 
 
 [<Fact>]
 let ``Multipart request that cannot be buffered into a temporary file is not answered with 400`` () : Task = task {
-    // A buffering stream over a directory that does not exist fails in the file system, as the form reader's own buffer does when
-    // the temporary directory of the server is missing, which an upload past the memory threshold runs into. The error is of a
-    // type derived from IOException, as the one of a full disk is.
-    let missingDirectoryName = Guid.NewGuid().ToString "N"
-    use content = new MemoryStream (Encoding.UTF8.GetBytes (multipartBody (clientStyleParts """{"0":["variables.file"]}""")))
+    let error = DirectoryNotFoundException "The temporary directory is missing."
+    let content = Encoding.UTF8.GetBytes (multipartBody (clientStyleParts """{"0":["variables.file"]}"""))
+    use failing = new FailingMemoryStream (content, 1, error)
 
-    use buffering =
-        new FileBufferingReadStream (content, 16, Nullable<int64> (), Path.Combine (Path.GetTempPath (), missingDirectoryName))
+    let! thrown = postForExceptionAsync MultipartContentType (new ForwardOnlyRequestBody (failing)) ignore
 
-    let! thrown = postForExceptionAsync MultipartContentType (new ForwardOnlyRequestBody (buffering)) ignore
-
-    // The file system names the directory it failed to find
-    let error = Assert.IsType<DirectoryNotFoundException> thrown
-    Assert.Contains (missingDirectoryName, error.Message, StringComparison.Ordinal)
+    Assert.Same (error, thrown)
 }
 
 // The form reader throws ArgumentOutOfRangeException for a boundary too long for its buffer, which is a problem with the request,
@@ -657,8 +732,10 @@ let ``Multipart request that cannot be buffered into a temporary file is not ans
 [<Fact>]
 let ``Multipart request that the form options make impossible to buffer is not answered with 400 when bound directly`` () : Task = task {
     let body = multipartBody (clientStyleParts """{"0":["variables.file"]}""")
+    use responseFeature = new CompletingResponseFeature ()
     let _, _, ctx, scope =
         createHandlerFor<DefaultGraphQLRequestHandler<Root>>(fun ctx ->
+            ctx.Features.Set<IHttpResponseFeature> responseFeature
             ctx.Request.Method <- HttpMethods.Post
             ctx.Request.ContentType <- MultipartContentType
             ctx.Request.Body <- new ForwardOnlyRequestBody (Encoding.UTF8.GetBytes body)
@@ -683,7 +760,9 @@ let ``Multipart request truncated anywhere is answered with 400 or read as it is
     let unexpected = ResizeArray<string> ()
 
     for length in 0 .. content.Length do
+        use responseFeature = new CompletingResponseFeature ()
         let ctx = DefaultHttpContext ()
+        ctx.Features.Set<IHttpResponseFeature> responseFeature
         ctx.Request.ContentType <- MultipartContentType
         ctx.Request.Body <- new ForwardOnlyRequestBody (content[0 .. length - 1])
 
