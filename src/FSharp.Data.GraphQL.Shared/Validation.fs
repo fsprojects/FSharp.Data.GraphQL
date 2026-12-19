@@ -1688,6 +1688,7 @@ module Ast =
         /// <param name="schemaInfo">The schema the document is validated against.</param>
         (schemaInfo : SchemaInfo) =
 
+        let variableTypes = Dictionary<VariableDefinition, IntrospectionTypeRef option> (HashIdentity.Reference)
         let variableUsages =
             Dictionary<struct (InputValue * IntrospectionTypeRef), Dictionary<string, string> voption> (valueTypeComparer)
 
@@ -1844,6 +1845,14 @@ module Ast =
 
         /// The variables used in a value, each with the name of the argument or input field it is first used in, when the
         /// value can be coerced to the type apart from them, and nothing when it cannot.
+        member _.TryGetVariableType (definition : VariableDefinition) =
+            match variableTypes.TryGetValue definition with
+            | true, found -> found
+            | false, _ ->
+                let found = schemaInfo.TryGetInputType definition.Type
+                variableTypes.Add (definition, found)
+                found
+
         member _.TryGetVariableUsages (typeRef : IntrospectionTypeRef, name : string, value : InputValue) =
             let key = struct (value, typeRef)
             match variableUsages.TryGetValue key with
@@ -1884,7 +1893,7 @@ module Ast =
         let isCoercible (variableName : string) (name : string) =
             match variables.TryGetValue variableName with
             | true, definition when definition.DefaultValue.IsSome ->
-                match state.Schema.TryGetInputType definition.Type with
+                match state.TryGetVariableType definition with
                 // A default value must be a constant: the variables in it are reported by
                 // validateVariableDefaultValuesAreConstant and never followed, so only the rest of the value is checked
                 | Some variableType ->
@@ -1969,7 +1978,7 @@ module Ast =
         // What the uses of the variable are in an operation that defines it with a default value, which is nothing when the
         // default value can be coerced
         let variableErrors (definition : VariableDefinition) =
-            match schemaInfo.TryGetInputType definition.Type with
+            match state.TryGetVariableType definition with
             | Some variableType ->
                 let defaults = state.GetDiagnostics (true, variableType, definition.DefaultValue.Value)
                 if defaults.Reasons.Length > 0 then ValueSome (InvalidDefaultValue defaults) else ValueNone
@@ -2049,6 +2058,24 @@ module Ast =
                 variables.Add (definition.VariableName, definition)
         variables
 
+    /// The variables that each argument of the field uses, when the values of all the arguments can be coerced apart
+    /// from the variables in them. The arguments that use no variable are left out
+    let private tryGetLiteralUsages (state : InputValueState) (selection : SelectionInfo) =
+        let usages = ResizeArray<IReadOnlyDictionary<string, string>> ()
+        let coercible =
+            selection.Field.Arguments
+            |> List.forall (fun arg ->
+                match selection.InputValues |> Array.vtryFind (fun x -> x.Name = arg.Name) with
+                | ValueSome input ->
+                    match state.TryGetVariableUsages (input.Type, arg.Name, arg.Value) with
+                    | ValueSome used ->
+                        if used.Count > 0 then
+                            usages.Add used
+                        true
+                    | ValueNone -> false
+                | ValueNone -> true)
+        if coercible then ValueSome (usages.ToArray ()) else ValueNone
+
     /// <summary>
     /// The input value rule.
     /// </summary>
@@ -2059,6 +2086,21 @@ module Ast =
     let internal validateInputValues (ctx : ValidationContext) =
         let state = InputValueState ctx.Schema
         let noVariables = variablesWithDefaults []
+        // The literal values of a field are the same in every definition that selects it, so once they pass, only the
+        // default values of the variables that the field uses are left to check in the definitions that follow
+        let literalUsages =
+            Dictionary<struct (Field * string * bool), IReadOnlyDictionary<string, string>[]> (selectedFieldComparer)
+        let checkField (variables : IReadOnlyDictionary<string, VariableDefinition>) (selection : SelectionInfo) =
+            let field = selectedField selection
+            match literalUsages.TryGetValue field with
+            | true, usages when usages |> Array.forall (defaultValuesAreCoercible state variables) -> Success
+            | _ ->
+                let result = checkInputValue state variables selection
+                if result.IsSuccess then
+                    match tryGetLiteralUsages state selection with
+                    | ValueSome usages -> literalUsages[field] <- usages
+                    | ValueNone -> ()
+                result
         ctx.Definitions
         |> ValidationResult.collect (fun def ->
             let struct (variables, selectionSet) =
@@ -2067,7 +2109,7 @@ module Ast =
                 | FragmentDefinitionInfo fdef -> struct (noVariables, fdef.SelectionSet)
             // The variables, and so the outcome of the check, are those of one definition
             selectionSet
-            |> ValidationResult.collect (checkOncePerField (checkInputValue state variables)))
+            |> ValidationResult.collect (checkOncePerField (checkField variables)))
 
     let rec private getDistinctDirectiveNamesInSelection (path : FieldPath) (selection : Selection) : (FieldPath * Set<string>) list =
         match selection with

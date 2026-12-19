@@ -1911,3 +1911,33 @@ let ``Object list filter: Must not read a filter argument of another type as an 
     // The filter of a list field of A is still reported
     filtersOf "{ A (id : 1) { subjects (filter : { id : 2 }) { __typename } } Names (filter : \"x\") }" noVariables
     |> equals [ [ box "A"; box "subjects" ], Equals ({ FieldName = "id"; Value = 2L }, null) ]
+
+[<Fact>]
+let ``Object list filter: Must not return the filters of excluded deferred fragments in Metadata`` () =
+    let query =
+        parse
+            """query testQuery {
+                B (id : 4) {
+                    ... @defer @include(if: false) @skip(if: false) {
+                        first : subjects (filter : { id : 2 }) { ...Value }
+                    }
+                    ... @defer {
+                        third : subjects (filter : { id : 6 }) { ...Value }
+                    }
+                }
+        }
+
+        fragment Value on Subject {
+                ...on A {
+                    id
+                }
+                ...on B {
+                    id
+                }
+        }"""
+    let result = execute query
+    ensureDeferred result <| fun _ errors _ -> empty errors
+    let filters =
+        result.Metadata.TryFind<ObjectListFilters>("filters")
+        |> wantValueSome
+    filters.Count |> equals 1

@@ -29,13 +29,18 @@ module DefineExtensions =
         /// the plan shares is measured once. Fractional weights can therefore add up to a slightly different number than
         /// when they are added one after another in selection order: a field weighted 0.1 that selects fields weighted 0.2
         /// and 0.3 weighs 0.6, which a threshold of 0.6 accepts, whereas adding the same weights in selection order gives
-        /// 0.6000000000000001. Use integral weights, or a margin below the threshold, when a query has to be rejected
-        /// exactly at it.
+        /// 0.6000000000000001. A query whose weight equals the threshold is accepted. When the decision has to be exact, set
+        /// the threshold below the weight to reject and use integral weights whose sums, the intermediate ones included,
+        /// stay in the range that a float holds exactly, or keep a margin from the threshold.
+        /// </para>
+        /// <para>
+        /// Weights are expected to be finite numbers whose sums stay finite. An infinite or NaN weight, or a sum that
+        /// overflows, can reject a query that adding in selection order would accept, or the reverse.
         /// </para>
         /// <para>
         /// A rejected request reports the weight that the query reaches at the first field that takes it over the
-        /// threshold, added up in the same way as when the query is checked, so the reported weight always exceeds the
-        /// threshold, and is not the weight of the whole query.
+        /// threshold, added up in the same way as when the query is checked, and is not the weight of the whole query. With
+        /// finite sums the reported weight exceeds the threshold; non-finite arithmetic can report NaN.
         /// </para>
         /// </remarks>
         static member QueryWeightMiddleware(threshold : float, [<Struct>] ?reportToMetadata : bool) : IExecutorMiddleware =

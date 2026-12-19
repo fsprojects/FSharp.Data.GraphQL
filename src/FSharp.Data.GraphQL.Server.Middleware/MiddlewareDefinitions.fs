@@ -330,7 +330,9 @@ type internal ObjectListFilterMiddleware<'ObjectType, 'ListType> (reportToMetada
             | ResolveCollection _ -> Ok ()
             // The fields of a deferred fragment belong to the object that contains the fragment
             | ResolveDeferredFragment (_, _, _, fragmentFields) ->
-                if parent.FirstWalkOf field.Kind then collectFilters parent owner fragmentFields else Ok ()
+                // A fragment that `@skip` or `@include` excludes is not executed, so its fields filter nothing. Its
+                // includer is asked before the walk is recorded, as fragments that are included differently share a plan
+                if field.Include ctx.Variables <> Ok false && parent.FirstWalkOf field.Kind then collectFilters parent owner fragmentFields else Ok ()
             // A deferred, streamed or live field wraps the plan of the field
             | ResolveDeferred plan
             | ResolveStreamed (plan, _)

@@ -930,7 +930,11 @@ let ``Field merging rule reports a conflict between two fields once`` () =
         getContext "{ field { x: hello } field { x: field { a } } }"
         |> validateFieldSelectionMerging
         |> errorMessages
-    errors |> List.distinct |> equals errors
+    errors
+    |> equals [
+        differentReturnTypes "x"
+        "Field name or alias 'x' is referring to fields 'hello' and 'field', but they are different fields in the scope of the parent type."
+    ]
 
 [<Fact>]
 let ``Fragment spread rules look the fragments up by name`` () =
