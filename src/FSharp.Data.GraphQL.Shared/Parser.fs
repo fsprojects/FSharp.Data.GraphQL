@@ -421,6 +421,8 @@ let internal tryFindNestingViolation (maxDepth : int) (query : string) : struct 
             let mutable closed = false
             while not closed && index < length do
                 match query[index] with
+                // A line terminator after a backslash is left to the next iteration, which counts the line
+                | '\\' when index + 1 < length && isLineTerminator query[index + 1] -> index <- index + 1
                 | '\\' -> index <- index + 2
                 | '"' ->
                     index <- index + 1

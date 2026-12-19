@@ -233,3 +233,8 @@ let ``Integers at the ends of the 64-bit range parse`` () =
         | _ -> []
     actual
     |> equals [ IntValue Int64.MaxValue; IntValue Int64.MinValue ]
+
+[<Fact>]
+let ``A line terminator after a backslash in a string starts a new line`` () =
+    Parser.tryFindNestingViolation 2 "\"\\\n{{{"
+    |> equals (ValueSome (struct (2, 3)))
