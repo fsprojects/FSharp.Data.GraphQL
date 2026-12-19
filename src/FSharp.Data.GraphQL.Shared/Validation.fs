@@ -1765,70 +1765,128 @@ module Ast =
                 |> ValidationResult.collect (checkVariablesDefinedInSelection fragmentDefinitions varNames path)
             | _ -> Success)
 
-    let private argumentsContains (name : string) (args : Argument list) =
-        let rec go xs =
-            xs
-            |> List.exists (function
-                | VariableName varName -> varName = name
-                | ObjectValue obj -> go (Map.toList obj |> List.map snd)
-                | ListValue xs -> go xs
-                | _ -> false)
-        go (args |> List.map _.Value)
-
     /// <summary>
-    /// Whether the variable is used in the selection set, following its fragment spreads.
+    /// The names of the variables a selection set uses itself, in the arguments and directives of its selections and in
+    /// the given directives, and the names of the fragments it spreads, whose variables are not followed.
     /// </summary>
     /// <remarks>
-    /// Each fragment is searched once: a fragment that has already been searched without finding the variable cannot contain it.
-    /// Searching each fragment once per path instead grows exponentially with nested spreads and factorially with spread cycles.
+    /// One iterative pass, which does not depend on the number of variables: searching for each variable separately is
+    /// quadratic in the size of the document.
     /// </remarks>
-    let private variableIsUsed (name : string) (fragments : Dictionary<string, FragmentDefinition>) (selectionSet : Selection list) =
-        let searchedFragments = HashSet<string> (StringComparer.Ordinal)
-        let usedInDirectives (directives : Directive list) =
-            directives
-            |> List.exists (fun directive -> argumentsContains name directive.Arguments)
-        // The selections are searched with a stack: a ring of fragments that each nest the spread of the next one deeply is
-        // within the document limits, and following its spreads by recursion would nest a call for every selection of the ring
-        let pending = Stack<Selection list> ()
-        pending.Push selectionSet
-        let mutable found = false
-        while not found && pending.Count > 0 do
-            for selection in pending.Pop () do
-                if not found then
-                    match selection with
-                    | Field field ->
-                        found <- argumentsContains name field.Arguments || usedInDirectives field.Directives
-                        pending.Push field.SelectionSet
-                    | InlineFragment frag ->
-                        found <- usedInDirectives frag.Directives
-                        pending.Push frag.SelectionSet
-                    | FragmentSpread spread ->
-                        found <- usedInDirectives spread.Directives
-                        if searchedFragments.Add spread.Name then
-                            match fragments.TryGetValue spread.Name with
-                            | true, frag ->
-                                found <- found || usedInDirectives frag.Directives
-                                pending.Push frag.SelectionSet
-                            | false, _ -> ()
-        found
+    let private getOwnVariableUsages (directives : Directive list) (selectionSet : Selection list) =
+        let used = HashSet<string> (StringComparer.Ordinal)
+        let spreads = ResizeArray<string> ()
+        let pendingValues = Stack<InputValue> ()
+        let pendingSelectionSets = Stack<Selection list> ()
+        let addDirectives (directives : Directive list) =
+            for directive in directives do
+                for argument in directive.Arguments do
+                    pendingValues.Push argument.Value
+        addDirectives directives
+        pendingSelectionSets.Push selectionSet
+        while pendingSelectionSets.Count > 0 do
+            for selection in pendingSelectionSets.Pop () do
+                match selection with
+                | Field field ->
+                    for argument in field.Arguments do
+                        pendingValues.Push argument.Value
+                    addDirectives field.Directives
+                    pendingSelectionSets.Push field.SelectionSet
+                | InlineFragment fragment ->
+                    addDirectives fragment.Directives
+                    pendingSelectionSets.Push fragment.SelectionSet
+                | FragmentSpread spread ->
+                    addDirectives spread.Directives
+                    spreads.Add spread.Name
+            while pendingValues.Count > 0 do
+                match pendingValues.Pop () with
+                | VariableName name -> used.Add name |> ignore
+                | ObjectValue fields ->
+                    for KeyValue (_, value) in fields do
+                        pendingValues.Push value
+                | ListValue values ->
+                    for value in values do
+                        pendingValues.Push value
+                | _ -> ()
+        struct (used, spreads)
+
+    /// Removes the names the set of used names holds from the set of names, enumerating the smaller of the two sets
+    let private removeUsed (names : HashSet<string>) (used : HashSet<string>) =
+        if used.Count < names.Count then
+            names.ExceptWith used
+        else
+            names.RemoveWhere (fun name -> used.Contains name) |> ignore
+
+    /// <summary>
+    /// The defined variables that the selection set of an operation does not use, following its fragment spreads.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Each fragment is followed once, even when it is part of a cycle, without recursion, and only while a variable is
+    /// left to find. The variables a fragment uses itself are found once per document: walking the values of a fragment
+    /// for every operation that spreads it is multiplicative in the number of operations and the size of the fragment.
+    /// </para>
+    /// <para>
+    /// Collecting every variable a fragment uses for each operation that spreads it is multiplicative as well, so each
+    /// fragment is only asked about the variables not found yet.
+    /// </para>
+    /// </remarks>
+    let private getUnusedVariables
+        (fragmentUsages : string -> struct (HashSet<string> * ResizeArray<string>) voption)
+        (selectionSet : Selection list)
+        (variableDefinitions : VariableDefinition list)
+        =
+        let unused = HashSet<string> (StringComparer.Ordinal)
+        for definition in variableDefinitions do
+            unused.Add definition.VariableName |> ignore
+        let struct (used, spreads) = getOwnVariableUsages [] selectionSet
+        removeUsed unused used
+        let followedFragments = HashSet<string> (StringComparer.Ordinal)
+        let pendingFragments = Stack<string> (spreads)
+        while unused.Count > 0 && pendingFragments.Count > 0 do
+            let name = pendingFragments.Pop ()
+            if followedFragments.Add name then
+                match fragmentUsages name with
+                | ValueSome (struct (fragmentUsed, fragmentSpreads)) ->
+                    removeUsed unused fragmentUsed
+                    for spread in fragmentSpreads do
+                        pendingFragments.Push spread
+                | ValueNone -> ()
+        unused
 
     let internal validateAllVariablesUsed (ctx : ValidationContext) =
         let fragments =
             getFragmentDefinitions ctx.Document
             |> getFragmentsByName
+        let ownUsagesOfFragments = Dictionary<string, struct (HashSet<string> * ResizeArray<string>)> (StringComparer.Ordinal)
+        let fragmentUsages (name : string) =
+            match ownUsagesOfFragments.TryGetValue name with
+            | true, usages -> ValueSome usages
+            | false, _ ->
+                match fragments.TryGetValue name with
+                | true, fragment ->
+                    let usages = getOwnVariableUsages fragment.Directives fragment.SelectionSet
+                    ownUsagesOfFragments.Add (name, usages)
+                    ValueSome usages
+                | false, _ -> ValueNone
         ctx.Document.Definitions
         |> ValidationResult.collect (function
             | OperationDefinition def ->
-                def.VariableDefinitions
-                |> ValidationResult.collect (fun varDef ->
-                    let isUsed = variableIsUsed varDef.VariableName fragments def.SelectionSet
-                    match def.Name, isUsed with
-                    | _, true -> Success
-                    | ValueSome operationName, _ ->
-                        AstError.AsResult
-                            $"A variable '$%s{varDef.VariableName}' is not used in operation '%s{operationName}'. Every variable must be used."
-                    | ValueNone, _ ->
-                        AstError.AsResult $"A variable '$%s{varDef.VariableName}' is not used in operation. Every variable must be used.")
+                match def.VariableDefinitions with
+                // There is nothing to report, so the selections are not walked
+                | [] -> Success
+                | variableDefinitions ->
+                    let unusedVariables = getUnusedVariables fragmentUsages def.SelectionSet variableDefinitions
+                    variableDefinitions
+                    |> ValidationResult.collect (fun varDef ->
+                        let isUsed = not (unusedVariables.Contains varDef.VariableName)
+                        match def.Name, isUsed with
+                        | _, true -> Success
+                        | ValueSome operationName, _ ->
+                            AstError.AsResult
+                                $"A variable '$%s{varDef.VariableName}' is not used in operation '%s{operationName}'. Every variable must be used."
+                        | ValueNone, _ ->
+                            AstError.AsResult $"A variable '$%s{varDef.VariableName}' is not used in operation. Every variable must be used.")
             | _ -> Success)
 
     let rec private areTypesCompatible (variableTypeRef : IntrospectionTypeRef) (locationTypeRef : IntrospectionTypeRef) =

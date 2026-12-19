@@ -652,3 +652,31 @@ let ``Invalid variable defaults do not check the literals of a shared field agai
         runIsolated (fun () -> allocatedBy (fun () -> validateInputValues context))
     result |> errorMessages |> List.length |> equals 1_000
     Assert.InRange (allocated, 0L, 64L * 1024L * 1024L)
+
+[<Fact>]
+let ``Unused variable rule completes quickly for many variables and values`` () =
+    // Searching the whole document once per variable takes twenty thousand passes over a hundred thousand values
+    let variables =
+        [ for i in 0..19_999 -> $"$v%i{i}: Int" ]
+        |> String.concat " "
+    let values = [ for i in 0..99_999 -> string i ] |> String.concat ", "
+    let context = getContext $"query Q(%s{variables}) {{ a(list: [%s{values}]) }}"
+    let errors = runIsolated (fun () -> validateAllVariablesUsed context |> errorMessages)
+    errors |> List.length |> equals 20_000
+    errors
+    |> List.head
+    |> equals "A variable '$v0' is not used in operation 'Q'. Every variable must be used."
+
+[<Fact>]
+let ``Unused variable rule finds variables in nested values and fragments`` () =
+    let actual =
+        getContext
+            """query Q($inList: Int, $inObject: Int, $inFragment: Int, $unused: Int) {
+  a(list: [1, [$inList]], object: { nested: { value: $inObject } })
+  ...F
+}
+fragment F on Query { b(value: $inFragment) ...F }"""
+        |> validateAllVariablesUsed
+    actual
+    |> errorMessages
+    |> equals [ "A variable '$unused' is not used in operation 'Q'. Every variable must be used." ]
