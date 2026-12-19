@@ -11,6 +11,7 @@ open FSharp.Data.GraphQL.Server.AspNetCore.Giraffe
 open FSharp.Data.GraphQL.Server.AspNetCore
 open Microsoft.AspNetCore.Server.Kestrel.Core
 open Microsoft.AspNetCore.Builder
+open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.Configuration
 open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Hosting
@@ -20,7 +21,7 @@ open System.Text.Json
 
 type Startup private () =
     // Factory for object holding request-wide info. You define Root somewhere else.
-    let rootFactory () : Root =
+    let rootFactory (_ : HttpContext) : Root =
         { RequestId = Guid.NewGuid().ToString() }
 
     new (configuration: IConfiguration) as this =
@@ -101,9 +102,12 @@ A browser never sends a custom header to another site without a preflight, which
 
 WebSocket connections are handled by the WebSocket middleware and are not checked. A browser opens a WebSocket connection to another site with the cookies of that site too, so a server that authenticates its WebSocket connections through cookies must check their `Origin` header itself.
 
-The protection is on by default. Configure it through `GraphQLOptions.CsrfPrevention`, either to accept other headers or, for a server that is never called by browsers or that does not authenticate requests through cookies, to turn it off. A header you accept must be one that makes a browser preflight the request: names a browser can send without a preflight, such as `Content-Type`, `Origin`, `X-Requested-With` or any `Sec-` header, are rejected with an `OptionsValidationException`, and every client has to set your header itself:
+The protection is on by default. Configure it through `GraphQLOptions.CsrfPrevention`, either to accept other headers or, for a server that is never called by browsers or whose requests are never authenticated by anything that a browser attaches by itself, such as cookies, HTTP authentication or a TLS client certificate, to turn it off. A header you accept must be one that makes a browser preflight the request: names a browser can send without a preflight, such as `Content-Type`, `Origin`, `X-Requested-With` or any `Sec-` header, are rejected with an `OptionsValidationException`, and every client has to set your header itself:
 
 ```fsharp
+open System.Collections.Immutable
+open FSharp.Data.GraphQL
+
 services.AddGraphQL<Root> (
     Schema.executor,
     rootFactory,
