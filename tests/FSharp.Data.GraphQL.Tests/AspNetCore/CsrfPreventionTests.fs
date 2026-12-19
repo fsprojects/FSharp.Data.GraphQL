@@ -155,6 +155,10 @@ let simpleContentTypes : obj array list = [
     [| box $"Multipart/Form-Data; boundary=\"{Boundary}\""; box "multipart" |]
 ]
 
+/// A header of an application, which only its own clients send
+[<Literal>]
+let private AppPreflightHeader = "X-App-Preflight"
+
 [<Theory>]
 [<MemberData(nameof simpleContentTypes)>]
 let ``POST with a content type a browser does not preflight is blocked without a preflight header`` (contentType : string, encoding : string) : Task =
@@ -330,17 +334,17 @@ let ``GET is executed without a preflight header when CSRF prevention is off`` (
 let ``Configured request headers replace the default ones`` () : Task = task {
     let withCustomHeader (options : GraphQLOptions<Root>) = {
         options with
-            CsrfPrevention = ValueSome { RequestHeaders = ImmutableHashSet.Create HeaderNames.XRequestedWith }
+            CsrfPrevention = ValueSome { RequestHeaders = ImmutableHashSet.Create AppPreflightHeader }
     }
     let! body = bodyOf "json"
 
     let! defaultHeaderResponse =
         send withCustomHeader HttpMethods.Post (ValueSome MediaTypeNames.Text.Plain) [ CsrfPreventionHeaders.GraphQLPreflight,"1" ] body
     let message = assertBlocked defaultHeaderResponse
-    Assert.EndsWith ($"for one of the following headers: {HeaderNames.XRequestedWith}.", message, StringComparison.Ordinal)
+    Assert.EndsWith ($"for one of the following headers: {AppPreflightHeader}.", message, StringComparison.Ordinal)
 
     let! customHeaderResponse =
-        send withCustomHeader HttpMethods.Post (ValueSome MediaTypeNames.Text.Plain) [ HeaderNames.XRequestedWith, "XMLHttpRequest" ] body
+        send withCustomHeader HttpMethods.Post (ValueSome MediaTypeNames.Text.Plain) [ AppPreflightHeader, "XMLHttpRequest" ] body
     assertOperationExecuted customHeaderResponse
 }
 
@@ -349,10 +353,11 @@ let ``Configured request headers replace the default ones`` () : Task = task {
 // Spelled out, as its case differs from the constant on purpose
 [<InlineData("origin")>]
 [<InlineData("Sec-Fetch-Mode")>]
+[<InlineData("X-Requested-With")>]
 let ``A configured request header a browser sends without a preflight is rejected`` (headerName : string) : Task = task {
     let withUnsuitableHeader (options : GraphQLOptions<Root>) = {
         options with
-            CsrfPrevention = ValueSome { RequestHeaders = ImmutableHashSet.Create (HeaderNames.XRequestedWith, headerName) }
+            CsrfPrevention = ValueSome { RequestHeaders = ImmutableHashSet.Create (AppPreflightHeader, headerName) }
     }
     let! error =
         Assert.ThrowsAsync<OptionsValidationException> (fun () ->
