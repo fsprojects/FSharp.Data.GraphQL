@@ -6,6 +6,7 @@ namespace FSharp.Data.GraphQL.Server.Relay
 open System
 open System.Globalization
 open System.Runtime.CompilerServices
+open System.Text
 open FSharp.Data.GraphQL.Types
 open FSharp.Data.GraphQL.Types.Patterns
 
@@ -259,12 +260,16 @@ module Cursor =
     /// <seealso cref="toOffset"/>
     /// <seealso cref="ofOffset"/>
     let tryToOffset (cursor : string) : int voption =
-        match cursor with
+        match tryDecodeGlobalId cursor with
         // Only ASCII digits, so neither a negative offset, which would index before the start of the data, nor
         // whitespace or culture-specific signs and separators get through. NumberStyles.None alone is not enough:
         // Int32.TryParse ignores trailing NUL characters
-        | GlobalId (Prefix, id) when id.Length > 0 && id |> String.forall (fun c -> c >= '0' && c <= '9') ->
-            match Int32.TryParse (id, NumberStyles.None, CultureInfo.InvariantCulture) with
+        | ValueSome (struct (typeName, id)) when
+            Ascii.Equals (typeName.Span, Prefix.AsSpan ())
+            && not id.IsEmpty
+            && not (id.Span.ContainsAnyExceptInRange (byte '0', byte '9'))
+            ->
+            match Int32.TryParse (id.Span, NumberStyles.None, CultureInfo.InvariantCulture) with
             | true, offset -> ValueSome offset
             // Too large for an Int32
             | false, _ -> ValueNone
