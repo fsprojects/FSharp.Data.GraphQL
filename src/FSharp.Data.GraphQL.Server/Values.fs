@@ -18,6 +18,8 @@ open FSharp.Data.GraphQL.Types
 open FSharp.Data.GraphQL.Types.Patterns
 open FSharp.Data.GraphQL.Validation
 
+/// The value that a type has for nothing: `ValueNone` for a value option, the default for another value type, and null for
+/// an option, whose `None` is null, and for any other reference type.
 let private wrapOptionalNone (outputType : Type) (inputType : Type) =
     if inputType.Name <> outputType.Name then
         if ReflectionHelper.isValueOptionType outputType then
@@ -30,20 +32,32 @@ let private wrapOptionalNone (outputType : Type) (inputType : Type) =
     else
         null
 
+/// <summary>
+/// Puts a value into the option that the output type has for it, takes it out of the option it is in, or changes one kind of
+/// option into the other, so that the value can be passed to what expects the output type.
+/// </summary>
+/// <remarks>
+/// The type of the value and the output type are known at run time only, so either of them may be <c>'T</c>, <c>option&lt;'T&gt;</c>
+/// or <c>voption&lt;'T&gt;</c>. A value that differs from the output type in more than the option is returned as it is.
+/// </remarks>
 let normalizeOptional (outputType : Type) value =
     match value with
+    // Nothing for any output type. None is here as well, since it is null at run time, so an option below is always Some
     | null -> wrapOptionalNone outputType typeof<obj>
     | value ->
         let inputType = value.GetType ()
+        // The name of a generic type does not have its arguments, so two options of any items have the same name
         if inputType.Name <> outputType.Name then
-            // Use only when option or voption so must not be null
+            // The 'T of the output type, which only an option or a value option uses below
             let expectedOutputType = outputType.GenericTypeArguments.FirstOrDefault ()
+            // 'T -> option<'T>: 3 -> Some 3
             if
                 ReflectionHelper.isOptionType outputType
                 && expectedOutputType.IsAssignableFrom inputType
             then
                 let some, _, _ = ReflectionHelper.optionOfType expectedOutputType
                 some value
+            // 'T -> voption<'T>: 3 -> ValueSome 3
             elif
                 ReflectionHelper.isValueOptionType outputType
                 && expectedOutputType.IsAssignableFrom inputType
@@ -51,23 +65,24 @@ let normalizeOptional (outputType : Type) value =
                 let valueSome, _, _ = ReflectionHelper.valueOptionOfType expectedOutputType
                 valueSome value
             else
-                // Use only when option or voption so must not be null
+                // The 'T of the type of the value, which only an option or a value option uses below
                 let actualInputType = inputType.GenericTypeArguments.FirstOrDefault ()
+                // option<'T> -> 'T: Some 3 -> 3
                 if
                     ReflectionHelper.isOptionType inputType
                     && outputType.IsAssignableFrom actualInputType
                 then
                     let _, _, getValue = ReflectionHelper.optionOfType actualInputType
-                    // none is null so it is already covered above
                     getValue value
+                // voption<'T> -> 'T: ValueSome 3 -> 3, ValueNone -> null. ValueNone is a structure, so it is not null when boxed
                 elif
                     ReflectionHelper.isValueOptionType inputType
                     && outputType.IsAssignableFrom actualInputType
                 then
                     let _, valueNone, getValue = ReflectionHelper.valueOptionOfType actualInputType
                     if value = valueNone then null else getValue value
-                // An option is converted into a value option and the other way round: a variable holds the items of
-                // its nullable list as options, while the list that they are copied into may have value options for items
+                // option<'T> -> voption<'T>: Some 3 -> ValueSome 3. A variable holds the items of its nullable list as options,
+                // while the list of the definition that they are copied into may have value options for items
                 elif
                     ReflectionHelper.isOptionType inputType
                     && ReflectionHelper.isValueOptionType outputType
@@ -75,8 +90,9 @@ let normalizeOptional (outputType : Type) value =
                 then
                     let _, _, getValue = ReflectionHelper.optionOfType actualInputType
                     let valueSome, _, _ = ReflectionHelper.valueOptionOfType expectedOutputType
-                    // none is null so it is already covered above
                     valueSome (getValue value)
+                // voption<'T> -> option<'T>: ValueSome 3 -> Some 3, ValueNone -> None, which is null. A default value may be
+                // a value option, while the parameter that gets it is an option
                 elif
                     ReflectionHelper.isValueOptionType inputType
                     && ReflectionHelper.isOptionType outputType
@@ -85,8 +101,10 @@ let normalizeOptional (outputType : Type) value =
                     let some, _, _ = ReflectionHelper.optionOfType expectedOutputType
                     let _, valueNone, getValue = ReflectionHelper.valueOptionOfType actualInputType
                     if value = valueNone then null else some (getValue value)
+                // The types do not differ in the option, such as int and string
                 else
                     value
+        // The same type, or options of the same kind: there is nothing to add or to take off
         else
             value
 
