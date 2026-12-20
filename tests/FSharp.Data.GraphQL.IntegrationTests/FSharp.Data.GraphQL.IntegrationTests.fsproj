@@ -27,6 +27,7 @@
     <Compile Include="TestHosts.fs" />
     <Compile Include="OperationErrorTests.fs" />
     <Compile Include="IntrospectionUpdateTests.fs" />
+    <Compile Include="CsrfPreventionTests.fs" />
     <Compile Include="ReservedScalarNameProviderTests.fs" />
     <Compile Include="InputDefaultValuesProviderTests.fs" />
     <Compile Include="LocalProviderTests.fs" />
@@ -34,7 +35,6 @@
     <Compile Include="SwapiLocalProviderTests.fs" />
     <Compile Include="SwapiRemoteProviderTests.fs" />
     <Compile Include="WebSocketTests.fs" />
-    <Compile Include="CsrfPreventionTests.fs" />
   </ItemGroup>
 
   <ItemGroup>

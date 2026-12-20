@@ -25,15 +25,15 @@ let private FileContent = "Hello, CSRF prevention!"
 type private RecordingHandler () =
     inherit HttpMessageHandler ()
 
-    let sent = ResizeArray<struct (HttpMethod * string list)>()
+    let sent = ResizeArray<struct (HttpMethod * string array)>()
 
     member _.Sent = sent
 
     override _.SendAsync (request : HttpRequestMessage, _ : CancellationToken) =
         let preflightValues =
             match request.Headers.TryGetValues CsrfPreventionHeaders.GraphQLPreflight with
-            | true, values -> List.ofSeq values
-            | false, _ -> []
+            | true, values -> Seq.toArray values
+            | false, _ -> [||]
         sent.Add (struct (request.Method, preflightValues))
         Task.FromResult (new HttpResponseMessage (HttpStatusCode.OK, Content = new StringContent ("""{"data":{}}""")))
 
@@ -56,15 +56,17 @@ let private createUpload () =
 let private assertPreflightSent (expectedValue : string) (handler : RecordingHandler) =
     Assert.NotEmpty handler.Sent
     for struct (_, values) in handler.Sent do
-        Assert.Equal<string> ([ expectedValue ], values)
+        Assert.Equal<string> ([| expectedValue |], values)
 
 [<Fact>]
 let ``The client sends no preflight header with a JSON request`` () : Task = task {
     // A browser preflights a JSON request anyway, and a browser-hosted client would need every server to allow the header
     let struct (handler, connection) = createRecordingConnection ()
     use _ = connection
+
     use! _ =
         GraphQLClient.sendRequestAsync CancellationToken.None connection (createRequest "query { hero { name } }" [||])
+
     let struct (_, values) = Assert.Single handler.Sent
     Assert.Empty values
 }
@@ -74,8 +76,10 @@ let ``The client sends the preflight header with a multipart file upload`` () : 
     let struct (handler, connection) = createRecordingConnection ()
     use _ = connection
     use upload = createUpload ()
+
     use! _ =
         GraphQLClient.sendMultipartRequestAsync CancellationToken.None connection (createRequest UploadMutation [| "file", box upload |])
+
     handler |> assertPreflightSent "1"
 }
 
@@ -83,8 +87,10 @@ let ``The client sends the preflight header with a multipart file upload`` () : 
 let ``The client sends the preflight header with an introspection request`` () : Task = task {
     let struct (handler, connection) = createRecordingConnection ()
     use _ = connection
+
     use! _ =
         GraphQLClient.sendIntrospectionRequestAsync CancellationToken.None connection ServerUrl Seq.empty
+
     handler |> assertPreflightSent "1"
 }
 
@@ -94,9 +100,11 @@ let ``The client keeps a preflight header the caller sets itself`` () : Task = t
     use _ = connection
     let request = {
         createRequest "query { hero { name } }" [||] with
-            HttpHeaders = [ CsrfPreventionHeaders.GraphQLPreflight, "custom" ]
+            HttpHeaders = [| CsrfPreventionHeaders.GraphQLPreflight, "custom" |]
     }
+
     use! _ = GraphQLClient.sendRequestAsync CancellationToken.None connection request
+
     handler |> assertPreflightSent "custom"
 }
 
@@ -104,12 +112,14 @@ let ``The client keeps a preflight header the caller sets itself`` () : Task = t
 let ``The client keeps a preflight header the caller sets itself with an introspection request`` () : Task = task {
     let struct (handler, connection) = createRecordingConnection ()
     use _ = connection
-    let headers = [ CsrfPreventionHeaders.GraphQLPreflight, "custom" ]
+    let headers = [| CsrfPreventionHeaders.GraphQLPreflight, "custom" |]
+
     use! _ = GraphQLClient.sendIntrospectionRequestAsync CancellationToken.None connection ServerUrl headers
+
     // The GET succeeds, so the client does not fall back to a POST
     let struct (method, values) = Assert.Single handler.Sent
     Assert.Equal (HttpMethod.Get, method)
-    Assert.Equal<string> ([ "custom" ], values)
+    Assert.Equal<string> ([| "custom" |], values)
 }
 
 [<Fact>]
@@ -118,10 +128,12 @@ let ``The client keeps a preflight header the caller sets as a default of its HT
     let httpClient = new HttpClient (handler)
     httpClient.DefaultRequestHeaders.Add (CsrfPreventionHeaders.GraphQLPreflight, "custom")
     use connection = new GraphQLClientConnection (httpClient, true)
-    use! _ = GraphQLClient.sendIntrospectionRequestAsync CancellationToken.None connection ServerUrl Seq.empty
     use upload = createUpload ()
+
+    use! _ = GraphQLClient.sendIntrospectionRequestAsync CancellationToken.None connection ServerUrl Seq.empty
     use! _ =
         GraphQLClient.sendMultipartRequestAsync CancellationToken.None connection (createRequest UploadMutation [| "file", box upload |])
+
     handler |> assertPreflightSent "custom"
 }
 
@@ -139,8 +151,10 @@ let private createUploadContent () =
 let ``Server blocks a multipart file upload without a preflight header`` () : Task = task {
     use httpClient = TestHosts.createIntegrationHttpClient ()
     use content = createUploadContent ()
+
     use! response = httpClient.PostAsync ("/", content)
     let! body = response.Content.ReadAsStringAsync ()
+
     Assert.Equal (HttpStatusCode.BadRequest, response.StatusCode)
     Assert.Contains ("blocked as a potential Cross-Site Request Forgery (CSRF)", body, StringComparison.Ordinal)
 }
@@ -151,8 +165,10 @@ let ``Server executes a multipart file upload with a preflight header`` () : Tas
     use content = createUploadContent ()
     use request = new HttpRequestMessage (HttpMethod.Post, "/", Content = content)
     request.Headers.Add (CsrfPreventionHeaders.GraphQLPreflight, "1")
+
     use! response = httpClient.SendAsync request
     let! body = response.Content.ReadAsStringAsync ()
+
     Assert.Equal (HttpStatusCode.OK, response.StatusCode)
     Assert.Contains (FileContent, body, StringComparison.Ordinal)
 }
@@ -166,8 +182,10 @@ let ``Server executes a multipart file upload the GraphQL client sends`` () : Ta
         createRequest UploadMutation [| "file", box upload |] with
             ServerUrl = TestHosts.integrationServerUrl
     }
+
     // The client throws on a status code other than success, so a blocked upload fails here
     use! response = GraphQLClient.sendMultipartRequestAsync CancellationToken.None connection request
     let! body = response.Content.ReadAsStringAsync ()
+
     Assert.Contains (FileContent, body, StringComparison.Ordinal)
 }

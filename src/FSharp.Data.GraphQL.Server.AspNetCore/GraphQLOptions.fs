@@ -37,8 +37,9 @@ type GraphQLTransportWSOptions = {
 /// even though it cannot read the response.
 /// </para>
 /// <para>
-/// The request handler therefore rejects every request with such a <c>Content-Type</c> with <c>400 Bad Request</c>, unless
-/// it carries one of the <see cref="RequestHeaders"/> with a non-empty value. A browser never sends a custom header to
+/// The request handler therefore rejects every request with such a <c>Content-Type</c>, or with one that is not a valid
+/// media type and shows nothing about a preflight, with <c>400 Bad Request</c>, unless it carries one of the
+/// <see cref="RequestHeaders"/> with a non-empty value. A browser never sends a custom header to
 /// another site without a preflight, which the CORS policy of the server then allows or refuses. The method of a request is
 /// not checked, since a middleware overriding the method from a form field would turn a form posted from another site into
 /// a request with any method; only a CORS preflight itself always passes.
@@ -54,6 +55,11 @@ type CsrfPreventionOptions = {
     /// Every name must make a browser preflight the request that carries it: a name that a browser sends without one, such
     /// as <c>Content-Type</c>, <c>Origin</c> or any <c>Sec-</c> header, is rejected with an
     /// <see cref="Microsoft.Extensions.Options.OptionsValidationException"/> when the options are built.
+    /// </para>
+    /// <para>
+    /// Only the clients of the server may set it. A header that a proxy in front of the server adds to the requests it
+    /// forwards, such as <c>X-Forwarded-For</c> or <c>X-Request-ID</c>, would let forged requests through, and the server
+    /// cannot tell that it comes from the proxy.
     /// </para>
     /// </summary>
     RequestHeaders : ImmutableHashSet<string>
@@ -94,9 +100,13 @@ type GraphQLOptions<'Root> = {
     WebsocketOptions : GraphQLTransportWSOptions
     /// <summary>
     /// The protection of the HTTP endpoint against cross-site request forgery, <see cref="CsrfPreventionOptions.Default"/>
-    /// unless configured otherwise. <c>ValueNone</c> turns it off, for example for a server that only serves clients
-    /// other than browsers or whose requests are never authenticated by anything that a browser attaches by itself,
-    /// such as cookies, HTTP authentication or a TLS client certificate.
+    /// unless configured otherwise.
+    /// <para>
+    /// <c>ValueNone</c> turns it off, which is safe only when a page of another site gains nothing by sending requests
+    /// through the browser of a user: the server must neither authenticate requests by anything that a browser attaches by
+    /// itself, such as cookies, HTTP authentication or a TLS client certificate, nor rely on where it can be reached from,
+    /// such as the local machine, an internal network or a list of allowed IP addresses.
+    /// </para>
     /// </summary>
     CsrfPrevention : CsrfPreventionOptions voption
 } with

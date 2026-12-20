@@ -25,7 +25,7 @@ open FSharp.Data.GraphQL.Shared
 module private DeferredEventLogging =
 
     /// The path of a deferred event as one string for the log, its segments joined as GraphQL error paths print them
-    let formatPath (path : obj list) = String.Join<obj>("/", path)
+    let formatPath (path : obj list) = String.Join<obj> ("/", path)
 
 /// <summary>
 /// Recognizes the requests a browser sends to another site without a CORS preflight, following the
@@ -72,27 +72,20 @@ module internal CsrfPrevention =
         && hasHeader request.Headers HeaderNames.AccessControlRequestMethod
 
     /// <summary>
-    /// Whether a browser sends a request with this <c>Content-Type</c> to another site without a CORS preflight: when there
-    /// is none, or when its media type without the parameters is one of the simple ones, compared case-insensitively.
+    /// Whether a browser may have sent a request with this <c>Content-Type</c> to another site without a CORS preflight:
+    /// always, unless it is one valid media type that, without its parameters, is none of the simple ones.
     /// </summary>
+    /// <remarks>
+    /// The Fetch standard has a browser preflight a value that it cannot read as a media type, such as an empty one or two
+    /// joined by a comma. The protection does not rely on every browser, and every proxy that rewrites the header, getting
+    /// such a value right: no GraphQL client sends one.
+    /// </remarks>
     let isPreflightFreeContentType (contentType : string | null) =
-        match contentType with
-        | null -> true
-        | contentType ->
-            // The Fetch standard reads the media type as everything before the parameters with the HTTP whitespace around it
-            // trimmed. A value it cannot parse is not safelisted, so the browser preflights it, and this reading, which never
-            // fails, at worst rejects a malformed value a browser would not have sent without a preflight anyway.
-            let span = contentType.AsSpan ()
-            let mediaType =
-                match MemoryExtensions.IndexOf (span, ';') with
-                | -1 -> span
-                | parametersStart -> span.Slice (0, parametersStart)
-            let mediaType = MemoryExtensions.Trim (mediaType, " \t\r\n".AsSpan())
-            let mutable isSimple = false
-            for simpleMediaType in preflightFreeMediaTypes do
-                if MemoryExtensions.Equals (mediaType, simpleMediaType.AsSpan (), StringComparison.OrdinalIgnoreCase) then
-                    isSimple <- true
-            isSimple
+        match MediaTypeHeaderValue.TryParse (StringSegment contentType) with
+        | true, mediaType ->
+            preflightFreeMediaTypes
+            |> Seq.exists (fun simpleMediaType -> mediaType.MediaType.Equals (simpleMediaType, StringComparison.OrdinalIgnoreCase))
+        | false, _ -> true
 
     /// Whether the request carries any of the headers with a non-empty value
     let hasAnyHeader (headers : IHeaderDictionary) (headerNames : ImmutableHashSet<string>) =
@@ -133,8 +126,6 @@ module internal CsrfPrevention =
                 HeaderNames.Origin
                 HeaderNames.Pragma
                 "Priority"
-                // Android WebView adds it to requests on its own
-                HeaderNames.XRequestedWith
                 "Purpose"
                 HeaderNames.Range
                 HeaderNames.Referer
@@ -146,6 +137,10 @@ module internal CsrfPrevention =
                 HeaderNames.UpgradeInsecureRequests
                 HeaderNames.UserAgent
                 HeaderNames.Via
+                // Android WebView adds it to requests on its own
+                HeaderNames.XRequestedWith
+                // Chromium adds it to a request that it has intervened in, and its older versions let a page set it
+                "Intervention"
                 // Client hints, which the Fetch standard has safelisted
                 "Device-Memory"
                 "DPR"
@@ -158,16 +153,12 @@ module internal CsrfPrevention =
             }
         )
 
-    /// The characters that a token of an HTTP field name consists of besides ASCII letters and digits
-    [<Literal>]
-    let private TokenPunctuation = "!#$%&'*+-.^_`|~"
-
+    /// Whether the text is the name of an HTTP header: a token, as the name of a header parameter is
     let private isHeaderName (headerName : string) =
-        headerName.Length > 0
-        && headerName
-           |> Seq.forall (fun character ->
-               Char.IsAsciiLetterOrDigit character
-               || TokenPunctuation.Contains (character, StringComparison.Ordinal))
+        match NameValueHeaderValue.TryParse (StringSegment headerName) with
+        // A name that is cut short by a value or by white space is not a token
+        | true, parameter -> parameter.Name.Equals (headerName, StringComparison.Ordinal)
+        | false, _ -> false
 
     /// Whether a request to another site can carry the header without a CORS preflight, so that the header does not tell a
     /// request a browser preflighted from a forged one
@@ -204,7 +195,7 @@ module internal CsrfPrevention =
 
     /// The part of the error message of a blocked request that does not depend on the options
     let private contentTypeAdvice =
-        $"specify a '{HeaderNames.ContentType}' header with a media type that is not one of {joinSorted preflightFreeMediaTypes}"
+        $"specify one '{HeaderNames.ContentType}' header with a valid media type that is not one of {joinSorted preflightFreeMediaTypes}"
 
     /// The error message of a blocked request, modeled on Apollo Server's, telling the client how to get through
     let blockedRequestMessage (headerNames : ImmutableHashSet<string>) =
@@ -279,7 +270,8 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
 
                         if logger.IsEnabled LogLevel.Trace then
                             logger.LogTrace ("GraphQL deferred errors:\n{errors}\nGraphQL deferred data:\n{data}", errors, serializeIndented data)
-                    | DeferredCompleted path -> logger.LogDebug ("Completed GraphQL deferred field at path: {path}", formatPath path)
+                    | DeferredCompleted path ->
+                        logger.LogDebug ("Completed GraphQL deferred field at path: {path}", formatPath path)
                     | DeferredFragmentPending (path, label, fragmentId) ->
                         logger.LogDebug (
                             "Announced GraphQL deferred fragment #{fragmentId} (label: {label}) at path: {path}",
@@ -291,11 +283,7 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
                         logger.LogDebug ("Produced GraphQL deferred fragment #{fragmentId} result for path: {path}", fragmentId, formatPath path)
 
                         if logger.IsEnabled LogLevel.Trace then
-                            logger.LogTrace (
-                                "GraphQL deferred fragment errors:\n{errors}\nGraphQL deferred fragment data:\n{data}",
-                                errors,
-                                serializeIndented (data |> ValueOption.toObj)
-                            )
+                            logger.LogTrace ("GraphQL deferred fragment errors:\n{errors}\nGraphQL deferred fragment data:\n{data}", errors, serializeIndented (data |> ValueOption.toObj))
                     | DeferredFragmentCompleted (path, fragmentId) ->
                         logger.LogDebug ("Completed GraphQL deferred fragment #{fragmentId} at path: {path}", fragmentId, formatPath path))
 
@@ -467,10 +455,10 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
 
     /// <summary>
     /// Rejects a request a browser could have sent from a page of another site without a CORS preflight: a request with no
-    /// <c>Content-Type</c>, or with <c>application/x-www-form-urlencoded</c>, <c>multipart/form-data</c> or
-    /// <c>text/plain</c>, whatever its method, that carries none of the <see cref="CsrfPreventionOptions.RequestHeaders"/>
-    /// with a non-empty value. Every other request passes when <see cref="GraphQLOptions{Root}.CsrfPrevention"/> is
-    /// <c>ValueNone</c>.
+    /// <c>Content-Type</c>, with one that is not a valid media type, or with <c>application/x-www-form-urlencoded</c>,
+    /// <c>multipart/form-data</c> or <c>text/plain</c>, whatever its method, that carries none of the
+    /// <see cref="CsrfPreventionOptions.RequestHeaders"/> with a non-empty value. Nothing is rejected when
+    /// <see cref="GraphQLOptions{Root}.CsrfPrevention"/> is <c>ValueNone</c>.
     /// <para>
     /// A CORS preflight carries no operation, so it is not to be executed either, whatever the options.
     /// </para>
@@ -516,9 +504,6 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
     default handler.HandleAsync () : Task<Result<IResult, IResult>> = taskResult {
         if ctx.RequestAborted.IsCancellationRequested then
             return TypedResults.Empty
-        // A CORS preflight only asks whether a request may be sent: it carries no operation, so nothing is executed
-        elif CsrfPrevention.isCorsPreflight ctx.Request then
-            return TypedResults.NoContent ()
         else
             do! handler.CheckCsrfPrevention ()
             match! handler.CheckOperationType () with

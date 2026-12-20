@@ -119,6 +119,7 @@
     <Compile Include="AspNetCore/InvalidMessageTests.fs" />
     <Compile Include="AspNetCore/SerializationTests.fs" />
     <Compile Include="AspNetCore/RequestHandlerExtensibilityTests.fs" />
+    <Compile Include="AspNetCore/CsrfPreventionTests.fs" />
     <Compile Include="AspNetCore/IncrementalDeliveryTests.fs" />
     <Compile Include="AspNetCore/IncrementalDeliveryEndToEndTests.fs" />
     <Compile Include="AspNetCore/SubscriptionWorkerTests.fs" />
@@ -132,7 +133,6 @@
     <Compile Include="ValidationDoSTests\InputValueTests.fs" />
     <Compile Include="ValidationDoSTests\OperationTests.fs" />
     <Compile Include="ParserLimitsTests.fs" />
-    <Compile Include="AspNetCore/CsrfPreventionTests.fs" />
     <Compile Include="AssemblyInfo.fs" />
   </ItemGroup>
 

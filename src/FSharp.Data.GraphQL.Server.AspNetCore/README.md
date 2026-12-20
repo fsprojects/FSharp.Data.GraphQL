@@ -45,7 +45,7 @@ type Startup private () =
             .UseGiraffeErrorHandler(errorHandler)
             .UseWebSockets()
             .UseWebSocketsForGraphQL<Root>() // STEP 2: using the GraphQL websocket middleware
-            .UseGiraffe (HttpHandlers.handleGraphQL<Root>)
+            .UseGiraffe (HttpHandlers.graphQL<Root>)
 
     member val Configuration : IConfiguration = null with get, set
 
@@ -93,7 +93,7 @@ Finally run the server (e.g. make it listen at `localhost:8086`).
 
 A browser sends some requests to another site without asking that site first through a [CORS preflight](https://developer.mozilla.org/en-US/docs/Glossary/Preflight_request), and with the cookies of that site: a `GET`, `HEAD` or `POST` request without custom headers whose `Content-Type` is missing or one of `application/x-www-form-urlencoded`, `multipart/form-data` and `text/plain`. A page of any other site could use such a request to run an operation on behalf of a user signed in to your API.
 
-Like Apollo Server's `csrfPrevention`, the GraphQL HTTP handler therefore rejects every request with such a `Content-Type`, or without one, with `400 Bad Request` and a GraphQL error whose `extensions.code` is `BAD_REQUEST`, unless it carries a non-empty value in one of these headers:
+Like Apollo Server's `csrfPrevention`, the GraphQL HTTP handler therefore rejects every request with such a `Content-Type`, without one, or with one that is not a valid media type, with `400 Bad Request` and a GraphQL error whose `extensions.code` is `BAD_REQUEST`, unless it carries a non-empty value in one of these headers:
 
 * `GraphQL-Preflight`, which the GraphQL client provider of this library sends with its `GET` requests and file uploads
 * `Apollo-Require-Preflight` and `X-Apollo-Operation-Name`, the headers Apollo Server accepts, so that clients written for it work unchanged
@@ -102,7 +102,9 @@ A browser never sends a custom header to another site without a preflight, which
 
 WebSocket connections are handled by the WebSocket middleware and are not checked. A browser opens a WebSocket connection to another site with the cookies of that site too, so a server that authenticates its WebSocket connections through cookies must check their `Origin` header itself.
 
-The protection is on by default. Configure it through `GraphQLOptions.CsrfPrevention`, either to accept other headers or, for a server that is never called by browsers or whose requests are never authenticated by anything that a browser attaches by itself, such as cookies, HTTP authentication or a TLS client certificate, to turn it off. A header you accept must be one that makes a browser preflight the request: names a browser can send without a preflight, such as `Content-Type`, `Origin`, `X-Requested-With` or any `Sec-` header, are rejected with an `OptionsValidationException`, and every client has to set your header itself:
+The protection is on by default. Configure it through `GraphQLOptions.CsrfPrevention`, either to accept other headers or to turn it off. Turn it off only when a page of another site gains nothing by sending requests through the browser of a user: your server must neither authenticate requests by anything that a browser attaches by itself, such as cookies, HTTP authentication or a TLS client certificate, nor rely on where it can be reached from, such as the local machine, an internal network or a list of allowed IP addresses.
+
+A header you accept must be one that makes a browser preflight the request, and only your clients may set it. Names a browser can send without a preflight, such as `Content-Type`, `Origin`, `X-Requested-With` or any `Sec-` header, are rejected with an `OptionsValidationException`. A header that a proxy in front of your server adds to the requests it forwards, such as `X-Forwarded-For` or `X-Request-ID`, would let forged requests through, and the server cannot tell that it comes from the proxy:
 
 ```fsharp
 open System.Collections.Immutable

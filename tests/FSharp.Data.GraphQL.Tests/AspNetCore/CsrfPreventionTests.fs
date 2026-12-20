@@ -11,7 +11,6 @@ open System.Text
 open System.Text.Json
 open System.Threading.Tasks
 open Microsoft.AspNetCore.Http
-open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Options
 open Microsoft.Extensions.Primitives
 open Microsoft.Net.Http.Headers
@@ -19,6 +18,7 @@ open Xunit
 
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Server.AspNetCore
+open FSharp.Data.GraphQL.Tests.AspNetCore.RequestHandlerExtensibilityTests
 
 [<Literal>]
 let private Boundary = "csrf-test-boundary"
@@ -32,7 +32,7 @@ let private operationJson = JsonSerializer.Serialize {| query = "query { hero(id
 /// </summary>
 let private bodyOf (encoding : string) : Task<byte array> =
     match encoding with
-    | "form" -> (new FormUrlEncodedContent ([ KeyValuePair ("operations", operationJson) ])).ReadAsByteArrayAsync()
+    | "form" -> (new FormUrlEncodedContent ([| KeyValuePair ("operations", operationJson) |])).ReadAsByteArrayAsync()
     | "multipart" ->
         let content = new MultipartFormDataContent (Boundary)
         content.Add (new StringContent (operationJson), "operations")
@@ -41,41 +41,30 @@ let private bodyOf (encoding : string) : Task<byte array> =
     | encoding -> raise (ArgumentOutOfRangeException (nameof encoding, encoding, "Unknown request body encoding"))
 
 /// <summary>
-/// Runs one request through the handler that the real <c>AddGraphQL</c> registration provides, executes the
+/// Runs one request through the handler that the real registration of the services provides, executes the
 /// <see cref="IResult"/> it returns into the response, as the Giraffe and Oxpecker integrations do, and returns the
-/// response status code with its JSON body.
+/// status code of the response with its JSON body.
 /// </summary>
 let private send
-    (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>)
+    (configureOptions : GraphQLOptions<Root> -> GraphQLOptions<Root>)
     (method : string)
-    (contentType : string voption)
-    (headers : (string * string) list)
+    (headers : struct (string * string) array)
     (body : byte array)
     : Task<struct (int * JsonElement)> = task {
-    let services = ServiceCollection ()
-    services.AddLogging () |> ignore
-    services.AddGraphQL<Root>(TestSchema.executor, (fun _ -> { RequestId = "test" }), configure = Func<_, _> configure)
-    |> ignore
-    use serviceProvider = services.BuildServiceProvider ()
-    use scope = serviceProvider.CreateScope ()
-
-    let ctx = DefaultHttpContext (RequestServices = scope.ServiceProvider)
-    ctx.Request.Method <- method
-    ctx.Request.Path <- PathString "/graphql"
-    contentType
-    |> ValueOption.iter (fun contentType -> ctx.Request.ContentType <- contentType)
     // A header given several times is one header with several values
-    for header in headers.ToLookup ((fun (name, _) -> name), (fun (_, value : string) -> value), StringComparer.OrdinalIgnoreCase) do
-        ctx.Request.Headers[header.Key] <- StringValues (Seq.toArray header)
-    ctx.Request.Body <- new MemoryStream (body)
-    ctx.Request.ContentLength <- int64 body.Length
+    let headersByName =
+        headers.ToLookup ((fun struct (name, _) -> name), (fun struct (_, value) -> value), StringComparer.OrdinalIgnoreCase)
+    let struct (handler, _, ctx, scope) =
+        createConfiguredHandlerFor<DefaultGraphQLRequestHandler<Root>> configureOptions (fun ctx ->
+            ctx.Request.Method <- method
+            for header in headersByName do
+                ctx.Request.Headers[header.Key] <- StringValues (Seq.toArray header)
+            ctx.Request.Body <- new MemoryStream (body)
+            ctx.Request.ContentLength <- int64 body.Length
+        )
+    use _ = scope
     use responseBody = new MemoryStream ()
     ctx.Response.Body <- responseBody
-
-    // The handler captures `httpContextAccessor.HttpContext` in its own constructor, so the accessor
-    // must carry the request's HttpContext before the handler is resolved from the container.
-    scope.ServiceProvider.GetRequiredService<IHttpContextAccessor>().HttpContext <- ctx
-    let handler = scope.ServiceProvider.GetRequiredService<GraphQLRequestHandler<Root>>()
 
     let! outcome = handler.HandleAsync ()
     let result =
@@ -96,6 +85,16 @@ let private sendWithDefaults = send id
 
 let private withoutCsrfPrevention (options : GraphQLOptions<Root>) = { options with CsrfPrevention = ValueNone }
 
+let private withRequestHeaders (headerNames : string array) (options : GraphQLOptions<Root>) = {
+    options with
+        CsrfPrevention = ValueSome { RequestHeaders = ImmutableHashSet.CreateRange headerNames }
+}
+
+let private contentType (value : string) = struct (HeaderNames.ContentType, value)
+
+/// The preflight header that the GraphQL client of this repository sends
+let private preflight = struct (CsrfPreventionHeaders.GraphQLPreflight, "1")
+
 /// The response body for a failure message, cut short so that a whole introspection result does not drown the message
 let private describe (body : JsonElement) =
     let text = body.GetRawText ()
@@ -109,11 +108,13 @@ let private assertBlocked (struct (statusCode : int, body : JsonElement)) =
     Assert.Equal (StatusCodes.Status400BadRequest, statusCode)
     let hasData, _ = body.TryGetProperty "data"
     Assert.False (hasData, $"Expected a blocked request to produce no data, but got: {describe body}")
+
     match body.TryGetProperty "errors" with
     | true, errors ->
         let error = Assert.Single (errors.EnumerateArray ())
         let message = error.GetProperty("message").GetString()
         Assert.Contains ("blocked as a potential Cross-Site Request Forgery (CSRF)", message, StringComparison.Ordinal)
+
         // The code Apollo Server reports a blocked request with, which clients written for it may match
         Assert.Equal (CsrfPrevention.BlockedRequestCode, error.GetProperty("extensions").GetProperty("code").GetString ())
         message
@@ -126,6 +127,7 @@ let private assertExecuted (rootField : string) (struct (statusCode : int, body 
     Assert.Equal (StatusCodes.Status200OK, statusCode)
     let hasErrors, _ = body.TryGetProperty "errors"
     Assert.False (hasErrors, $"Expected the request to be executed without errors, but got: {describe body}")
+
     match body.TryGetProperty "data" with
     | true, data ->
         let hasRootField, _ = data.TryGetProperty rootField
@@ -139,76 +141,132 @@ let private assertOperationExecuted = assertExecuted "hero"
 let private assertIntrospectionExecuted = assertExecuted "__schema"
 
 /// Every simple Content-Type, in spellings a browser may send, with the encoding of a body the handler reads for it
-let simpleContentTypes : obj array list = [
-    [| box MediaTypeNames.Text.Plain; box "json" |]
-    [| box $"{MediaTypeNames.Text.Plain};charset=UTF-8"; box "json" |]
-    // Spelled out, as its case differs from the constant on purpose
-    [| box "Text/Plain"; box "json" |]
-    [| box $" {MediaTypeNames.Text.Plain} ; charset=utf-8"; box "json" |]
-    [| box MediaTypeNames.Application.FormUrlEncoded; box "form" |]
-    [|
-        box (MediaTypeNames.Application.FormUrlEncoded.ToUpperInvariant () + "; charset=utf-8")
-        box "form"
+let simpleContentTypes =
+    TheoryData<string, string> [|
+        struct (MediaTypeNames.Text.Plain, "json")
+        struct ($"{MediaTypeNames.Text.Plain};charset=UTF-8", "json")
+        // Spelled out, as its case differs from the constant on purpose
+        struct ("Text/Plain", "json")
+        struct ($" {MediaTypeNames.Text.Plain} ; charset=utf-8", "json")
+        struct (MediaTypeNames.Application.FormUrlEncoded, "form")
+        struct (MediaTypeNames.Application.FormUrlEncoded.ToUpperInvariant () + "; charset=utf-8", "form")
+        struct ($"{MediaTypeNames.Multipart.FormData}; boundary={Boundary}", "multipart")
+        // Spelled out, as its case differs from the constant on purpose
+        struct ($"Multipart/Form-Data; boundary=\"{Boundary}\"", "multipart")
     |]
-    [| box $"{MediaTypeNames.Multipart.FormData}; boundary={Boundary}"; box "multipart" |]
-    // Spelled out, as its case differs from the constant on purpose
-    [| box $"Multipart/Form-Data; boundary=\"{Boundary}\""; box "multipart" |]
-]
-
-/// A header of an application, which only its own clients send
-[<Literal>]
-let private AppPreflightHeader = "X-App-Preflight"
 
 [<Theory>]
 [<MemberData(nameof simpleContentTypes)>]
-let ``POST with a content type a browser does not preflight is blocked without a preflight header`` (contentType : string, encoding : string) : Task =
+let ``POST with a content type a browser does not preflight is blocked without a preflight header`` (mediaType : string, encoding : string) : Task =
     task {
         let! body = bodyOf encoding
-        let! response = sendWithDefaults HttpMethods.Post (ValueSome contentType) [] body
+
+        let! response = sendWithDefaults HttpMethods.Post [| contentType mediaType |] body
+
         assertBlocked response |> ignore
     }
 
 [<Theory>]
 [<MemberData(nameof simpleContentTypes)>]
-let ``POST with a content type a browser does not preflight is executed with a preflight header`` (contentType : string, encoding : string) : Task =
+let ``POST with a content type a browser does not preflight is executed with a preflight header`` (mediaType : string, encoding : string) : Task =
     task {
         let! body = bodyOf encoding
-        let! response =
-            sendWithDefaults HttpMethods.Post (ValueSome contentType) [ CsrfPreventionHeaders.GraphQLPreflight,"1" ] body
+
+        let! response = sendWithDefaults HttpMethods.Post [| contentType mediaType; preflight |] body
+
         assertOperationExecuted response
     }
+
+/// The values of Content-Type headers that are not one valid media type, so that they do not show whether a browser preflighted
+/// the request that carries them
+let invalidContentTypes =
+    TheoryData<string array> [|
+        [| "" |]
+        [| "garbage" |]
+        [| $"{MediaTypeNames.Text.Plain} a" |]
+        [| $"{MediaTypeNames.Text.Plain}, {MediaTypeNames.Text.Plain}" |]
+        [| $"{MediaTypeNames.Text.Plain},{MediaTypeNames.Application.Json}" |]
+        [| $"{MediaTypeNames.Text.Plain};,{MediaTypeNames.Application.Json}" |]
+        [| MediaTypeNames.Text.Plain; MediaTypeNames.Text.Plain |]
+        [| MediaTypeNames.Text.Plain; MediaTypeNames.Application.Json |]
+        [| MediaTypeNames.Application.Json; MediaTypeNames.Text.Plain |]
+    |]
+
+[<Theory>]
+[<MemberData(nameof invalidContentTypes)>]
+let ``POST with a content type that is not one media type is blocked without a preflight header`` (values : string array) : Task = task {
+    let! body = bodyOf "json"
+
+    let! response = sendWithDefaults HttpMethods.Post (values |> Array.map contentType) body
+
+    assertBlocked response |> ignore
+}
+
+[<Theory>]
+[<MemberData(nameof invalidContentTypes)>]
+let ``POST with a content type that is not one media type is executed with a preflight header`` (values : string array) : Task = task {
+    let! body = bodyOf "json"
+
+    let! response =
+        sendWithDefaults
+            HttpMethods.Post
+            [|
+                yield! values |> Seq.map contentType
+                preflight
+            |]
+            body
+
+    assertOperationExecuted response
+}
 
 [<Fact>]
 let ``POST without a content type is blocked without a preflight header`` () : Task = task {
     let! body = bodyOf "json"
-    let! response = sendWithDefaults HttpMethods.Post ValueNone [] body
+
+    let! response = sendWithDefaults HttpMethods.Post [||] body
+
     assertBlocked response |> ignore
 }
 
 [<Fact>]
 let ``POST without a content type is executed with a preflight header`` () : Task = task {
     let! body = bodyOf "json"
-    let! response = sendWithDefaults HttpMethods.Post ValueNone [ CsrfPreventionHeaders.GraphQLPreflight,"1" ] body
+
+    let! response = sendWithDefaults HttpMethods.Post [| preflight |] body
+
     assertOperationExecuted response
 }
 
 [<Fact>]
 let ``POST with an empty preflight header is blocked`` () : Task = task {
     let! body = bodyOf "json"
+
     let! response =
-        sendWithDefaults HttpMethods.Post (ValueSome MediaTypeNames.Text.Plain) [ CsrfPreventionHeaders.GraphQLPreflight,"" ] body
+        sendWithDefaults
+            HttpMethods.Post
+            [|
+                contentType MediaTypeNames.Text.Plain
+                struct (CsrfPreventionHeaders.GraphQLPreflight, "")
+            |]
+            body
+
     assertBlocked response |> ignore
 }
 
 [<Fact>]
 let ``POST with a preflight header sent twice with empty values is blocked`` () : Task = task {
     let! body = bodyOf "json"
+
     let! response =
         sendWithDefaults
             HttpMethods.Post
-            (ValueSome MediaTypeNames.Text.Plain)
-            [ CsrfPreventionHeaders.GraphQLPreflight, ""; CsrfPreventionHeaders.GraphQLPreflight, "" ]
+            [|
+                contentType MediaTypeNames.Text.Plain
+                struct (CsrfPreventionHeaders.GraphQLPreflight, "")
+                struct (CsrfPreventionHeaders.GraphQLPreflight, "")
+            |]
             body
+
     assertBlocked response |> ignore
 }
 
@@ -220,85 +278,125 @@ let ``POST with a preflight header sent twice with empty values is blocked`` () 
 [<InlineData(CsrfPreventionHeaders.ApolloOperationName)>]
 let ``Each default preflight header lets a request a browser does not preflight through`` (headerName : string) : Task = task {
     let! body = bodyOf "json"
-    let! response = sendWithDefaults HttpMethods.Post (ValueSome MediaTypeNames.Text.Plain) [ headerName, "true" ] body
+
+    let! response =
+        sendWithDefaults HttpMethods.Post [| contentType MediaTypeNames.Text.Plain; struct (headerName, "true") |] body
+
     assertOperationExecuted response
 }
 
 [<Fact>]
 let ``GET is blocked without a preflight header`` () : Task = task {
-    let! response = sendWithDefaults HttpMethods.Get ValueNone [] [||]
+    let! response = sendWithDefaults HttpMethods.Get [||] [||]
+
     assertBlocked response |> ignore
 }
 
 [<Fact>]
 let ``GET is executed with a preflight header`` () : Task = task {
-    let! response = sendWithDefaults HttpMethods.Get ValueNone [ CsrfPreventionHeaders.GraphQLPreflight,"1" ] [||]
+    let! response = sendWithDefaults HttpMethods.Get [| preflight |] [||]
+
     assertIntrospectionExecuted response
 }
 
 [<Fact>]
 let ``GET with a content type a browser preflights is executed without a preflight header`` () : Task = task {
-    let! response = sendWithDefaults HttpMethods.Get (ValueSome MediaTypeNames.Application.Json) [] [||]
+    let! response = sendWithDefaults HttpMethods.Get [| contentType MediaTypeNames.Application.Json |] [||]
+
     assertIntrospectionExecuted response
 }
 
 [<Theory>]
 [<InlineData(MediaTypeNames.Application.Json)>]
 [<InlineData(MediaTypeNames.Application.Json + "; charset=utf-8")>]
+[<InlineData(MediaTypeNames.Application.Json + ";")>]
 // The media type of the GraphQL over HTTP specification, which nothing names yet
 [<InlineData("application/graphql-response+json")>]
-let ``POST with a content type a browser preflights is executed without a preflight header`` (contentType : string) : Task = task {
+let ``POST with a content type a browser preflights is executed without a preflight header`` (mediaType : string) : Task = task {
     let! body = bodyOf "json"
-    let! response = sendWithDefaults HttpMethods.Post (ValueSome contentType) [] body
+
+    let! response = sendWithDefaults HttpMethods.Post [| contentType mediaType |] body
+
     assertOperationExecuted response
 }
+
+/// The headers of the CORS preflight that a browser sends before a POST request
+let private corsPreflightHeaders = [|
+    struct (HeaderNames.Origin, "https://example.com")
+    struct (HeaderNames.AccessControlRequestMethod, HttpMethods.Post)
+|]
 
 [<Fact>]
 let ``A CORS preflight is answered without executing anything`` () : Task = task {
     // A preflight is an OPTIONS request without the custom headers of the request it asks about, so it must not be blocked
     let! body = bodyOf "json"
+
     let! struct (statusCode, responseBody) =
         sendWithDefaults
             HttpMethods.Options
-            (ValueSome MediaTypeNames.Text.Plain)
-            [ HeaderNames.Origin, "https://example.com"; HeaderNames.AccessControlRequestMethod, HttpMethods.Post ]
+            [|
+                yield! corsPreflightHeaders
+                contentType MediaTypeNames.Text.Plain
+            |]
             body
+
     Assert.Equal (StatusCodes.Status204NoContent, statusCode)
     Assert.Equal (JsonValueKind.Undefined, responseBody.ValueKind)
 }
 
 [<Fact>]
+let ``A CORS preflight is answered without executing anything when CSRF prevention is off`` () : Task = task {
+    let! struct (statusCode, responseBody) = send withoutCsrfPrevention HttpMethods.Options corsPreflightHeaders [||]
+
+    Assert.Equal (StatusCodes.Status204NoContent, statusCode)
+    Assert.Equal (JsonValueKind.Undefined, responseBody.ValueKind)
+}
+
+[<Fact>]
+let ``A CORS preflight is not to be executed by an override of HandleAsync`` () =
+    let struct (handler, _, _, scope) =
+        createHandlerFor<DefaultGraphQLRequestHandler<Root>> (fun ctx ->
+            ctx.Request.Method <- HttpMethods.Options
+            for struct (name, value) in corsPreflightHeaders do
+                ctx.Request.Headers[name] <- StringValues value
+        )
+    use _ = scope
+
+    match handler.CheckCsrfPrevention () with
+    | Error result -> Assert.IsType<HttpResults.NoContent> result |> ignore
+    | Ok () -> fail "Expected a CORS preflight to be answered instead of executed"
+
+[<Fact>]
 let ``An OPTIONS request without an origin is not a CORS preflight`` () : Task = task {
     let! response =
-        sendWithDefaults HttpMethods.Options ValueNone [ HeaderNames.AccessControlRequestMethod, HttpMethods.Post ] [||]
+        sendWithDefaults HttpMethods.Options [| struct (HeaderNames.AccessControlRequestMethod, HttpMethods.Post) |] [||]
+
     assertBlocked response |> ignore
 }
 
 /// The methods a middleware overriding the method from a form field could give a form posted from another site
-let overriddenMethods : obj array list = [
-    [| box HttpMethods.Put |]
-    [| box HttpMethods.Delete |]
-    [| box HttpMethods.Patch |]
-    [| box HttpMethods.Options |]
-]
+let overriddenMethods =
+    TheoryData<string> [| HttpMethods.Put; HttpMethods.Delete; HttpMethods.Patch; HttpMethods.Options |]
 
 [<Theory>]
 [<MemberData(nameof overriddenMethods)>]
 let ``A request with a content type a browser does not preflight is blocked whatever its method`` (method : string) : Task = task {
-    // A middleware overriding the method from a form field turns a form posted from another site into a request with any method
     let! body = bodyOf "form"
-    let! response = sendWithDefaults method (ValueSome MediaTypeNames.Application.FormUrlEncoded) [] body
+
+    let! response = sendWithDefaults method [| contentType MediaTypeNames.Application.FormUrlEncoded |] body
+
     assertBlocked response |> ignore
 }
 
 [<Fact>]
 let ``The error of a blocked request explains how to get through`` () : Task = task {
-    let! response = sendWithDefaults HttpMethods.Get ValueNone [] [||]
+    let! response = sendWithDefaults HttpMethods.Get [||] [||]
+
     let message = assertBlocked response
     // Both lists are in ordinal order, whatever order the sets they come from enumerate in
     Assert.Equal (
         "This operation has been blocked as a potential Cross-Site Request Forgery (CSRF). "
-        + $"Please either specify a '{HeaderNames.ContentType}' header with a media type that is not one of "
+        + $"Please either specify one '{HeaderNames.ContentType}' header with a valid media type that is not one of "
         + $"{MediaTypeNames.Application.FormUrlEncoded}, {MediaTypeNames.Multipart.FormData}, {MediaTypeNames.Text.Plain}, "
         + "or provide a non-empty value for one of the following headers: "
         + $"{CsrfPreventionHeaders.ApolloRequirePreflight}, {CsrfPreventionHeaders.GraphQLPreflight}, "
@@ -310,42 +408,49 @@ let ``The error of a blocked request explains how to get through`` () : Task = t
 [<Theory>]
 [<MemberData(nameof simpleContentTypes)>]
 let ``POST with a content type a browser does not preflight is executed without a preflight header when CSRF prevention is off``
-    (contentType : string, encoding : string)
+    (mediaType : string, encoding : string)
     : Task = task {
     let! body = bodyOf encoding
-    let! response = send withoutCsrfPrevention HttpMethods.Post (ValueSome contentType) [] body
+
+    let! response = send withoutCsrfPrevention HttpMethods.Post [| contentType mediaType |] body
+
     assertOperationExecuted response
 }
 
 [<Fact>]
 let ``POST without a content type is executed without a preflight header when CSRF prevention is off`` () : Task = task {
     let! body = bodyOf "json"
-    let! response = send withoutCsrfPrevention HttpMethods.Post ValueNone [] body
+
+    let! response = send withoutCsrfPrevention HttpMethods.Post [||] body
+
     assertOperationExecuted response
 }
 
 [<Fact>]
 let ``GET is executed without a preflight header when CSRF prevention is off`` () : Task = task {
-    let! response = send withoutCsrfPrevention HttpMethods.Get ValueNone [] [||]
+    let! response = send withoutCsrfPrevention HttpMethods.Get [||] [||]
+
     assertIntrospectionExecuted response
 }
 
+/// A header of an application, which only its own clients send
+[<Literal>]
+let private AppPreflightHeader = "X-App-Preflight"
+
 [<Fact>]
 let ``Configured request headers replace the default ones`` () : Task = task {
-    let withCustomHeader (options : GraphQLOptions<Root>) = {
-        options with
-            CsrfPrevention = ValueSome { RequestHeaders = ImmutableHashSet.Create AppPreflightHeader }
-    }
+    let sendWithAppHeader = send (withRequestHeaders [| AppPreflightHeader |]) HttpMethods.Post
     let! body = bodyOf "json"
 
-    let! defaultHeaderResponse =
-        send withCustomHeader HttpMethods.Post (ValueSome MediaTypeNames.Text.Plain) [ CsrfPreventionHeaders.GraphQLPreflight,"1" ] body
+    // A default header does not let a request through any more
+    let! defaultHeaderResponse = sendWithAppHeader [| contentType MediaTypeNames.Text.Plain; preflight |] body
     let message = assertBlocked defaultHeaderResponse
     Assert.EndsWith ($"for one of the following headers: {AppPreflightHeader}.", message, StringComparison.Ordinal)
 
-    let! customHeaderResponse =
-        send withCustomHeader HttpMethods.Post (ValueSome MediaTypeNames.Text.Plain) [ AppPreflightHeader, "XMLHttpRequest" ] body
-    assertOperationExecuted customHeaderResponse
+    // The configured one does
+    let! appHeaderResponse =
+        sendWithAppHeader [| contentType MediaTypeNames.Text.Plain; struct (AppPreflightHeader, "1") |] body
+    assertOperationExecuted appHeaderResponse
 }
 
 [<Theory>]
@@ -354,46 +459,49 @@ let ``Configured request headers replace the default ones`` () : Task = task {
 [<InlineData("origin")>]
 [<InlineData("Sec-Fetch-Mode")>]
 [<InlineData("X-Requested-With")>]
+[<InlineData("Intervention")>]
 let ``A configured request header a browser sends without a preflight is rejected`` (headerName : string) : Task = task {
-    let withUnsuitableHeader (options : GraphQLOptions<Root>) = {
-        options with
-            CsrfPrevention = ValueSome { RequestHeaders = ImmutableHashSet.Create (AppPreflightHeader, headerName) }
-    }
+    let withUnsuitableHeader = withRequestHeaders [| AppPreflightHeader; headerName |]
+
     let! error =
         Assert.ThrowsAsync<OptionsValidationException> (fun () ->
-            send withUnsuitableHeader HttpMethods.Post (ValueSome MediaTypeNames.Application.Json) [] [||] :> Task)
+            send withUnsuitableHeader HttpMethods.Post [| contentType MediaTypeNames.Application.Json |] [||] :> Task
+        )
+
     Assert.EndsWith ($"sends these without a preflight: {headerName}.", error.Message, StringComparison.Ordinal)
 }
 
 [<Theory>]
 [<InlineData("")>]
 [<InlineData("X-App-Preflight ")>]
+[<InlineData(" X-App-Preflight")>]
 [<InlineData("X App Preflight")>]
 [<InlineData("X-App-Preflight:")>]
+[<InlineData("X-App-Preflight=1")>]
+[<InlineData("X-Äpp-Preflight")>]
 let ``A configured request header that is not an HTTP header name is rejected`` (headerName : string) : Task = task {
-    let withInvalidHeader (options : GraphQLOptions<Root>) = {
-        options with
-            CsrfPrevention = ValueSome { RequestHeaders = ImmutableHashSet.Create (headerName) }
-    }
     let! error =
         Assert.ThrowsAsync<OptionsValidationException> (fun () ->
-            send withInvalidHeader HttpMethods.Post (ValueSome MediaTypeNames.Application.Json) [] [||] :> Task)
+            send
+                (withRequestHeaders [| headerName |])
+                HttpMethods.Post
+                [| contentType MediaTypeNames.Application.Json |]
+                [||]
+            :> Task
+        )
+
     Assert.EndsWith ($"these are not: '{headerName}'.", error.Message, StringComparison.Ordinal)
 }
 
 [<Fact>]
 let ``No configured request header lets only requests a browser preflights through`` () : Task = task {
-    let withoutHeaders (options : GraphQLOptions<Root>) = {
-        options with
-            CsrfPrevention = ValueSome { RequestHeaders = ImmutableHashSet<string>.Empty }
-    }
+    let sendWithoutHeaders = send (withRequestHeaders [||]) HttpMethods.Post
     let! body = bodyOf "json"
 
-    let! simpleResponse =
-        send withoutHeaders HttpMethods.Post (ValueSome MediaTypeNames.Text.Plain) [ CsrfPreventionHeaders.GraphQLPreflight,"1" ] body
+    let! simpleResponse = sendWithoutHeaders [| contentType MediaTypeNames.Text.Plain; preflight |] body
     let message = assertBlocked simpleResponse
     Assert.DoesNotContain ("following headers", message, StringComparison.Ordinal)
 
-    let! jsonResponse = send withoutHeaders HttpMethods.Post (ValueSome MediaTypeNames.Application.Json) [] body
+    let! jsonResponse = sendWithoutHeaders [| contentType MediaTypeNames.Application.Json |] body
     assertOperationExecuted jsonResponse
 }
