@@ -28,8 +28,8 @@ type internal ConnectionEvent =
 /// Serialization of protocol messages sent to the client.
 module internal ServerMessageSerialization =
 
-    /// The JSON of a server message in the graphql-transport-ws wire format.
-    let serializeServerMessage (jsonSerializerOptions : JsonSerializerOptions) (serverMessage : ServerMessage) =
+    /// The JSON of a server message in the graphql-transport-ws wire format, as the UTF-8 bytes that are sent.
+    let serializeServerMessage (jsonSerializerOptions : JsonSerializerOptions) (serverMessage : ServerMessage) : byte array =
         let raw =
             match serverMessage with
             | ConnectionAck -> { Id = ValueNone; Type = "connection_ack"; Payload = ValueNone }
@@ -46,7 +46,7 @@ module internal ServerMessageSerialization =
                 Type = "error"
                 Payload = ValueSome <| ErrorMessages errMessages
               }
-        JsonSerializer.Serialize (raw, jsonSerializerOptions)
+        JsonSerializer.SerializeToUtf8Bytes (raw, jsonSerializerOptions)
 
 /// Patterns over a received client message, as the reader produces it.
 module internal ClientMessagePatterns =

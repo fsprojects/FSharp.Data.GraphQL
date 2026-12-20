@@ -3,7 +3,6 @@ namespace FSharp.Data.GraphQL.Server.AspNetCore
 open System
 open System.Buffers
 open System.Diagnostics
-open System.Linq
 open System.Net.WebSockets
 open System.Text
 open System.Text.Json
@@ -61,9 +60,6 @@ type internal WebSocketMessageReader
 
     do ArgumentOutOfRangeException.ThrowIfNegativeOrZero (maxMessageSize, nameof maxMessageSize)
 
-    let messageTooBigError =
-        Error (InvalidMessage (int WebSocketCloseStatus.MessageTooBig, $"Message exceeds the maximum size of %d{maxMessageSize} bytes"))
-
     /// <summary>
     /// Deserializes the JSON of a client message into a protocol message, or the protocol failure the message is rejected with.
     /// </summary>
@@ -100,23 +96,20 @@ type internal WebSocketMessageReader
     /// protocol failure of a message over the maximum size. The message is deserialized by <see cref="Deserialize"/> when it is handled,
     /// so that a message waiting to be handled holds no more memory than its bytes.
     /// </summary>
-    member _.ReceiveAsync () : Task<Result<byte array voption, ClientMessageProtocolFailure>> = taskResult {
+    member _.ReceiveAsync () : Task<Result<byte array voption, ClientMessageProtocolFailure>> = task {
         let buffer = ArrayPool.Shared.Rent readBufferSize
         try
             use completeMessage = new PooledList<byte> ()
-            let mutable segmentResponse : WebSocketReceiveResult | null = null
+            let mutable endOfMessage = false
             let mutable tooBig = false
-            while not tooBig
-                  && socket |> WebSocketStates.isOpen
-                  && (match segmentResponse with
-                      | null -> true
-                      | segment -> not segment.EndOfMessage) do
+            while not tooBig && not endOfMessage && socket |> WebSocketStates.isOpen do
                 // Never more than one byte beyond the limit is requested, so that a message over it is detected without reading,
                 // let alone buffering, the rest of it. Never negative, since no more than the limit is ever buffered.
                 let remaining = maxMessageSize - completeMessage.Count
                 let count = if remaining < buffer.Length then remaining + 1 else buffer.Length
-                let! received = socket.ReceiveAsync (ArraySegment<byte>(buffer, 0, count), CancellationToken.None)
-                segmentResponse <- received
+                // Into a Memory, which unlike an ArraySegment gets the result without an object for every frame
+                let! received = socket.ReceiveAsync (Memory<byte>(buffer, 0, count), CancellationToken.None)
+                endOfMessage <- received.EndOfMessage
                 if received.Count > remaining then
                     tooBig <- true
                 else
@@ -124,7 +117,8 @@ type internal WebSocketMessageReader
 
             if tooBig then
                 logger.LogWarning ("Rejecting a client message exceeding the maximum size of {maxMessageSize} bytes", maxMessageSize)
-                return! messageTooBigError
+                let explanation = $"Message exceeds the maximum size of %d{maxMessageSize} bytes"
+                return Error (InvalidMessage (int WebSocketCloseStatus.MessageTooBig, explanation))
             else
                 if Debugger.IsAttached then
                     let message =
@@ -133,10 +127,10 @@ type internal WebSocketMessageReader
                         |> Seq.toArray
                         |> Encoding.UTF8.GetString
                     logger.LogInformation ("-> Request: {request}", message)
-                if completeMessage.All (fun b -> b = 0uy) then
-                    return ValueNone
+                if completeMessage.Span.ContainsAnyExcept 0uy then
+                    return Ok (ValueSome (completeMessage.Span.ToArray ()))
                 else
-                    return ValueSome (completeMessage.Span.ToArray ())
+                    return Ok ValueNone
         finally
             ArrayPool.Shared.Return buffer
     }
@@ -190,8 +184,9 @@ type internal SenderQueue
 
     /// Waits until there is room for the message, and returns the function that queues it.
     member _.PrepareAsync (cancellationToken : CancellationToken) (message : ServerMessage) : Task<unit -> unit> = task {
-        logger.LogTrace ("<- Response: {response}", message)
-        let json = Encoding.UTF8.GetBytes (serializeServerMessage serializerOptions message)
+        if logger.IsEnabled LogLevel.Trace then
+            logger.LogTrace ("<- Response: {response}", message)
+        let json = serializeServerMessage serializerOptions message
         let! lease = room.AcquireAsync (min permitLimit (1 + json.Length / bytesPerPermit), cancellationToken)
         return fun () -> queue.Writer.TryWrite (Send (json, lease)) |> ignore
     }

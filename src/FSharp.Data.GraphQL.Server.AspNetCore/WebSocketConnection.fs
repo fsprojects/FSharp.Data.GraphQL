@@ -191,9 +191,11 @@ type internal GraphQLWebSocketConnection<'Root>
     /// Queues a message of the control loop once there is room for it. The wait does not end with the connection, so that the
     /// client still gets the result of the operation in progress, but from then on it only has a limited time to make room.
     let send (message : ServerMessage) : Task = task {
-        use _ = connectionToken.Register limitSends
         let preparation = outbound.PrepareAsync CancellationToken.None message
-        do! waitForClient preparation
+        // Most messages find room at once, and then there is no wait to limit
+        if not preparation.IsCompleted then
+            use _ = connectionToken.Register limitSends
+            do! waitForClient preparation
         let! queueMessage = preparation
         queueMessage ()
     }
