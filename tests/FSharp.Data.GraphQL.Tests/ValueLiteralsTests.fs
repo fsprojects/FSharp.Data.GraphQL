@@ -27,6 +27,12 @@ type Update = { Mode : AttendanceMode option Skippable; Count : int voption Skip
 /// Its flag is the CLR type of an enum, not an option around it
 type Toggle = { Flag : int voption }
 
+/// Its members are the CLR types of their enums, which map a name to a missing value too
+type Switch = { Position : int voption Skippable; Level : int option }
+
+/// Holds a value of a scalar whose values are any objects, as it is and as an optional one
+type Release = { Version : obj; Previous : obj option }
+
 /// Receives the user ID through its constructor, but exposes it under another name
 type Anonymous (userId : string) =
     member _.Id = userId
@@ -199,6 +205,28 @@ let ``Enum values that are options must be matched in nullable input object fiel
     |> equals (ValueSome "{flag: UNSET}")
 
 [<Fact>]
+let ``Enum values that are options must be matched in skippable fields of nullable types`` () =
+    let positionType =
+        Define.Enum<int voption>("Position", [ Define.EnumValue ("UNSET", ValueNone); Define.EnumValue ("SET", ValueSome 1) ])
+    let levelType = Define.Enum<int option>("Level", [ Define.EnumValue ("NONE", None); Define.EnumValue ("LOW", Some 1) ])
+    let switchType =
+        Define.InputObject<Switch>(
+            "Switch",
+            [
+                Define.SkippableInput ("position", Nullable positionType)
+                Define.Input ("level", Nullable levelType)
+            ]
+        )
+    print switchType { Position = Include (ValueSome 1); Level = Some 1 }
+    |> equals (ValueSome "{position: SET, level: LOW}")
+    print switchType { Position = Include ValueNone; Level = None }
+    |> equals (ValueSome "{position: UNSET, level: NONE}")
+    print switchType { Position = Skip; Level = Some 1 }
+    |> equals (ValueSome "{level: LOW}")
+    print switchType { Position = Include (ValueSome 2); Level = None }
+    |> equals ValueNone
+
+[<Fact>]
 let ``Enum values that are null must be printed as their names`` () =
     let versionType =
         Define.Enum<int option>("OptionalVersion", [ Define.EnumValue ("UNSET", None); Define.EnumValue ("FIRST", Some 1) ])
@@ -237,6 +265,40 @@ let ``Scalar values that are options themselves must be serialized as they are``
             )
         )
     print optionalIntType (Some 1) |> equals (ValueSome "1")
+
+[<Fact>]
+let ``Options that are values of a scalar of objects must be serialized as they are`` () =
+    let versionType : ScalarDefinition<obj> =
+        Define.Scalar (
+            "Version",
+            (fun _ -> Error "Not used"),
+            (fun value ->
+                match value with
+                | :? (int option) as version -> Some (box $"v%i{version.Value}")
+                | _ -> None
+            )
+        )
+    let first = box (Some 1)
+    print versionType first |> equals (ValueSome "\"v1\"")
+    // While the option of a nullable type is not a part of the value
+    print (Nullable versionType) (Some first)
+    |> equals (ValueSome "\"v1\"")
+    print (Nullable versionType) (None : obj option)
+    |> equals (ValueSome "null")
+    print (ListOf versionType) [ first; box (Some 2) ]
+    |> equals (ValueSome "[\"v1\", \"v2\"]")
+    let releaseType =
+        Define.InputObject<Release>(
+            "Release",
+            [
+                Define.Input ("version", versionType)
+                Define.Input ("previous", Nullable versionType)
+            ]
+        )
+    print releaseType { Version = box (Some 2); Previous = Some first }
+    |> equals (ValueSome "{version: \"v2\", previous: \"v1\"}")
+    print releaseType { Version = first; Previous = None }
+    |> equals (ValueSome "{version: \"v1\", previous: null}")
 
 /// A chain of input objects, each the next one of the previous
 let private chain (length : int) =
