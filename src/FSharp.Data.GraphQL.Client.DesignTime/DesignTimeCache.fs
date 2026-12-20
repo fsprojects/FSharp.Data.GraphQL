@@ -37,8 +37,14 @@ module internal ProviderDesignTimeCache =
                     defMaker ()
             )
         )
-    /// Removes a type, so that the next use of its static arguments creates another one
-    let remove (key : ProviderKey) = lock cache (fun () -> cache.Remove key)
+    /// Removes the given type, so that the next use of its static arguments creates another one. A type that replaced it, once
+    /// its time in the cache was over, stays: the files checked since then have got that one
+    let remove (key : ProviderKey) (tdef : ProvidedTypeDefinition) =
+        lock cache (fun () ->
+            match cache.TryGetValue key with
+            | true, cached when obj.ReferenceEquals (cached, tdef) -> cache.Remove key
+            | _ -> ()
+        )
 
 module internal QueryValidationDesignTimeCache =
     let cache : IValidationResultCache = upcast MemoryValidationResultCache()
