@@ -215,12 +215,23 @@ let private tryGetCollectionItemType (typeDef : InputDef) : voption<Type> =
     | ValueSome itemDef -> ValueSome itemDef.Type
     | ValueNone -> ReflectionHelper.getItemTypes (ReflectionHelper.unwrapOptions typeDef.Type) |> Seq.vtryHead
 
-/// The items of a value of a variable that is a list. A text is not one, though it enumerates its characters.
+/// <summary>
+/// The items of a value of a variable that is a list.
+/// </summary>
+/// <remarks>
+/// A variable has the lists of its type as F# lists, and a field of an input object variable has the collection type of its
+/// definition, so no other collection is a list, though it enumerates items: a text enumerates its characters, and a scalar
+/// may have a collection for its values. The type that the variable is declared with is not known where it is read, so the type
+/// of the value tells. Only a scalar whose values have the collection type of the definition itself cannot be told from a list.
+/// </remarks>
 [<return : Struct>]
-let private (|ListItems|_|) (value : obj) : voption<System.Collections.IEnumerable> =
+let private (|ListItems|_|) (collectionType : Type) (value : obj) : voption<System.Collections.IEnumerable> =
     match value with
-    | :? string -> ValueNone
-    | :? System.Collections.IEnumerable as items -> ValueSome items
+    | :? System.Collections.IEnumerable as items when
+        ReflectionHelper.isListType (items.GetType ())
+        || collectionType.IsInstanceOfType items
+        ->
+        ValueSome items
     | _ -> ValueNone
 
 /// <summary>
@@ -309,14 +320,14 @@ and private createItemConverter (itemDef : InputDef) : obj -> Result<obj, IGQLEr
         let! nestedItemDef = tryGetListItemDef itemDef
         let collectionType = ReflectionHelper.unwrapOptions itemDef.Type
         let! create = ReflectionHelper.tryCreateCollectionFactory collectionType nestedItemDef.Type
-        return createListConverter collectionType create nestedItemDef
+        return struct (collectionType, createListConverter collectionType create nestedItemDef)
     }
     match convertList with
     | ValueNone -> toItem
-    | ValueSome convertList ->
+    | ValueSome struct (collectionType, convertList) ->
         fun item ->
             match Helpers.unwrap item with
-            | ListItems items -> convertList items |> Result.bind toItem
+            | ListItems collectionType items -> convertList items |> Result.bind toItem
             | item -> toItem item
 
 /// Creates the function that copies the collection a GraphQL list field builds into the collection type
@@ -594,7 +605,8 @@ let rec internal compileByType
         let buildCollection (items : System.Collections.ICollection) =
             items |> ReflectionHelper.createItemArray itemType |> collectItems createCollection
         // A variable is coerced by its own type, so its list is converted into the collection type of this one
-        let convertVariable = createListConverter inputDef.Type createCollection innerDef
+        let collectionType = inputDef.Type
+        let convertVariable = createListConverter collectionType createCollection innerDef
         let coerceValue = compileByType (innerDef, innerDef) getInputContext
         let toItem = createItemNormalizer innerDef
         let coerceItem getInputContext variables index value =
@@ -615,7 +627,7 @@ let rec internal compileByType
                     // The default value of a nullable field is an option or a value option
                     match Helpers.unwrap found with
                     | null -> Ok null
-                    | ListItems items -> convertVariable items
+                    | ListItems collectionType items -> convertVariable items
                     | _ -> Error (createCoercionError $"A variable '$%s{variableName}' is not a list")
                 | false, _ -> Error (createCoercionError $"A variable '$%s{variableName}' not found")
             | _ -> result {

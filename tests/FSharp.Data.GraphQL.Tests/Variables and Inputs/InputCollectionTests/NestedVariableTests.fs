@@ -34,6 +34,14 @@ let private anyType : ScalarDefinition<obj> =
 
 let private objectsType : ListOfDef<obj, seq<obj>> = ListOf anyType
 
+/// Its values are collections of numbers, though a value of the scalar is not a list of GraphQL
+let private seriesType : ScalarDefinition<ResizeArray<int>> =
+    let coerceInput (value : InputParameterValue) : Result<ResizeArray<int>, string> =
+        match value with
+        | InputParameterValue.Variable json -> Ok (ResizeArray (json.EnumerateArray () |> Seq.map _.GetInt32()))
+        | InlineConstant _ -> Error "A series is given by a variable only"
+    Define.Scalar ("Series", coerceInput, tryUnbox<ResizeArray<int>>)
+
 let private boundsType =
     let boundType = Define.InputObject<Bound>("Bound", [ Define.Input ("value", IntType) ])
     Define.InputObject<Bounds>("Bounds", [ Define.Input ("low", IntType); Define.Input ("high", boundType) ])
@@ -57,6 +65,7 @@ let private schema =
                 let bounds = ctx.Arg<Bounds> "input"
                 $"%i{bounds.Low}..%i{bounds.High.Value}"
         )
+        Define.Field ("series", StringType, "", [ Define.Input ("values", seriesType) ], (fun ctx _ -> describe (ctx.Arg<ResizeArray<int>> "values")))
         Define.Field ("numbers", StringType, "", [ Define.Input ("values", arrayType) ], (fun ctx _ -> describe (ctx.Arg<int[]> "values")))
         Define.Field (
             "nullableNumbers",
@@ -148,6 +157,22 @@ let ``Variable that is not a list must be rejected by a list`` () =
 
         execute $"query Numbers($row: %s{variableType}) {{ jagged(values: [[1], $row]) }}" $"""{{ "row": %s{value} }}"""
         |> ensureRejected (Argument "values") [ 1 ] "A variable '$row' is not a list"
+
+[<Fact>]
+let ``Variable of a scalar that is a collection must be rejected by a list`` () =
+    // The values of the scalar enumerate numbers, but a variable is a list by its type, and its type is a scalar
+    let series = """{ "items": [3, 1] }"""
+    ensureDirect (execute "query Series($items: Series!) { series(values: $items) }" series)
+    <| fun data errors ->
+        empty errors
+        Assert.Equal ("List`1: 3, 1", string data["series"])
+
+    for field in numbersFields do
+        execute $"query Numbers($items: Series!) {{ %s{field}(input: {{ items: $items }}) }}" series
+        |> ensureRejected (Argument "input") [ "items" ] "A variable '$items' is not a list"
+
+    execute "query Numbers($items: Series!) { jagged(values: [[1], $items]) }" series
+    |> ensureRejected (Argument "values") [ 1 ] "A variable '$items' is not a list"
 
 [<Fact>]
 let ``Variable that is not declared must be rejected by a list`` () =
