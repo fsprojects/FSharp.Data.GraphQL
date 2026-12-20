@@ -21,25 +21,19 @@ let private UploadMutation = "mutation ($file: File!) { singleUpload(file: $file
 [<Literal>]
 let private FileContent = "Hello, CSRF prevention!"
 
-/// Answers every request with an empty GraphQL response and records the preflight header values each request carried
-type private RecordingHandler () =
-    inherit HttpMessageHandler ()
-
-    let sent = ResizeArray<struct (HttpMethod * string array)>()
-
-    member _.Sent = sent
-
-    override _.SendAsync (request : HttpRequestMessage, _ : CancellationToken) =
-        let preflightValues =
-            match request.Headers.TryGetValues CsrfPreventionHeaders.GraphQLPreflight with
-            | true, values -> Seq.toArray values
-            | false, _ -> [||]
-        sent.Add (struct (request.Method, preflightValues))
-        Task.FromResult (new HttpResponseMessage (HttpStatusCode.OK, Content = new StringContent ("""{"data":{}}""")))
+/// The client of these tests does not read the response
+[<Literal>]
+let private EmptyResponse = """{"data":{}}"""
 
 let private createRecordingConnection () =
-    let handler = new RecordingHandler ()
+    let handler = new RecordingMessageHandler (EmptyResponse)
     struct (handler, new GraphQLClientConnection (new HttpClient (handler), true))
+
+/// The values of the preflight header that the request carried
+let private preflightValuesOf (request : RecordedRequest) : string seq =
+    match request.Headers.TryGetValues CsrfPreventionHeaders.GraphQLPreflight with
+    | true, values -> values
+    | false, _ -> Seq.empty
 
 let private createRequest (query : string) (variables : (string * obj)[]) = {
     ServerUrl = ServerUrl
@@ -53,10 +47,10 @@ let private createUpload () =
     new Upload (Encoding.UTF8.GetBytes FileContent, "hello.txt", "hello", MediaTypeNames.Text.Plain)
 
 /// Asserts that the client sent at least one request and that each one carried exactly the expected preflight header value
-let private assertPreflightSent (expectedValue : string) (handler : RecordingHandler) =
-    Assert.NotEmpty handler.Sent
-    for struct (_, values) in handler.Sent do
-        Assert.Equal<string> ([| expectedValue |], values)
+let private assertPreflightSent (expectedValue : string) (handler : RecordingMessageHandler) =
+    Assert.NotEmpty handler.Requests
+    for request in handler.Requests do
+        Assert.Equal<string> ([| expectedValue |], preflightValuesOf request)
 
 [<Fact>]
 let ``The client sends no preflight header with a JSON request`` () : Task = task {
@@ -67,8 +61,8 @@ let ``The client sends no preflight header with a JSON request`` () : Task = tas
     use! _ =
         GraphQLClient.sendRequestAsync CancellationToken.None connection (createRequest "query { hero { name } }" [||])
 
-    let struct (_, values) = Assert.Single handler.Sent
-    Assert.Empty values
+    let request = Assert.Single handler.Requests
+    Assert.Empty (preflightValuesOf request)
 }
 
 [<Fact>]
@@ -117,14 +111,14 @@ let ``The client keeps a preflight header the caller sets itself with an introsp
     use! _ = GraphQLClient.sendIntrospectionRequestAsync CancellationToken.None connection ServerUrl headers
 
     // The GET succeeds, so the client does not fall back to a POST
-    let struct (method, values) = Assert.Single handler.Sent
-    Assert.Equal (HttpMethod.Get, method)
-    Assert.Equal<string> ([| "custom" |], values)
+    let request = Assert.Single handler.Requests
+    Assert.Equal (HttpMethod.Get, request.Method)
+    Assert.Equal<string> ([| "custom" |], preflightValuesOf request)
 }
 
 [<Fact>]
 let ``The client keeps a preflight header the caller sets as a default of its HTTP client`` () : Task = task {
-    let handler = new RecordingHandler ()
+    let handler = new RecordingMessageHandler (EmptyResponse)
     let httpClient = new HttpClient (handler)
     httpClient.DefaultRequestHeaders.Add (CsrfPreventionHeaders.GraphQLPreflight, "custom")
     use connection = new GraphQLClientConnection (httpClient, true)
@@ -139,7 +133,7 @@ let ``The client keeps a preflight header the caller sets as a default of its HT
 
 [<Fact>]
 let ``The client sends no preflight header when its connection turns it off`` () : Task = task {
-    let handler = new RecordingHandler ()
+    let handler = new RecordingMessageHandler (EmptyResponse)
     use connection = new GraphQLClientConnection (new HttpClient (handler), true, SendPreflightHeader = false)
     use upload = createUpload ()
     // The CORS policy of the server may allow this header only
@@ -149,16 +143,16 @@ let ``The client sends no preflight header when its connection turns it off`` ()
     use! _ = GraphQLClient.sendIntrospectionRequestAsync CancellationToken.None connection ServerUrl headers
     use! _ = GraphQLClient.sendMultipartRequestAsync CancellationToken.None connection request
 
-    Assert.Equal (2, handler.Sent.Count)
-    for struct (_, values) in handler.Sent do
-        Assert.Empty values
+    Assert.Equal (2, handler.Requests.Count)
+    for request in handler.Requests do
+        Assert.Empty (preflightValuesOf request)
 }
 
 /// A multipart file upload of the GraphQL multipart request specification, built without the GraphQL client
 let private createUploadContent () =
     let content = new MultipartFormDataContent ()
-    content.Add (new StringContent ($"""{{"query":"{UploadMutation}","variables":{{"file":"hello"}}}}"""), "operations")
-    content.Add (new StringContent ("""{"0":["variables.file"]}"""), "map")
+    content.Add (new StringContent ($"""{{"query":"{UploadMutation}","variables":{{"file":"hello"}}}}"""), MultipartRequestParts.Operations)
+    content.Add (new StringContent ("""{"0":["variables.file"]}"""), MultipartRequestParts.Map)
     let file = new ByteArrayContent (Encoding.UTF8.GetBytes FileContent)
     file.Headers.ContentType <- MediaTypeHeaderValue MediaTypeNames.Text.Plain
     content.Add (file, "hello", "hello.txt")

@@ -1,0 +1,62 @@
+namespace FSharp.Data.GraphQL.IntegrationTests
+
+open System
+open System.Collections.Generic
+open System.Net
+open System.Net.Http
+open System.Net.Http.Headers
+open System.Net.Mime
+open System.Text
+open System.Threading
+
+/// The names of the parts of a request that uploads files, as the GraphQL multipart request specification gives them
+[<RequireQualifiedAccess>]
+module MultipartRequestParts =
+
+    [<Literal>]
+    let Operations = "operations"
+
+    [<Literal>]
+    let Map = "map"
+
+/// A request that an HTTP client has sent
+type RecordedRequest = {
+    Method : HttpMethod
+    Headers : HttpRequestHeaders
+    /// The parts of a multipart body by their names. A body of any other type is the operation, so it has the name of that part
+    Parts : IReadOnlyDictionary<string, string>
+}
+
+/// <summary>
+/// Stands in for the server of an HTTP client: it records the requests and answers every one of them with the same JSON.
+/// </summary>
+type RecordingMessageHandler
+    /// <param name="responseJson">The body of the responses.</param>
+    (responseJson : string) =
+    inherit HttpMessageHandler ()
+
+    let requests = ResizeArray<RecordedRequest> ()
+
+    /// The requests in the order in which they were sent
+    member _.Requests : IReadOnlyList<RecordedRequest> = requests
+
+    override _.SendAsync (request : HttpRequestMessage, cancellationToken : CancellationToken) = task {
+        // The body is read here, because the client disposes of it after the response
+        let parts = Dictionary<string, string> StringComparer.Ordinal
+        match request.Content with
+        | null -> ()
+        | :? MultipartContent as multipart ->
+            for part in multipart do
+                let! value = part.ReadAsStringAsync cancellationToken
+                parts.Add (part.Headers.ContentDisposition.Name.Trim '"', value)
+        | content ->
+            let! value = content.ReadAsStringAsync cancellationToken
+            parts.Add (MultipartRequestParts.Operations, value)
+        requests.Add { Method = request.Method; Headers = request.Headers; Parts = parts }
+
+        return
+            new HttpResponseMessage (
+                HttpStatusCode.OK,
+                Content = new StringContent (responseJson, Encoding.UTF8, MediaTypeNames.Application.Json)
+            )
+    }
