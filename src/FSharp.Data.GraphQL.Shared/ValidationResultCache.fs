@@ -88,7 +88,8 @@ module internal DocumentHashing =
             acc.Add value
         | ValueNone -> acc.Add 0UL
 
-    let private addList (acc : Accumulator) (add : 'T -> unit) (items : 'T list) =
+    // Inlined together with the function it is given, which otherwise is a closure allocated for every list of the document
+    let inline private addList (acc : Accumulator) ([<InlineIfLambda>] add : 'T -> unit) (items : 'T list) =
         acc.Add (uint64 items.Length)
         for item in items do
             add item
@@ -135,9 +136,11 @@ module internal DocumentHashing =
         | ObjectValue fields ->
             acc.Node 11UL
             acc.Add (uint64 fields.Count)
-            for KeyValue (name, field) in fields do
+            fields
+            |> Map.iter (fun name field ->
                 acc.Add name
                 addValue acc field
+            )
         | VariableName name ->
             acc.Node 12UL
             acc.Add name
@@ -230,8 +233,11 @@ module internal DocumentHashing =
 /// A key keeps its document alive for as long as a cache holds the key; <see cref="ValidationResultKey.DocumentSize"/>
 /// measures it, so that a cache can bound the memory it holds.
 /// </para>
+/// <para>
+/// It is a class, because an <see cref="IMemoryCache"/> takes its keys as objects and would box a struct at every use.
+/// </para>
 /// </remarks>
-[<Struct; CustomEquality; NoComparison>]
+[<Sealed>]
 type ValidationResultKey =
     /// The schema the document is validated against, identified by reference: hashing or comparing its structure would
     /// take time proportional to the size of the whole schema on every request.
@@ -275,12 +281,15 @@ type ValidationResultKey =
 
     /// <summary>Indicates whether both keys hold the same schema instance and structurally equal documents.</summary>
     /// <param name="other">The key to compare with.</param>
-    member key.Equals (other : ValidationResultKey) =
-        key.hashCode = other.hashCode
-        && obj.ReferenceEquals (key.Schema, other.Schema)
-        // Requests with the same query text usually parse it again, which makes equal documents that are not the same instance
-        && (obj.ReferenceEquals (key.Document, other.Document)
-            || EqualityComparer<Document>.Default.Equals (key.Document, other.Document))
+    member key.Equals (other : ValidationResultKey | null) =
+        match other with
+        | null -> false
+        | other ->
+            key.hashCode = other.hashCode
+            && obj.ReferenceEquals (key.Schema, other.Schema)
+            // Requests with the same query text usually parse it again, which makes equal documents that are not the same instance
+            && (obj.ReferenceEquals (key.Document, other.Document)
+                || EqualityComparer<Document>.Default.Equals (key.Document, other.Document))
 
     /// <inheritdoc />
     override key.Equals (other : obj) =
@@ -313,7 +322,7 @@ module private ValidationResultSize =
         | Success -> 0L
         | ValidationError errors ->
             errors
-            |> Seq.sumBy (fun error ->
+            |> List.sumBy (fun error ->
                 let path = error.Path |> Skippable.defaultValue []
                 ErrorBytes
                 + 2L * int64 error.Message.Length
@@ -395,7 +404,7 @@ type MemoryValidationResultCache private (cache : IMemoryCache, slidingExpiratio
     // Lets tests know that a request holds the validation it is about to run or to wait for
     let mutable flightJoined : unit -> unit = ignore
 
-    let tryGet (key : obj) =
+    let tryGet (key : ValidationResultKey) =
         match cache.TryGetValue key with
         | true, (:? ValidationResult<GQLProblemDetails> as result) -> ValueSome result
         | _ -> ValueNone
@@ -410,7 +419,7 @@ type MemoryValidationResultCache private (cache : IMemoryCache, slidingExpiratio
         // all: it would evict other entries on every request
         if maximumEntrySize |> ValueOption.forall (fun maximum -> size <= maximum) then
             // The entry is added when it is disposed
-            use entry = cache.CreateEntry (box key)
+            use entry = cache.CreateEntry key
             entry.SlidingExpiration <- Nullable slidingExpiration
             entry.Size <- Nullable size
             entry.Value <- result
@@ -422,7 +431,7 @@ type MemoryValidationResultCache private (cache : IMemoryCache, slidingExpiratio
                     try
                         // A flight that finished after this request looked the key up, and before it started its own,
                         // has stored the result already
-                        match tryGet (box key) with
+                        match tryGet key with
                         | ValueSome result -> result
                         | ValueNone ->
                             let result = producer ()
@@ -491,6 +500,6 @@ type MemoryValidationResultCache private (cache : IMemoryCache, slidingExpiratio
     interface IValidationResultCache with
         /// <inheritdoc />
         member _.GetOrAdd producer key =
-            match tryGet (box key) with
+            match tryGet key with
             | ValueSome result -> result
             | ValueNone -> validate producer key
