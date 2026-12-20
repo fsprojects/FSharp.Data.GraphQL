@@ -50,7 +50,7 @@ let private send
     (method : string)
     (headers : struct (string * string) array)
     (body : byte array)
-    : Task<struct (int * JsonElement)> = task {
+    : Task<struct {| StatusCode : int; Body : JsonElement |}> = task {
     // A header given several times is one header with several values
     let headersByName =
         headers.ToLookup ((fun struct (name, _) -> name), (fun struct (_, value) -> value), StringComparer.OrdinalIgnoreCase)
@@ -75,10 +75,10 @@ let private send
 
     responseBody.Position <- 0L
     if responseBody.Length = 0L then
-        return struct (ctx.Response.StatusCode, JsonElement ())
+        return struct {| StatusCode = ctx.Response.StatusCode; Body = JsonElement () |}
     else
         use! document = JsonDocument.ParseAsync responseBody
-        return struct (ctx.Response.StatusCode, document.RootElement.Clone ())
+        return struct {| StatusCode = ctx.Response.StatusCode; Body = document.RootElement.Clone () |}
 }
 
 let private sendWithDefaults = send id
@@ -104,12 +104,12 @@ let private describe (body : JsonElement) =
         text.Substring (0, 300) + "…"
 
 /// Asserts that the handler refused to execute the request as a potential cross-site request forgery and returns the error message
-let private assertBlocked (struct (statusCode : int, body : JsonElement)) =
-    Assert.Equal (StatusCodes.Status400BadRequest, statusCode)
-    let hasData, _ = body.TryGetProperty "data"
-    Assert.False (hasData, $"Expected a blocked request to produce no data, but got: {describe body}")
+let private assertBlocked (response : struct {| StatusCode : int; Body : JsonElement |}) =
+    Assert.Equal (StatusCodes.Status400BadRequest, response.StatusCode)
+    let hasData, _ = response.Body.TryGetProperty "data"
+    Assert.False (hasData, $"Expected a blocked request to produce no data, but got: {describe response.Body}")
 
-    match body.TryGetProperty "errors" with
+    match response.Body.TryGetProperty "errors" with
     | true, errors ->
         let error = Assert.Single (errors.EnumerateArray ())
         let message = error.GetProperty("message").GetString()
@@ -119,20 +119,20 @@ let private assertBlocked (struct (statusCode : int, body : JsonElement)) =
         Assert.Equal (CsrfPrevention.BlockedRequestCode, error.GetProperty("extensions").GetProperty("code").GetString ())
         message
     | false, _ ->
-        fail $"Expected a GraphQL error explaining the block, but the response has no errors: {describe body}"
+        fail $"Expected a GraphQL error explaining the block, but the response has no errors: {describe response.Body}"
         ""
 
 /// Asserts that the handler executed the request and the response data carries the given root field
-let private assertExecuted (rootField : string) (struct (statusCode : int, body : JsonElement)) =
-    Assert.Equal (StatusCodes.Status200OK, statusCode)
-    let hasErrors, _ = body.TryGetProperty "errors"
-    Assert.False (hasErrors, $"Expected the request to be executed without errors, but got: {describe body}")
+let private assertExecuted (rootField : string) (response : struct {| StatusCode : int; Body : JsonElement |}) =
+    Assert.Equal (StatusCodes.Status200OK, response.StatusCode)
+    let hasErrors, _ = response.Body.TryGetProperty "errors"
+    Assert.False (hasErrors, $"Expected the request to be executed without errors, but got: {describe response.Body}")
 
-    match body.TryGetProperty "data" with
+    match response.Body.TryGetProperty "data" with
     | true, data ->
         let hasRootField, _ = data.TryGetProperty rootField
-        Assert.True (hasRootField, $"Expected the data to contain '{rootField}', but got: {describe body}")
-    | false, _ -> fail $"Expected the response to carry data, but got: {describe body}"
+        Assert.True (hasRootField, $"Expected the data to contain '{rootField}', but got: {describe response.Body}")
+    | false, _ -> fail $"Expected the response to carry data, but got: {describe response.Body}"
 
 /// The operation the request bodies of these tests carry
 let private assertOperationExecuted = assertExecuted "hero"
@@ -339,7 +339,7 @@ let ``A CORS preflight is answered without executing anything`` () : Task = task
     // A preflight is an OPTIONS request without the custom headers of the request it asks about, so it must not be blocked
     let! body = bodyOf "json"
 
-    let! struct (statusCode, responseBody) =
+    let! response =
         sendWithDefaults
             HttpMethods.Options
             [|
@@ -348,16 +348,16 @@ let ``A CORS preflight is answered without executing anything`` () : Task = task
             |]
             body
 
-    Assert.Equal (StatusCodes.Status204NoContent, statusCode)
-    Assert.Equal (JsonValueKind.Undefined, responseBody.ValueKind)
+    Assert.Equal (StatusCodes.Status204NoContent, response.StatusCode)
+    Assert.Equal (JsonValueKind.Undefined, response.Body.ValueKind)
 }
 
 [<Fact>]
 let ``A CORS preflight is answered without executing anything when CSRF prevention is off`` () : Task = task {
-    let! struct (statusCode, responseBody) = send withoutCsrfPrevention HttpMethods.Options corsPreflightHeaders [||]
+    let! response = send withoutCsrfPrevention HttpMethods.Options corsPreflightHeaders [||]
 
-    Assert.Equal (StatusCodes.Status204NoContent, statusCode)
-    Assert.Equal (JsonValueKind.Undefined, responseBody.ValueKind)
+    Assert.Equal (StatusCodes.Status204NoContent, response.StatusCode)
+    Assert.Equal (JsonValueKind.Undefined, response.Body.ValueKind)
 }
 
 [<Fact>]

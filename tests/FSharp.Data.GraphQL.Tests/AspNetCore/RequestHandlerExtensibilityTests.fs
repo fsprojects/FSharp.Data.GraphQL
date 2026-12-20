@@ -106,13 +106,13 @@ let private setJsonBody (json : string) (request : HttpRequest) =
 let private createHandler<'Handler when 'Handler :> GraphQLRequestHandler<Root> and 'Handler : not struct>
     (method : string)
     (body : string voption)
-    : GraphQLRequestHandler<Root> * 'Handler * IDisposable =
+    : struct (GraphQLRequestHandler<Root> * 'Handler * IDisposable) =
     let struct (handler, concreteHandler, _, scope) =
         createHandlerFor<'Handler> (fun ctx ->
             ctx.Request.Method <- method
             body |> ValueOption.iter (fun json -> setJsonBody json ctx.Request)
         )
-    handler, concreteHandler, scope
+    struct (handler, concreteHandler, scope)
 
 let private assertOkResponse (outcome : Result<IResult, IResult>) =
     match outcome with
@@ -123,7 +123,7 @@ let private assertOkResponse (outcome : Result<IResult, IResult>) =
 
 [<Fact>]
 let ``GET request is dispatched to overridden ExecuteIntrospectionQuery`` () : Task = task {
-    let handler, recorder, scope = createHandler<RecordingHandler> HttpMethods.Get ValueNone
+    let struct (handler, recorder, scope) = createHandler<RecordingHandler> HttpMethods.Get ValueNone
     use _ = scope
 
     let! outcome = handler.HandleAsync ()
@@ -137,7 +137,7 @@ let ``GET request is dispatched to overridden ExecuteIntrospectionQuery`` () : T
 [<Fact>]
 let ``POST introspection query is dispatched to overridden ExecuteIntrospectionQuery with the parsed document`` () : Task = task {
     let body = requestBody "{ __schema { queryType { name } } }"
-    let handler, recorder, scope = createHandler<RecordingHandler> HttpMethods.Post (ValueSome body)
+    let struct (handler, recorder, scope) = createHandler<RecordingHandler> HttpMethods.Post (ValueSome body)
     use _ = scope
 
     let! outcome = handler.HandleAsync ()
@@ -152,7 +152,7 @@ let ``POST introspection query is dispatched to overridden ExecuteIntrospectionQ
 [<Fact>]
 let ``POST operation query is dispatched to overridden ExecuteOperation`` () : Task = task {
     let query = "query { hero(id: \"1000\") { id name } }"
-    let handler, recorder, scope =
+    let struct (handler, recorder, scope) =
         createHandler<RecordingHandler> HttpMethods.Post (ValueSome (requestBody query))
     use _ = scope
 
@@ -166,7 +166,7 @@ let ``POST operation query is dispatched to overridden ExecuteOperation`` () : T
 
 [<Fact>]
 let ``Overridden HandleAsync is used when the handler is resolved as GraphQLRequestHandler`` () : Task = task {
-    let handler, _, scope = createHandler<SentinelHandler> HttpMethods.Get ValueNone
+    let struct (handler, _, scope) = createHandler<SentinelHandler> HttpMethods.Get ValueNone
     use _ = scope
 
     let! outcome = handler.HandleAsync ()
