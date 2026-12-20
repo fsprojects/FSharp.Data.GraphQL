@@ -249,7 +249,8 @@ module internal ReflectionHelper =
             | 2 when isEntryType itemType -> ValueSome (method.MakeGenericMethod itemType.GenericTypeArguments)
             | _ -> ValueNone
         with :? ArgumentException ->
-            // Reflection has no way to ask whether types meet the constraints of a method but to close it over them
+            // Reflection has no way to ask whether types meet the constraints of a method but to close it over them,
+            // see https://github.com/dotnet/runtime/issues/28033
             ValueNone
 
     /// <summary>
