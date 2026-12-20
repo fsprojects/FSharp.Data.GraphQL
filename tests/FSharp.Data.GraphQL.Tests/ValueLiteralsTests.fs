@@ -183,6 +183,19 @@ let ``Enum values that are options themselves must be matched as they are`` () =
     print flagType (ValueSome 1) |> equals (ValueSome "SET")
 
 [<Fact>]
+let ``Values of an enum of options that it does not map must have no literal`` () =
+    let setType = Define.Enum<int voption>("SetOnly", [ Define.EnumValue ("SET", ValueSome 1) ])
+    print setType (ValueNone : int voption) |> equals ValueNone
+    // The nullable input holds an option around the value of the enum, which has no name, and is not a missing value
+    print (Nullable setType) (Some (ValueNone : int voption))
+    |> equals ValueNone
+    // While the options that the nullable input wraps a mapped value in, or that are empty, are told from it
+    print (Nullable setType) (Some (ValueSome 1))
+    |> equals (ValueSome "SET")
+    print (Nullable setType) (None : int voption option)
+    |> equals (ValueSome "null")
+
+[<Fact>]
 let ``Options that an enum of objects maps to names must be matched as they are`` () =
     let versionType =
         Define.Enum<obj>("Version", [ Define.EnumValue ("FIRST", box (Some 1)); Define.EnumValue ("SECOND", box 2) ])
@@ -190,8 +203,9 @@ let ``Options that an enum of objects maps to names must be matched as they are`
     print (Nullable versionType) (Some 1) |> equals (ValueSome "FIRST")
     print (Nullable versionType) (Some (box (Some 1)))
     |> equals (ValueSome "FIRST")
-    // While any other option wraps a value of the enum
-    print versionType (Some 2) |> equals (ValueSome "SECOND")
+    // Any other option is a value of the CLR type of the enum, which is object, so the enum maps no name to it
+    print versionType (Some 2) |> equals ValueNone
+    // Unless the input is nullable: it holds an option, which wraps a value of the enum
     print (Nullable versionType) (Some 2) |> equals (ValueSome "SECOND")
 
 [<Fact>]
