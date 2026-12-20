@@ -45,7 +45,8 @@ module GraphQLClient =
     /// <summary>
     /// Adds <see cref="CsrfPreventionHeaders.GraphQLPreflight"/>, which tells the CSRF prevention of a GraphQL server a
     /// browser would have preflighted the request, unless the caller already set one, through its own headers or as a
-    /// default header of the <see cref="HttpClient"/> that sends the request.
+    /// default header of the <see cref="HttpClient"/> that sends the request, or turned the header off with
+    /// <see cref="GraphQLClientConnection.SendPreflightHeader"/>.
     /// </summary>
     /// <remarks>
     /// Only the requests a browser would send to another site without a CORS preflight need it: a <c>GET</c> request and a
@@ -53,41 +54,41 @@ module GraphQLClient =
     /// request, which a browser preflights anyway, is sent without it, so that a client hosted in a browser does not need
     /// the CORS policy of every server it calls to allow the header.
     /// </remarks>
-    let private addPreflightHeader (invoker : HttpMessageInvoker) (requestMessage : HttpRequestMessage) =
+    let private addPreflightHeader (connection : GraphQLClientConnection) (requestMessage : HttpRequestMessage) =
         let isDefaultHeader =
-            match invoker with
+            match connection.Invoker with
             // An HttpClient adds a default header only to a request without a header of its name, so a header added here
             // would replace the value of the caller
             | :? HttpClient as client -> client.DefaultRequestHeaders.Contains CsrfPreventionHeaders.GraphQLPreflight
             | _ -> false
         if
-            not isDefaultHeader
+            connection.SendPreflightHeader
+            && not isDefaultHeader
             && not (requestMessage.Headers.Contains CsrfPreventionHeaders.GraphQLPreflight)
         then
             requestMessage.Headers.Add (CsrfPreventionHeaders.GraphQLPreflight, "1")
 
-    let private postAsync ct (invoker : HttpMessageInvoker) (serverUrl : string) (httpHeaders : seq<string * string>) (content : HttpContent) = task {
+    let private postAsync ct (connection : GraphQLClientConnection) (serverUrl : string) (httpHeaders : seq<string * string>) (content : HttpContent) = task {
         use requestMessage = new HttpRequestMessage (HttpMethod.Post, serverUrl)
         requestMessage.Content <- content
         addHeaders httpHeaders requestMessage
         // A multipart upload, built as MultipartContent of the form-data subtype, rather than MultipartFormDataContent
         match content with
-        | :? MultipartContent -> addPreflightHeader invoker requestMessage
+        | :? MultipartContent -> addPreflightHeader connection requestMessage
         | _ -> ()
-        return! invoker.SendAsync (requestMessage, ct) |> ensureSuccessCode
+        return! connection.Invoker.SendAsync (requestMessage, ct) |> ensureSuccessCode
     }
 
-    let private getAsync ct (invoker : HttpMessageInvoker) (serverUrl : string) (httpHeaders : seq<string * string>) = task {
+    let private getAsync ct (connection : GraphQLClientConnection) (serverUrl : string) (httpHeaders : seq<string * string>) = task {
         use requestMessage = new HttpRequestMessage (HttpMethod.Get, serverUrl)
         // The caller's headers go first, so that a preflight header among them is kept
         addHeaders httpHeaders requestMessage
-        addPreflightHeader invoker requestMessage
-        return! invoker.SendAsync (requestMessage, ct) |> ensureSuccessCode
+        addPreflightHeader connection requestMessage
+        return! connection.Invoker.SendAsync (requestMessage, ct) |> ensureSuccessCode
     }
 
     /// Sends a request to a GraphQL server asynchronously.
     let sendRequestAsync ct (connection : GraphQLClientConnection) (request : GraphQLRequest) = task {
-        let invoker = connection.Invoker
         let variables =
             match request.Variables with
             | null | [||] -> JsonValue.Null
@@ -104,7 +105,7 @@ module GraphQLClient =
             |]
             |> JsonValue.Record
         let content = new StringContent (requestJson.ToString (), Encoding.UTF8, "application/json")
-        return! postAsync ct invoker request.ServerUrl request.HttpHeaders content
+        return! postAsync ct connection request.ServerUrl request.HttpHeaders content
     }
 
     /// Sends a request to a GraphQL server.
@@ -113,7 +114,7 @@ module GraphQLClient =
 
     /// Executes an introspection schema request to a GraphQL server asynchronously.
     let sendIntrospectionRequestAsync ct (connection : GraphQLClientConnection) (serverUrl : string) httpHeaders =
-        let sendGet () = getAsync ct connection.Invoker serverUrl httpHeaders
+        let sendGet () = getAsync ct connection serverUrl httpHeaders
         let rethrow (exns : exn list) =
             let rec mapper (acc : string) (exns : exn list) =
                 let aggregateMapper (ex : AggregateException) = mapper "" (List.ofSeq ex.InnerExceptions)
@@ -147,7 +148,6 @@ module GraphQLClient =
 
     /// Executes a multipart request to a GraphQL server asynchronously.
     let sendMultipartRequestAsync ct (connection : GraphQLClientConnection) (request : GraphQLRequest) = task {
-        let invoker = connection.Invoker
         let boundary =
             "----GraphQLProviderBoundary"
             + (Guid.NewGuid().ToString ("N"))
@@ -213,7 +213,7 @@ module GraphQLClient =
                 content.Headers.Add ("Content-Type", value.ContentType)
                 content)
         fileContents |> Seq.iter content.Add
-        let! result = postAsync ct invoker request.ServerUrl request.HttpHeaders content
+        let! result = postAsync ct connection request.ServerUrl request.HttpHeaders content
         return result
     }
 

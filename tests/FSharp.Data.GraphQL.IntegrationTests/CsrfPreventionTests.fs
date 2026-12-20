@@ -137,6 +137,23 @@ let ``The client keeps a preflight header the caller sets as a default of its HT
     handler |> assertPreflightSent "custom"
 }
 
+[<Fact>]
+let ``The client sends no preflight header when its connection turns it off`` () : Task = task {
+    let handler = new RecordingHandler ()
+    use connection = new GraphQLClientConnection (new HttpClient (handler), true, SendPreflightHeader = false)
+    use upload = createUpload ()
+    // The CORS policy of the server may allow this header only
+    let headers = [| CsrfPreventionHeaders.ApolloRequirePreflight, "true" |]
+    let request = { createRequest UploadMutation [| "file", box upload |] with HttpHeaders = headers }
+
+    use! _ = GraphQLClient.sendIntrospectionRequestAsync CancellationToken.None connection ServerUrl headers
+    use! _ = GraphQLClient.sendMultipartRequestAsync CancellationToken.None connection request
+
+    Assert.Equal (2, handler.Sent.Count)
+    for struct (_, values) in handler.Sent do
+        Assert.Empty values
+}
+
 /// A multipart file upload of the GraphQL multipart request specification, built without the GraphQL client
 let private createUploadContent () =
     let content = new MultipartFormDataContent ()

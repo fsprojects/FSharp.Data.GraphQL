@@ -190,6 +190,13 @@ let invalidContentTypes =
         [| MediaTypeNames.Text.Plain; MediaTypeNames.Text.Plain |]
         [| MediaTypeNames.Text.Plain; MediaTypeNames.Application.Json |]
         [| MediaTypeNames.Application.Json; MediaTypeNames.Text.Plain |]
+        // The property of the request that joins the values leaves the empty ones out
+        [| ""; MediaTypeNames.Application.Json |]
+        [| MediaTypeNames.Application.Json; "" |]
+        // The parser of ASP.NET Core skips the white space around the slash
+        [| "application / json" |]
+        [| "application /json" |]
+        [| "application/ json; charset=utf-8" |]
     |]
 
 [<Theory>]
@@ -310,6 +317,7 @@ let ``GET with a content type a browser preflights is executed without a preflig
 [<InlineData(MediaTypeNames.Application.Json)>]
 [<InlineData(MediaTypeNames.Application.Json + "; charset=utf-8")>]
 [<InlineData(MediaTypeNames.Application.Json + ";")>]
+[<InlineData(" " + MediaTypeNames.Application.Json + " ; charset=utf-8")>]
 // The media type of the GraphQL over HTTP specification, which nothing names yet
 [<InlineData("application/graphql-response+json")>]
 let ``POST with a content type a browser preflights is executed without a preflight header`` (mediaType : string) : Task = task {

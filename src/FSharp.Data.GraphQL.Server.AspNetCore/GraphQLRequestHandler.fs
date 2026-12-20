@@ -72,20 +72,27 @@ module internal CsrfPrevention =
         && hasHeader request.Headers HeaderNames.AccessControlRequestMethod
 
     /// <summary>
-    /// Whether a browser may have sent a request with this <c>Content-Type</c> to another site without a CORS preflight:
-    /// always, unless it is one valid media type that, without its parameters, is none of the simple ones.
+    /// Whether a browser may have sent a request with these values of the <c>Content-Type</c> header to another site without
+    /// a CORS preflight: always, unless there is one value, and it is a valid media type that, without its parameters, is
+    /// none of the simple ones.
     /// </summary>
     /// <remarks>
     /// The Fetch standard has a browser preflight a value that it cannot read as a media type, such as an empty one or two
     /// joined by a comma. The protection does not rely on every browser, and every proxy that rewrites the header, getting
     /// such a value right: no GraphQL client sends one.
     /// </remarks>
-    let isPreflightFreeContentType (contentType : string | null) =
-        match MediaTypeHeaderValue.TryParse (StringSegment contentType) with
-        | true, mediaType ->
-            preflightFreeMediaTypes
-            |> Seq.exists (fun simpleMediaType -> mediaType.MediaType.Equals (simpleMediaType, StringComparison.OrdinalIgnoreCase))
-        | false, _ -> true
+    let isPreflightFreeContentType (contentTypes : StringValues) =
+        match contentTypes.Count with
+        | 1 ->
+            let contentType = contentTypes[0]
+            match MediaTypeHeaderValue.TryParse (StringSegment contentType) with
+            // The parser skips the white space around the slash, with which the value is not a media type
+            | true, mediaType when contentType.AsSpan().TrimStart().StartsWith (mediaType.MediaType.AsSpan (), StringComparison.Ordinal) ->
+                preflightFreeMediaTypes
+                |> Seq.exists (fun simpleMediaType -> mediaType.MediaType.Equals (simpleMediaType, StringComparison.OrdinalIgnoreCase))
+            | _ -> true
+        // Joined into one value, as the property of the request gives them, the values would lose the empty ones among them
+        | _ -> true
 
     /// Whether the request carries any of the headers with a non-empty value
     let hasAnyHeader (headers : IHeaderDictionary) (headerNames : ImmutableHashSet<string>) =
@@ -480,7 +487,7 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
         | ValueSome csrfPrevention ->
             let request = ctx.Request
             if
-                CsrfPrevention.isPreflightFreeContentType request.ContentType
+                CsrfPrevention.isPreflightFreeContentType request.Headers.ContentType
                 && not (CsrfPrevention.hasAnyHeader request.Headers csrfPrevention.RequestHeaders)
             then
                 // At the debug level: a page of another site decides how many such requests the browsers visiting it send
