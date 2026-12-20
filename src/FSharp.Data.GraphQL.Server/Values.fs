@@ -21,7 +21,7 @@ open FSharp.Data.GraphQL.Validation
 let private wrapOptionalNone (outputType : Type) (inputType : Type) =
     if inputType.Name <> outputType.Name then
         if ReflectionHelper.isValueOptionType outputType then
-            let _, valueNone, _ = ReflectionHelper.vOptionOfType outputType.GenericTypeArguments[0]
+            let _, valueNone, _ = ReflectionHelper.valueOptionOfType outputType.GenericTypeArguments[0]
             valueNone
         elif outputType.IsValueType then
             Activator.CreateInstance (outputType)
@@ -48,7 +48,7 @@ let normalizeOptional (outputType : Type) value =
                 ReflectionHelper.isValueOptionType outputType
                 && expectedOutputType.IsAssignableFrom inputType
             then
-                let valueSome, _, _ = ReflectionHelper.vOptionOfType expectedOutputType
+                let valueSome, _, _ = ReflectionHelper.valueOptionOfType expectedOutputType
                 valueSome value
             else
                 // Use only when option or voption so must not be null
@@ -64,7 +64,7 @@ let normalizeOptional (outputType : Type) value =
                     ReflectionHelper.isValueOptionType inputType
                     && outputType.IsAssignableFrom actualInputType
                 then
-                    let _, valueNone, getValue = ReflectionHelper.vOptionOfType actualInputType
+                    let _, valueNone, getValue = ReflectionHelper.valueOptionOfType actualInputType
                     if value = valueNone then null else getValue value
                 // An option is converted into a value option and the other way round: a variable holds the items of
                 // its nullable list as options, while the list that they are copied into may have value options for items
@@ -74,7 +74,7 @@ let normalizeOptional (outputType : Type) value =
                     && expectedOutputType.IsAssignableFrom actualInputType
                 then
                     let _, _, getValue = ReflectionHelper.optionOfType actualInputType
-                    let valueSome, _, _ = ReflectionHelper.vOptionOfType expectedOutputType
+                    let valueSome, _, _ = ReflectionHelper.valueOptionOfType expectedOutputType
                     // none is null so it is already covered above
                     valueSome (getValue value)
                 elif
@@ -83,28 +83,29 @@ let normalizeOptional (outputType : Type) value =
                     && expectedOutputType.IsAssignableFrom actualInputType
                 then
                     let some, _, _ = ReflectionHelper.optionOfType expectedOutputType
-                    let _, valueNone, getValue = ReflectionHelper.vOptionOfType actualInputType
+                    let _, valueNone, getValue = ReflectionHelper.valueOptionOfType actualInputType
                     if value = valueNone then null else some (getValue value)
                 else
                     value
         else
             value
 
-/// Creates the function that builds a collection of the type of a GraphQL list from its coerced items.
-/// A type that no collection can be built for gets an F# list, as every type but an array did before.
-let private createListCollection (listType : Type) (itemType : Type) : obj list -> obj =
-    match ReflectionHelper.tryCreateCollectionFactory listType itemType with
-    | ValueSome create -> create
-    | ValueNone ->
-        let cons, nil = ReflectionHelper.listOfType itemType
-        fun items -> List.foldBack cons items nil
+/// Creates the function that builds a collection of the type of a GraphQL list from its coerced items. A list of a type
+/// that no collection can be built for is rejected when the schema is created, instead of failing every request that has it.
+let private createListCollection (listDef : InputDef) (itemType : Type) : obj -> obj =
+    ReflectionHelper.tryCreateCollectionFactory listDef.Type itemType
+    |> ValueOption.defaultWith (fun () ->
+        let message =
+            $"List '%s{string listDef}' refers to type '%O{listDef.Type}', but no collection of this type can be built from items of type '%O{itemType}'"
+        raise (InvalidInputTypeException (message, ImmutableHashSet.Empty))
+    )
 
 /// Builds a collection, and returns the reason it cannot be built instead of throwing when the collection type refuses
 /// the items, as a dictionary does a repeated key. Reflection reports the failure of a constructor, a builder or
 /// an Add method as a TargetInvocationException, which says nothing of what has failed.
-let private tryBuild (build : 'Input -> obj) (input : 'Input) : Result<obj, string> =
+let private tryBuild (create : obj -> obj) (items : obj) : Result<obj, string> =
     try
-        Ok (build input)
+        Ok (create items)
     with :? TargetInvocationException as error ->
         Error (
             match error.InnerException with
@@ -115,23 +116,45 @@ let private tryBuild (build : 'Input -> obj) (input : 'Input) : Result<obj, stri
 /// The message about a list whose collection type refuses its items, with the reason the type gives.
 let private describeCollectionFailure (reason : string) = $"The items of the list cannot be collected: %s{reason}"
 
-/// Creates the error of a list whose collection type refuses its items.
-let private createCollectionError
-    (inputSource : InputSource)
-    (path : FieldPath)
-    (fieldErrorDetails : ObjectFieldErrorDetails voption)
-    (reason : string)
-    : IGQLError list =
-    [
-        {
-            CoercionError.InputSource = inputSource
-            CoercionError.Message = describeCollectionFailure reason
-            CoercionError.ErrorKind = InputCoercion
-            CoercionError.Path = path
-            CoercionError.FieldErrorDetails = fieldErrorDetails
-        }
-        :> IGQLError
-    ]
+/// Creates the error of a value that cannot be coerced. The function that coerces the value does not know where it is used,
+/// so those that call the function add the source and the path.
+let private createCoercionError (message : string) : IGQLError list = [
+    {
+        CoercionError.InputSource = Unknown
+        CoercionError.Message = message
+        CoercionError.ErrorKind = InputCoercion
+        CoercionError.Path = []
+        CoercionError.FieldErrorDetails = ValueNone
+    }
+]
+
+/// <summary>
+/// Adds the path to what holds a value, such as the index of an item of a list, to the errors of that value.
+/// </summary>
+/// <remarks>
+/// The function that coerces a value is compiled once for all the places that its type is used in, so its errors have
+/// the path inside the value only, and everything that holds the value adds its own part.
+/// </remarks>
+let private nestErrors (path : FieldPath) (fieldErrorDetails : ObjectFieldErrorDetails voption) (errors : IGQLError list) : IGQLError list =
+    for error in errors do
+        match error with
+        | :? IInputSourceError as error ->
+            // An error about a part of the value is not about the field that has the value
+            if error.Path.IsEmpty then
+                error.FieldErrorDetails <-
+                    error.FieldErrorDetails
+                    |> ValueOption.orElse fieldErrorDetails
+            error.Path <- [ yield! error.Path; yield! path ]
+        | _ -> ()
+    errors
+
+/// Adds the index of an item of a list to the errors of the item.
+let private nestItemErrors (index : int) = nestErrors [ box index ] ValueNone
+
+/// Builds a collection, and gives an error with the reason when the collection type refuses the items.
+let private collectItems (create : obj -> obj) (items : obj) : Result<obj, IGQLError list> =
+    tryBuild create items
+    |> Result.mapError (describeCollectionFailure >> createCoercionError)
 
 /// The definition of the items of a list definition, which a nullable definition may wrap.
 let private tryGetListItemDef (typeDef : InputDef) : voption<InputDef> =
@@ -147,52 +170,89 @@ let private tryGetCollectionItemType (typeDef : InputDef) : voption<Type> =
     | ValueSome itemDef -> ValueSome itemDef.Type
     | ValueNone -> ReflectionHelper.getItemTypes (ReflectionHelper.unwrapOptions typeDef.Type) |> Array.vtryItem 0
 
-/// Copies the items of a collection with the function for the item at a path, and builds a collection of the copies.
-/// The error of a collection that refuses its items, which a nested one can be too, names the path to that collection.
-let private copyIntoCollection
-    (inputSource : InputSource)
-    (create : list<obj> -> obj)
-    (copyItem : FieldPath -> obj -> Result<obj, IGQLError list>)
-    (path : FieldPath)
-    (items : System.Collections.IEnumerable)
-    : Result<obj, IGQLError list> =
-    items
-    |> Seq.cast<obj>
-    |> Seq.mapi (fun index item -> copyItem ((box index) :: path) item)
-    |> Seq.toList
-    |> splitSeqErrorsList
-    |> Result.bind (fun copies ->
-        tryBuild create (List.ofSeq copies)
-        |> Result.mapError (createCollectionError inputSource path ValueNone))
+/// The items of a value of a variable that is a list. A text is not one, though it enumerates its characters.
+[<return : Struct>]
+let private (|ListItems|_|) (value : obj) : voption<System.Collections.IEnumerable> =
+    match value with
+    | :? string -> ValueNone
+    | :? System.Collections.IEnumerable as items -> ValueSome items
+    | _ -> ValueNone
 
-/// Creates the function that copies a collection into the collection type, and the collections it holds
-/// into the collection types of their own, down to the innermost list of the definitions.
-let rec private tryCreateCollectionCopier
-    (inputSource : InputSource)
-    (collectionType : Type)
-    (itemDef : InputDef)
-    : voption<FieldPath -> obj -> Result<obj, IGQLError list>> =
-    ReflectionHelper.tryCreateCollectionFactory collectionType itemDef.Type
-    |> ValueOption.map (fun create ->
-        let copyItem = createItemCopier inputSource itemDef
-        fun path value ->
-            match value with
-            | null -> Ok null
-            | value when collectionType.IsInstanceOfType value -> Ok value
-            | :? System.Collections.IEnumerable as items -> copyIntoCollection inputSource create copyItem path items
-            | value -> Ok value)
-
-/// Creates the function that prepares an item of a list that a variable holds for the list it is passed to. The variable
-/// coerces every list it nests to an F# list, and wraps a missing item of a nullable list into an option.
-and private createItemCopier (inputSource : InputSource) (itemDef : InputDef) : FieldPath -> obj -> Result<obj, IGQLError list> =
+/// <summary>
+/// Creates the function that converts a coerced value into the type of the items of a list, such as an option, which the value
+/// is wrapped into.
+/// </summary>
+/// <remarks>
+/// A value that cannot be an item is an error. Validation compares the type of a variable with the type of an argument only,
+/// so a variable inside a literal may have a <see langword="null"/> for a list of non-null items, or a value of another type.
+/// </remarks>
+let private createItemNormalizer (itemDef : InputDef) : obj -> Result<obj, IGQLError list> =
     let itemType = itemDef.Type
-    // Only an item that is a list by its definition is copied, so a collection of its own items is not copied forever
-    let copyList =
-        tryGetListItemDef itemDef
-        |> ValueOption.bind (tryCreateCollectionCopier inputSource (ReflectionHelper.unwrapOptions itemType))
+    let isOptional = ReflectionHelper.isTypeOptional itemType
+    fun value ->
+        let item =
+            match value with
+            // The default of a value type is a value of its own, such as 0
+            | null when not isOptional -> null
+            | value -> normalizeOptional itemType value
+        match item with
+        | null when isOptional -> Ok null
+        | null -> Error (createCoercionError $"Non-nullable list item expected value of type '%s{string itemDef}', but got 'null'.")
+        | item when itemType.IsInstanceOfType item -> Ok item
+        | _ -> Error (createCoercionError $"List item expected value of type '%s{string itemDef}', but got a value of another type.")
+
+/// <summary>
+/// Creates the function that copies a collection that a variable holds into the one that the function given builds from items of the type.
+/// </summary>
+/// <remarks>
+/// The items are converted one by one, each into the type of the items of the definition, only when the collection does not have
+/// items of that type already.
+/// </remarks>
+let private createCopier
+    (itemType : Type)
+    (create : obj -> obj)
+    (convertItem : obj -> Result<obj, IGQLError list>)
+    : System.Collections.IEnumerable -> Result<obj, IGQLError list> =
+    let itemsType = ReflectionHelper.getItemsType itemType
+    fun items ->
+        let typedItems =
+            if itemsType.IsInstanceOfType items then
+                Ok (items :> obj)
+            else
+                items
+                |> Seq.cast<obj>
+                |> Seq.mapi (fun index item -> convertItem item |> Result.mapError (nestItemErrors index))
+                |> splitSeqErrorsList
+                |> Result.map (ReflectionHelper.createItemArray itemType)
+        typedItems |> Result.bind (collectItems create)
+
+/// <summary>
+/// Creates the function that converts an item of a list that a variable holds into the type that the definition of the list
+/// the variable is passed to has for its items.
+/// </summary>
+/// <remarks>
+/// A variable is coerced once, by the type that the query declares for it, and may then be passed to arguments whose
+/// definitions have different collection types. The declared type, such as <c>[[Int]]</c>, names none of them, so every list
+/// of the variable is an F# list, and every item that may be <see langword="null"/> is an option. The definition of the argument
+/// may have, for example, arrays of value options instead: each nested list is copied into the collection type of its own
+/// definition, down to the innermost one, and each option is turned into the one of the definition.
+/// </remarks>
+let rec private createItemConverter (itemDef : InputDef) : obj -> Result<obj, IGQLError list> =
+    let toItem = createItemNormalizer itemDef
+    let collectionType = ReflectionHelper.unwrapOptions itemDef.Type
+    let copyList = voption {
+        // Only an item that is a list by its definition is copied, so a collection of its own items is not copied forever
+        let! nestedItemDef = tryGetListItemDef itemDef
+        let! create = ReflectionHelper.tryCreateCollectionFactory collectionType nestedItemDef.Type
+        return createCopier nestedItemDef.Type create (createItemConverter nestedItemDef)
+    }
     match copyList with
-    | ValueSome copy -> fun path item -> copy path (Helpers.unwrap item) |> Result.map (normalizeOptional itemType)
-    | ValueNone -> fun _ item -> Ok (normalizeOptional itemType item)
+    | ValueNone -> toItem
+    | ValueSome copy ->
+        fun item ->
+            match Helpers.unwrap item with
+            | ListItems items when not (collectionType.IsInstanceOfType items) -> copy items |> Result.bind toItem
+            | item -> toItem item
 
 /// Creates the function that copies the collection a GraphQL list field builds into the collection type
 /// of the constructor parameter that the field is bound to, when the parameter has another collection type.
@@ -208,17 +268,14 @@ let private createCollectionConverter (fieldDef : InputDef) (parameterType : Typ
         id
     else
         tryGetCollectionItemType fieldDef
-        |> ValueOption.bind (fun itemType ->
-            ReflectionHelper.tryCreateCollectionFactory targetType itemType
-            |> ValueOption.map (fun create ->
-                let readItems = ReflectionHelper.createItemReader itemType
-                fun value ->
-                    // The default value of a nullable list is an option, which the parameter gets wrapped again afterwards
-                    match Helpers.unwrap value with
-                    | null -> null
-                    | value when targetType.IsInstanceOfType value -> value
-                    | :? System.Collections.IEnumerable as items -> create (readItems items)
-                    | value -> value))
+        |> ValueOption.bind (ReflectionHelper.tryCreateCollectionFactory targetType)
+        |> ValueOption.map (fun create ->
+            fun value ->
+                // The default value of a nullable list is an option, which the parameter gets wrapped again afterwards
+                match Helpers.unwrap value with
+                | :? System.Collections.IEnumerable as items when not (targetType.IsInstanceOfType items) -> create items
+                | value -> value
+        )
         |> ValueOption.defaultValue id
 
 /// Tries to convert type defined in AST into one of the type defs known in schema.
@@ -245,8 +302,6 @@ let inline tryConvertAst schema ast =
     convert true schema ast
 
 let rec internal compileByType
-    (inputObjectPath : FieldPath)
-    (inputSource : InputSource)
     (originalInputDef : InputDef, inputDef : InputDef)
     (getInputContext : InputExecutionContextProvider)
     : ExecuteInput =
@@ -280,7 +335,11 @@ let rec internal compileByType
                             | Nullable _ when
                                 not (isParameterSkippable)
                                 && ReflectionHelper.isPrameterMandatory param
-                                && field.DefaultValue.IsNone
+                                // The default is for an omitted field only, and a collection that is a structure has no value for a null:
+                                // its own default, such as that of an immutable array, cannot even be enumerated
+                                && (field.DefaultValue.IsNone
+                                    || (param.ParameterType.IsValueType
+                                        && (tryGetListItemDef field.TypeDef).IsSome))
                                 ->
                                 nullableMismatchParameters.Add param.Name |> ignore
                             | inputDef ->
@@ -347,32 +406,29 @@ let rec internal compileByType
 
             allParameters
 
-        let attachErrorExtensionsIfScalar inputSource path objDef (fieldDef : InputFieldDef) result =
-
-            let mapFieldError err : IGQLError = {
-                InputSource = inputSource
-                InnerError = err
-                ErrorKind = InputCoercion
-                Path = (box fieldDef.Name) :: path
-                FieldErrorDetails = ValueSome { ObjectDef = objDef; FieldDef = ValueSome fieldDef }
-            }
-
-            match fieldDef.TypeDef with
-            | :? ScalarDef ->
-                result
-                |> Result.mapError (fun errs -> errs |> List.map mapFieldError)
-            | _ -> result
-
-        // Creates the argument for the constructor parameter from the value of its field, which is of the type of the field
-        let createArgument (field : InputFieldDef) (param : ParameterInfo) convertCollection value =
-            // The collection type of the parameter may refuse the items of the list that the field has built
-            tryBuild convertCollection value
-            |> Result.mapError (
-                createCollectionError
-                    inputSource
-                    ((box field.Name) :: inputObjectPath)
-                    (ValueSome { ObjectDef = originalInputDef; FieldDef = ValueSome field })
+        /// Gives the errors of a field their place in the object. The error of a scalar is only a message, so it is wrapped
+        let attachFieldErrorExtensions (field : InputFieldDef) (errors : IGQLError list) : IGQLError list =
+            errors
+            |> List.map (fun error ->
+                match error with
+                | :? IInputSourceError -> error
+                | innerError when (field.TypeDef :? ScalarDef) ->
+                    {
+                        InputSource = Unknown
+                        InnerError = innerError
+                        ErrorKind = InputCoercion
+                        Path = []
+                        FieldErrorDetails = ValueNone
+                    }
+                | error -> error
             )
+            |> nestErrors [ box field.Name ] (ValueSome { ObjectDef = originalInputDef; FieldDef = ValueSome field })
+
+        /// Creates the argument for the constructor parameter from the coerced value of its field, which is of the type of the field
+        let createArgument (field : InputFieldDef) (param : ParameterInfo) convertCollection (value : Result<obj, IGQLError list>) =
+            value
+            // The collection type of the parameter may refuse the items of the list that the field has built
+            |> Result.bind (collectItems convertCollection)
             |> Result.map (fun value ->
                 if field.IsSkippable then
                     let innerType = param.ParameterType.GenericTypeArguments[0]
@@ -387,14 +443,16 @@ let rec internal compileByType
                         let ``include``, _ = ReflectionHelper.ofSkippable param.ParameterType
                         normalizeOptional innerType value |> ``include``
                 else
-                    normalizeOptional param.ParameterType value)
+                    normalizeOptional param.ParameterType value
+            )
+            |> Result.mapError (attachFieldErrorExtensions field)
 
-        let mapInputObjectError inputSource inputObjectPath objectType (err : IGQLError) : IGQLError = {
-            InputSource = inputSource
+        let mapInputObjectError (err : IGQLError) : IGQLError = {
+            InputSource = Unknown
             InnerError = err
             ErrorKind = InputObjectValidation
-            Path = inputObjectPath
-            FieldErrorDetails = ValueSome { ObjectDef = objectType; FieldDef = ValueNone }
+            Path = []
+            FieldErrorDetails = ValueSome { ObjectDef = originalInputDef; FieldDef = ValueNone }
         }
 
         fun getInputContext value variables ->
@@ -407,30 +465,25 @@ let rec internal compileByType
                     parametersMap
                     |> Seq.map (fun struct (field, param, convertCollection) ->
                         match field with
-                        | ValueSome field -> result {
+                        | ValueSome field ->
                             match Map.tryFind field.Name props with
-                            | None when field.IsSkippable -> return Activator.CreateInstance param.ParameterType
+                            | None when field.IsSkippable -> Ok (Activator.CreateInstance param.ParameterType)
                             | None ->
                                 match field.DefaultValue with
-                                | ValueSome defaultValue -> return! createArgument field param convertCollection defaultValue
-                                | ValueNone -> return wrapOptionalNone param.ParameterType field.TypeDef.Type
+                                | ValueSome defaultValue -> Ok defaultValue |> createArgument field param convertCollection
+                                | ValueNone -> Ok (wrapOptionalNone param.ParameterType field.TypeDef.Type)
                             | Some prop ->
-                                let! value =
-                                    field.ExecuteInput getInputContext prop variables
-                                    |> attachErrorExtensionsIfScalar inputSource inputObjectPath originalInputDef field
-                                return! createArgument field param convertCollection value
-                          }
-                        | ValueNone -> Ok <| wrapOptionalNone param.ParameterType typeof<obj>)
-                    |> Seq.toList
+                                field.ExecuteInput getInputContext prop variables
+                                |> createArgument field param convertCollection
+                        | ValueNone -> Ok (wrapOptionalNone param.ParameterType typeof<obj>)
+                    )
 
                 let! args = argResults |> splitSeqErrorsList
 
                 let instance = ctor.Invoke args
                 do!
                     objDef.Validator instance
-                    |> ValidationResult.mapErrors (fun err ->
-                        err
-                        |> mapInputObjectError inputSource inputObjectPath originalInputDef)
+                    |> ValidationResult.mapErrors mapInputObjectError
                 return instance
               }
             | VariableName variableName -> result {
@@ -441,106 +494,75 @@ let rec internal compileByType
 
                         let argResults =
                             parametersMap
-                            |> Seq.map (fun struct (field, param, convertCollection) -> result {
+                            |> Seq.map (fun struct (field, param, convertCollection) ->
                                 match field with
                                 | ValueSome field when field.IsSkippable && not (objectFields.ContainsKey field.Name) ->
-                                    return (Activator.CreateInstance param.ParameterType)
+                                    Ok (Activator.CreateInstance param.ParameterType)
                                 | ValueSome field ->
-                                    let! value =
-                                        field.ExecuteInput getInputContext (VariableName field.Name) objectFields
-                                        // TODO: Take into account variable name
-                                        |> attachErrorExtensionsIfScalar inputSource inputObjectPath originalInputDef field
-                                    return! createArgument field param convertCollection value
-                                | ValueNone -> return wrapOptionalNone param.ParameterType typeof<obj>
-                            })
-                            |> Seq.toList
+                                    field.ExecuteInput getInputContext (VariableName field.Name) objectFields
+                                    |> createArgument field param convertCollection
+                                | ValueNone -> Ok (wrapOptionalNone param.ParameterType typeof<obj>)
+                            )
 
                         let! args = argResults |> splitSeqErrorsList
 
                         let instance = ctor.Invoke args
                         do!
                             objDef.Validator instance
-                            |> ValidationResult.mapErrors (fun err ->
-                                err
-                                |> mapInputObjectError inputSource inputObjectPath originalInputDef)
+                            |> ValidationResult.mapErrors mapInputObjectError
                         return instance
                     | null -> return null
+                    // The default value of a nullable field is an option or a value option
+                    | _ when Type.(=) (ReflectionHelper.unwrapOptions (found.GetType ()), objType) -> return found
                     | _ ->
-                        let ty = found.GetType ()
-                        if
-                            ty = objType
-                            || (ReflectionHelper.isOptionType ty
-                                && ty.GetGenericArguments().[0] = objType)
-                        then
-                            return found
-                        else
-                            Debugger.Break ()
-                            return!
-                                Error [
-                                    { new IGQLError with
-                                        member _.Message = $"A variable '${variableName}' is not an object"
-                                    }
-                                ]
+                        Debugger.Break ()
+                        return! Error (createCoercionError $"A variable '$%s{variableName}' is not an object")
                 | false, _ -> return null
               }
             | _ -> Ok null
 
     | List (Input innerDef) ->
-        match innerDef with
-        | InputObject inputObjDef
-        | Nullable (InputObject inputObjDef) ->
-            let inner = compileByType inputObjectPath inputSource (inputDef, innerDef) getInputContext
-            inputObjDef.ExecuteInput <- inner
-        | _ -> ()
-
-        let createCollection = createListCollection inputDef.Type innerDef.Type
-        // The lists that a variable nests are copied into the collection types of the definitions of this list
-        let copyItem = createItemCopier inputSource innerDef
+        let itemType = innerDef.Type
+        let createCollection = createListCollection inputDef itemType
         // The collection type of the list may refuse its items
-        let reportCollectionError = createCollectionError inputSource inputObjectPath ValueNone
-        // TODO: Improve creation of inner
-        let inner index = compileByType ((box index) :: inputObjectPath) inputSource (innerDef, innerDef) getInputContext
+        let buildCollection = ReflectionHelper.createItemArray itemType >> collectItems createCollection
+        // A variable is coerced by its own type, so its list is copied into the collection type of this one
+        let copyVariable = createCopier itemType createCollection (createItemConverter innerDef)
+        let coerceValue = compileByType (innerDef, innerDef) getInputContext
+        let toItem = createItemNormalizer innerDef
+        let coerceItem getInputContext variables index value =
+            coerceValue getInputContext value variables
+            |> Result.bind toItem
+            |> Result.mapError (nestItemErrors index)
 
         fun getInputContext value variables ->
             match value with
-            | ListValue list -> result {
-                let! mappedValues =
-                    list
-                    |> Seq.mapi (fun i value -> inner i getInputContext value variables)
-                    |> Seq.toList
-                    |> splitSeqErrorsList
-                let mappedValues =
-                    mappedValues
-                    |> Seq.map (normalizeOptional innerDef.Type)
-                    |> Seq.toList
-
-                return! tryBuild createCollection mappedValues |> Result.mapError reportCollectionError
-              }
+            | ListValue list ->
+                list
+                |> Seq.mapi (coerceItem getInputContext variables)
+                |> splitSeqErrorsList
+                |> Result.bind buildCollection
             | VariableName variableName ->
-                // The variable is coerced by its own type, so its list gets the collection type of this one
-                match variables[variableName] with
+                // The default value of a nullable field is an option or a value option
+                match Helpers.unwrap variables[variableName] with
                 | null -> Ok null
-                | value when inputDef.Type.IsInstanceOfType value -> Ok value
-                | :? System.Collections.IEnumerable as items ->
-                    copyIntoCollection inputSource createCollection copyItem inputObjectPath items
-                | value -> Ok value
+                | items when inputDef.Type.IsInstanceOfType items -> Ok items
+                | ListItems items -> copyVariable items
+                | _ -> Error (createCoercionError $"A variable '$%s{variableName}' is not a list")
             | _ -> result {
                 // try to construct a list from single element
-                let! single = inner 0 getInputContext value variables
+                let! single =
+                    coerceValue getInputContext value variables
+                    |> Result.mapError (nestItemErrors 0)
 
                 if single = null then
                     return null
                 else
-                    return!
-                        tryBuild createCollection [ normalizeOptional innerDef.Type single ]
-                        |> Result.mapError reportCollectionError
+                    return! buildCollection [| normalizeOptional itemType single |]
               }
 
     | Nullable (Input innerDef) ->
-        let inner = compileByType inputObjectPath inputSource (inputDef, innerDef) getInputContext
-        match innerDef with
-        | InputObject inputObjDef -> inputObjDef.ExecuteInput <- inner
-        | _ -> ()
+        let inner = compileByType (inputDef, innerDef) getInputContext
         fun getInputContext value variables ->
             match value with
             | NullValue -> Ok null
@@ -598,7 +620,7 @@ let private createNullableItemWrapper (itemType : Type) : obj -> obj =
     let some, none, _ =
         let valueType = itemType.GenericTypeArguments[0]
         if ReflectionHelper.isValueOptionType itemType then
-            ReflectionHelper.vOptionOfType valueType
+            ReflectionHelper.valueOptionOfType valueType
         else
             ReflectionHelper.optionOfType valueType
     fun item -> if item = null then none else some item
@@ -691,8 +713,6 @@ let rec internal coerceVariableValue (ctx : CoerceVariableContext, inputContext 
             }
             coerceVariableValue(ctx', inputContext)
     | List (Input innerDef) ->
-        let createCollection = createListCollection ctx.TypeDef.Type innerDef.Type
-
         match ctx.Input with
         | _ when ctx.Input.ValueKind = JsonValueKind.Null && ctx.IsNullable -> Ok null
         | _ when ctx.Input.ValueKind = JsonValueKind.Null -> createNullError ctx.TypeDef
@@ -702,54 +722,48 @@ let rec internal coerceVariableValue (ctx : CoerceVariableContext, inputContext 
                 | Nullable _ -> true
                 | _ -> false
 
+            let wrapItem =
+                if areItemsNullable then
+                    createNullableItemWrapper innerDef.Type
+                else
+                    id
+
             let! items =
                 if ctx.Input.ValueKind = JsonValueKind.Array then
-                    result {
-                        let! items =
-                            ctx.Input.EnumerateArray ()
-                            |> Seq.mapi (fun i elem ->
-                                let ctx' = {
-                                    ctx with
-                                        IsNullable = areItemsNullable
-                                        InputObjectPath = (box i) :: ctx.InputObjectPath
-                                        ObjectFieldErrorDetails = ValueNone
-                                        TypeDef = innerDef
-                                        Input = elem
-                                }
-                                coerceVariableValue(ctx', inputContext))
-                            |> Seq.toList
-                            |> splitSeqErrorsList
-                        if areItemsNullable then
-                            return items |> Seq.map (createNullableItemWrapper innerDef.Type) |> Seq.toList
-                        else
-                            return items |> Seq.toList
-                    }
-                else
-                    result {
+                    ctx.Input.EnumerateArray ()
+                    |> Seq.mapi (fun i elem ->
                         let ctx' = {
                             ctx with
                                 IsNullable = areItemsNullable
+                                InputObjectPath = (box i) :: ctx.InputObjectPath
                                 ObjectFieldErrorDetails = ValueNone
-                                OriginalTypeDef = innerDef
                                 TypeDef = innerDef
+                                Input = elem
                         }
-                        let! single = coerceVariableValue(ctx', inputContext)
-
-                        if areItemsNullable then
-                            return [ createNullableItemWrapper innerDef.Type single ]
-                        else
-                            return [ single ]
+                        coerceVariableValue(ctx', inputContext) |> Result.map wrapItem
+                    )
+                    |> splitSeqErrorsList
+                else
+                    let ctx' = {
+                        ctx with
+                            IsNullable = areItemsNullable
+                            ObjectFieldErrorDetails = ValueNone
+                            OriginalTypeDef = innerDef
+                            TypeDef = innerDef
                     }
+                    coerceVariableValue(ctx', inputContext) |> Result.map (wrapItem >> Array.singleton)
 
+            let createCollection = createListCollection ctx.TypeDef innerDef.Type
             // The collection type of the variable, which an input object field gives it, may refuse its items
-            match tryBuild createCollection items with
+            match items |> ReflectionHelper.createItemArray innerDef.Type |> tryBuild createCollection with
             | Ok collection -> return collection
             | Error reason -> return! createVariableCoercionError (describeCollectionFailure reason)
           }
     | InputObject objDef ->
         coerceVariableInputObject ({
             InputObjectPath = ctx.InputObjectPath
-            OriginalObjectDef = ctx.OriginalTypeDef
+            // The original definition of an item of a list is the list
+            OriginalObjectDef = if ctx.IsNullable then ctx.OriginalTypeDef else objDef
             ObjectDef = objDef
             VarDef = ctx.VarDef
             Input = ctx.Input
@@ -827,12 +841,23 @@ and private coerceVariableInputObject (ctx : CoerceVariableInputContext, getInpu
 
         let! mapped = mappedResult |> splitObjectErrorsList
         // TODO: Improve without creating a dictionary
-        // This also causes incorrect error messages and extensions to be generated
         let variables =
             seq { KeyValuePair (ctx.VarDef.Name, mapped :> obj) }
             |> ImmutableDictionary.CreateRange
 
-        return! ctx.ObjectDef.ExecuteInput getInputContext (VariableName ctx.VarDef.Name) variables
+        return!
+            ctx.ObjectDef.ExecuteInput getInputContext (VariableName ctx.VarDef.Name) variables
+            |> Result.mapError (fun errors ->
+                for error in errors do
+                    match error with
+                    | :? IInputSourceError as error ->
+                        // The function is compiled for the type of the object itself, which may be nullable here
+                        error.FieldErrorDetails <-
+                            error.FieldErrorDetails
+                            |> ValueOption.map (fun details -> { details with ObjectDef = ctx.OriginalObjectDef })
+                    | _ -> ()
+                errors |> nestErrors ctx.InputObjectPath ValueNone
+            )
       }
     | JsonValueKind.Null -> Ok null
     | valueKind ->

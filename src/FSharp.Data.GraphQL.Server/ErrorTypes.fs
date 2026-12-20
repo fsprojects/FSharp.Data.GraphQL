@@ -16,16 +16,21 @@ type InputSource =
 [<Struct>]
 type internal ObjectFieldErrorDetails = { ObjectDef : InputDef; FieldDef : InputFieldDef voption }
 
+/// An error of an input value. The function that coerces the value does not know where the value is used, so those that
+/// call the function add the source of the input, the path to the value and the input object field that has it.
 type internal IInputSourceError =
     inherit IGQLError
     abstract member InputSource : InputSource with get, set
+    /// The path to the value that the error is about, with the innermost segment first.
+    abstract member Path : FieldPath with get, set
+    abstract member FieldErrorDetails : ObjectFieldErrorDetails voption with get, set
 
 type internal CoercionError = {
     mutable InputSource : InputSource
     Message : string
     ErrorKind : ErrorKind
-    Path : FieldPath
-    FieldErrorDetails : ObjectFieldErrorDetails voption
+    mutable Path : FieldPath
+    mutable FieldErrorDetails : ObjectFieldErrorDetails voption
 } with
 
     interface IGQLError with
@@ -69,12 +74,20 @@ type internal CoercionError = {
             with get () = this.InputSource
             and set (value) = this.InputSource <- value
 
+        member this.Path
+            with get () = this.Path
+            and set (value) = this.Path <- value
+
+        member this.FieldErrorDetails
+            with get () = this.FieldErrorDetails
+            and set (value) = this.FieldErrorDetails <- value
+
 type internal CoercionErrorWrapper = {
     mutable InputSource : InputSource
     InnerError : IGQLError
     ErrorKind : ErrorKind
-    Path : FieldPath
-    FieldErrorDetails : ObjectFieldErrorDetails voption
+    mutable Path : FieldPath
+    mutable FieldErrorDetails : ObjectFieldErrorDetails voption
 } with
 
     interface IGQLError with
@@ -124,3 +137,11 @@ type internal CoercionErrorWrapper = {
         member this.InputSource
             with get () = this.InputSource
             and set (value) = this.InputSource <- value
+
+        member this.Path
+            with get () = this.Path
+            and set (value) = this.Path <- value
+
+        member this.FieldErrorDetails
+            with get () = this.FieldErrorDetails
+            and set (value) = this.FieldErrorDetails <- value

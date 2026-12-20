@@ -647,7 +647,7 @@ let ``Collection factory must refuse a type whose only Add is static`` () =
 [<Fact>]
 let ``Collection factory must fill a collection through the Add that is not generic`` () =
     let create = ReflectionHelper.tryCreateCollectionFactory typeof<GenericAddBag> typeof<int>
-    let bag = Assert.IsType<GenericAddBag> (create.Value [ box 3; box 1 ])
+    let bag = Assert.IsType<GenericAddBag> (create.Value [| 3; 1 |])
     Assert.Equal<int> ([| 3; 1 |], bag)
     Assert.True (
         (ReflectionHelper.tryCreateCollectionFactory typeof<OnlyGenericAddBag> typeof<int>).IsNone,
@@ -1185,7 +1185,7 @@ let ``Single literal must be normalized into the nullable items of its collectio
     // Validation rejects a single value in place of a list, so the compiled input is run without it
     let listDef =
         (ListOf (Nullable IntType) : ListOfDef<option<int>, ResizeArray<option<int>>>) :> InputDef
-    let executeInput = Values.compileByType [] InputSource.Unknown (listDef, listDef) getMockInputContext
+    let executeInput = Values.compileByType (listDef, listDef) getMockInputContext
     match executeInput getMockInputContext (Ast.IntValue 3L) ImmutableDictionary.Empty with
     | Ok (:? IEnumerable as collection) -> equals "List`1: Some(3)" (describe collection)
     | Ok value -> fail $"Expected a collection but got '%A{value}'"

@@ -1114,19 +1114,24 @@ let private executeSubscription
         |> Observable.bind (onValue >> Observable.ofAsyncVal)
 }
 
+/// Sets the source of the errors of an input value that have none yet, as the function that coerces the value does not know
+/// whether it belongs to an argument or to a variable.
+let private attachInputSource (inputSource : InputSource) (errors : IGQLError list) : IGQLError list =
+    for error in errors do
+        match error with
+        | :? IInputSourceError as error when error.InputSource.IsUnknown -> error.InputSource <- inputSource
+        | _ -> ()
+    errors
+
 let private compileInputObject (inputDef : InputObjectDef) (inputContext : InputExecutionContextProvider) =
+    // The variables of the type, wherever they have it, are coerced by this function
+    inputDef.ExecuteInput <- compileByType (inputDef, inputDef) inputContext
     inputDef.Fields
     |> Array.iter (fun inputField ->
         // TODO: Implement compilation cache to reuse for the same type
         let inputFieldTypeDef = inputField.TypeDef
-        inputField.ExecuteInput <- compileByType [ box inputField.Name ] Unknown (inputFieldTypeDef, inputFieldTypeDef) inputContext
-        match inputField.TypeDef with
-        | InputObject inputObjDef -> inputObjDef.ExecuteInput <- inputField.ExecuteInput
-        | _ -> ())
-#if DEBUG
-    if isNull (box inputDef.ExecuteInput) then
-        System.Diagnostics.Debug.Fail ($"Input object '{inputDef.Name}' has no ExecuteInput function!")
-#endif
+        inputField.ExecuteInput <- compileByType (inputFieldTypeDef, inputFieldTypeDef) inputContext
+    )
 
 let private compileObject (objDef : ObjectDef) (executeFields : FieldDef -> unit) (inputContext : InputExecutionContextProvider) =
     objDef.Fields
@@ -1137,10 +1142,13 @@ let private compileObject (objDef : ObjectDef) (executeFields : FieldDef -> unit
             //let errMsg = $"Object '%s{objdef.Name}': field '%s{fieldDef.Name}': argument '%s{arg.Name}': "
             // TODO: Pass arg name
             let argTypeDef = arg.TypeDef
-            arg.ExecuteInput <- compileByType [] (Argument arg) (argTypeDef, argTypeDef) inputContext
-            match arg.TypeDef with
-            | InputObject inputObjDef -> inputObjDef.ExecuteInput <- arg.ExecuteInput
-            | _ -> ()))
+            let executeInput = compileByType (argTypeDef, argTypeDef) inputContext
+            arg.ExecuteInput <-
+                fun inputContext value variables ->
+                    executeInput inputContext value variables
+                    |> Result.mapError (attachInputSource (Argument arg))
+        )
+    )
 
 let internal compileSchema (ctx : SchemaCompileContext) =
     ctx.Schema.TypeMap.ToSeq ()
@@ -1219,16 +1227,7 @@ let internal coerceVariables
                         Input = jsonElement
                     }
                     coerceVariableValue (ctx, inputContext)
-                    |> Result.mapError (
-                        List.map (fun err ->
-                            match err with
-                            | :? IInputSourceError as err ->
-                                match err.InputSource with
-                                | Variable _ -> ()
-                                | _ -> err.InputSource <- Variable varDef
-                            | _ -> ()
-                            err)
-                    )
+                    |> Result.mapError (attachInputSource (Variable varDef))
                 and! acc = acc
                 acc.Add (varDef.Name, value)
                 return acc
@@ -1244,8 +1243,10 @@ let internal coerceVariables
         |> List.fold
             (fun (acc : Result<ImmutableDictionary<string, obj>.Builder, IGQLError list>) struct (varDef, defaultValue) -> validation {
                 let varTypeDef = varDef.TypeDef
-                let executeInput = compileByType [] (Variable varDef) (varTypeDef, varTypeDef) inputContext
-                let! value = executeInput inputContext defaultValue suppliedVariables
+                let executeInput = compileByType (varTypeDef, varTypeDef) inputContext
+                let! value =
+                    executeInput inputContext defaultValue suppliedVariables
+                    |> Result.mapError (attachInputSource (Variable varDef))
                 and! acc = acc
                 acc.Add (varDef.Name, value)
                 return acc

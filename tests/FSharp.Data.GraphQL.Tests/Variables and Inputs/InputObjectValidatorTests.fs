@@ -200,7 +200,7 @@ let ``Execute handles validation of invalid input records from variables with al
     let result = sync <| schema.AsyncExecute(parse query, getMockInputContext, variables = params')
     //let expected = NameValueLookup.ofList [ "recordInputs", upcast testInputObject ]
     ensureRequestError result <| fun [ zipCodeError ; addressError ] ->
-        zipCodeError |> ensureInputObjectValidationError (Variable "record") "ZipCode must be 5 characters for US" [ box "mailingAddress" ] "InputRecord"
+        zipCodeError |> ensureInputObjectValidationError (Variable "record") "ZipCode must be 5 characters for US" [] "InputRecord!"
         addressError |> ensureInputObjectValidationError (Variable "recordNested") "HomeAddress and MailingAddress must be different" [] "InputRecordNested"
 
 let variablesWithAllNestedInputs (record1, record2, record3) =
@@ -251,7 +251,7 @@ let ``Execute handles validation of invalid input records from variables with al
     let result = sync <| schema.AsyncExecute(parse query, getMockInputContext, variables = params')
     //let expected = NameValueLookup.ofList [ "recordInputs", upcast testInputObject ]
     ensureRequestError result <| fun [ error ] ->
-        error |> ensureInputObjectValidationError (Variable "record1") "ZipCode must be 5 characters for US" [ box "mailingAddress" ] "InputRecord"
+        error |> ensureInputObjectValidationError (Variable "record1") "ZipCode must be 5 characters for US" [] "InputRecord!"
         // Because all variables are coerced together, validation of the inline object that contains variables do not happen
         // as total variables coercion failed
         //hasError "Object 'Query': field 'recordInputs': argument 'recordNested': HomeAddress and MailingAddress must be different" errors

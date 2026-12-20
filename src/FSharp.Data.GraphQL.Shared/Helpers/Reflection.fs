@@ -21,32 +21,6 @@ module internal ReflectionHelper =
         | _ -> failwith "Expression is no property."
 
     let private listGenericTypeInfo = typedefof<_ list>.GetTypeInfo()
-    /// <summary>
-    /// Returns pair of function constructors for `cons(head,tail)` and `nil`
-    /// used to create list of type <paramref name="t"/> given at runtime.
-    /// </summary>
-    /// <param name="t">Type used for result list constructors as type param</param>
-    let listOfType t =
-        let listType = listGenericTypeInfo.MakeGenericType([|t|]).GetTypeInfo()
-        let nil =
-            let empty = listType.GetDeclaredProperty "Empty"
-            empty.GetValue (null)
-        let cons =
-            let cons = listType.GetDeclaredMethod "Cons"
-            fun item list -> cons.Invoke (null, [| item; list |])
-        (cons, nil)
-
-    /// <summary>
-    /// used to create array from list of type <paramref name="t"/> given at runtime.
-    /// </summary>
-    /// <param name="t">runtime type for array type construction</param>
-    /// <param name="l">input list</param>
-    let arrayOfList (t: Type) (l : _ list) =
-        let array = System.Array.CreateInstance(t, l.Length)
-        l |> List.iteri (fun i v ->
-            array.SetValue(v, i)
-        )
-        array :> obj
 
     let private optionGenericTypeInfo = typedefof<_ option>.GetTypeInfo()
     /// <summary>
@@ -89,7 +63,7 @@ module internal ReflectionHelper =
     /// used to create option of type <paramref name="t"/> given at runtime.
     /// </summary>
     /// <param name="t">Type used for result option constructors as type param</param>
-    let vOptionOfType t =
+    let valueOptionOfType t =
         let optionType = valueOptionGenericTypeInfo.MakeGenericType([|t|]).GetTypeInfo()
         let none =
             let x = optionType.GetDeclaredProperty "None"
