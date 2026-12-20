@@ -163,18 +163,37 @@ let private tryFindFieldProperty (objectType : Type) (fieldName : string) : Prop
         | property -> ValueSome property
     | property -> ValueSome property
 
-/// The value of an input object field, or ValueNone when the field is a skippable one that is skipped.
-let private includedValue (fieldValue : objnull) : objnull voption =
-    match fieldValue with
-    | null -> ValueSome null
+/// The value of an input object field with the CLR type that it is declared with, or ValueNone when the field is
+/// a skippable one that is skipped.
+let private tryGetFieldValue (property : PropertyInfo) (inputObject : obj) : struct (objnull * Type) voption =
+    match property.GetValue inputObject with
+    | null -> ValueSome (struct (null, property.PropertyType))
     | value ->
         let valueType = value.GetType ()
         if ReflectionHelper.isSkippableType valueType then
             match FSharpValue.GetUnionFields (value, valueType) with
-            | _, [| item |] -> ValueSome item
+            | _, [| item |] -> ValueSome (struct (item, valueType.GenericTypeArguments[0]))
             | _ -> ValueNone
         else
-            ValueSome value
+            ValueSome (struct (value, property.PropertyType))
+
+/// The CLR type that the items of a collection are declared with.
+let private getItemType (declaredType : Type) (items : IEnumerable) : Type =
+    let tryFindItemType (collectionType : Type) =
+        seq {
+            yield collectionType
+            yield! collectionType.GetInterfaces ()
+        }
+        |> Seq.vtryFind (ReflectionHelper.isConstructedFrom typedefof<_ seq>)
+        |> ValueOption.map (fun enumerableType -> enumerableType.GenericTypeArguments[0])
+    let declaredItemType =
+        if declaredType.IsInstanceOfType items then
+            tryFindItemType declaredType
+        else
+            ValueNone
+    declaredItemType
+    |> ValueOption.orElseWith (fun () -> tryFindItemType (items.GetType ()))
+    |> ValueOption.defaultValue typeof<obj>
 
 /// The name of the value of an enum that maps to the value, matched the way execution serializes an enum value,
 /// which is not the structural equality of F#. An enum may map a value to null, like the None of an option.
@@ -186,34 +205,45 @@ let private tryFindEnumName (typeDef : TypeDef) (value : objnull) : string vopti
         |> ValueOption.map _.Name
     | _ -> ValueNone
 
-/// Whether the value is a value of the input type as it is, even when it is an option: a scalar or an enum may have
-/// an option as its own CLR type, and an enum of objects may map a name to an option.
-let private isOwnValue (typeDef : TypeDef) (value : obj) =
-    let valueType = typeDef.Type
-    ((ReflectionHelper.isOptionType valueType
-      || ReflectionHelper.isValueOptionType valueType)
-     && valueType.IsInstanceOfType value)
-    || (tryFindEnumName typeDef value).IsSome
+/// The input type that the nullable ones wrap, and whether there are any. The type of a skippable field of a nullable
+/// type is wrapped twice.
+let rec private withoutNullable (typeDef : TypeDef) : struct (TypeDef * bool) =
+    match typeDef with
+    | Nullable innerDef ->
+        let struct (ownDef, _) = withoutNullable innerDef
+        struct (ownDef, true)
+    | _ -> struct (typeDef, false)
 
-/// The value of an input that is not nullable. An input object holds the value of such a field in the member of
-/// the constructor parameter, which is an option when the parameter is optional.
-let private unwrapOptional (typeDef : TypeDef) (value : objnull) : objnull =
+/// <summary>
+/// The value of the input type itself, without the options around it that only tell whether there is a value: those of a
+/// nullable input, and that of an input object member whose constructor parameter is optional. The CLR type that the value is
+/// declared with comes with it. The result is <see cref="ValueNone"/> when one of the options is empty.
+/// </summary>
+/// <remarks>
+/// A scalar or an enum may have an option as its own CLR type, or <see cref="T:System.Object"/>, whose values may be options as
+/// well. The value does not tell such an option from those around it, but the type that it is declared with does.
+/// </remarks>
+/// <param name="ownDef">The input type, which is not a nullable one.</param>
+/// <param name="declaredType">The CLR type that the value is declared with, such as that of the member that holds it.</param>
+/// <param name="value">The value.</param>
+let rec private tryGetOwnValue (ownDef : TypeDef) (declaredType : Type) (value : objnull) : struct (objnull * Type) voption =
+    let isOwnValue =
+        match ownDef with
+        // An enum lists its values, so an option that is not one of them is an option around one, whatever it is declared as
+        | Enum _ when not (isNull value) -> (tryFindEnumName ownDef value).IsSome
+        | _ -> Type.(=) (declaredType, ownDef.Type)
     match value with
-    | null -> null
-    | value when isOwnValue typeDef value -> value
-    | value -> Helpers.unwrap value
-
-/// The content of an option or of a value option, or ValueNone for an empty value option. An empty option is a null,
-/// and a value of any other type is its own content.
-let private tryGetContent (value : obj) : objnull voption =
-    let valueType = value.GetType ()
-    if
-        ReflectionHelper.isValueOptionType valueType
-        && value.Equals (Activator.CreateInstance valueType)
-    then
-        ValueNone
-    else
-        ValueSome (Helpers.unwrap value)
+    | _ when isOwnValue -> ValueSome (struct (value, declaredType))
+    | null -> ValueNone
+    | value ->
+        let valueType = value.GetType ()
+        let isValueOption = ReflectionHelper.isValueOptionType valueType
+        if isValueOption && value.Equals (Activator.CreateInstance valueType) then
+            ValueNone
+        elif isValueOption || ReflectionHelper.isOptionType valueType then
+            tryGetOwnValue ownDef valueType.GenericTypeArguments[0] (Helpers.unwrap value)
+        else
+            ValueSome (struct (value, declaredType))
 
 let private appendName (builder : StringBuilder) (name : string voption) =
     match name with
@@ -223,33 +253,25 @@ let private appendName (builder : StringBuilder) (name : string voption) =
     | ValueNone -> false
 
 /// Appends a value of the input type as a GraphQL value, or returns false when the value has no literal.
-/// The depth is the number of lists and input objects that hold the value.
+/// The depth is the number of lists and input objects that hold the value, and the declared type is the CLR type
+/// that the value is declared with.
 let rec private tryAppendValue
     (jsonOptions : JsonSerializerOptions)
     (builder : StringBuilder)
     (depth : int)
     (typeDef : TypeDef)
+    (declaredType : Type)
     (value : objnull)
     =
-    match typeDef with
-    // A nullable input holds an option, and only it can hold a null
-    | Nullable innerDef ->
-        match value with
-        | null -> appendName builder (ValueSome "null")
-        // The inner type of a skippable field of a nullable type is nullable too, and unwraps its own option
-        | value when isOwnValue innerDef value -> tryAppendValue jsonOptions builder depth innerDef value
-        | value ->
-            match tryGetContent value with
-            | ValueNone -> appendName builder (ValueSome "null")
-            // A present option with nothing in it holds the null that an enum may map to a value
-            | ValueSome null -> appendName builder (tryFindEnumName innerDef null |> ValueOption.orElse (ValueSome "null"))
-            | ValueSome content -> tryAppendValue jsonOptions builder depth innerDef content
-    | _ ->
-        match unwrapOptional typeDef value with
-        // An input that is not nullable has no literal for the missing value of its optional member,
-        // unless the null is a value of its enum
-        | null -> appendName builder (tryFindEnumName typeDef null)
-        | value -> tryAppendPresentValue jsonOptions builder depth typeDef value
+    let struct (ownDef, isNullable) = withoutNullable typeDef
+    // An input that is not nullable has no literal for the missing value of its optional member
+    let missingValue = if isNullable then ValueSome "null" else ValueNone
+    match tryGetOwnValue ownDef declaredType value with
+    | ValueNone when isNullable -> appendName builder missingValue
+    // An enum may map the null to a value
+    | ValueNone
+    | ValueSome (struct (null, _)) -> appendName builder (tryFindEnumName ownDef null |> ValueOption.orElse missingValue)
+    | ValueSome (struct (value, declaredType)) -> tryAppendPresentValue jsonOptions builder depth ownDef declaredType value
 
 /// Appends a value that is there, of an input type that is not nullable.
 and private tryAppendPresentValue
@@ -257,24 +279,26 @@ and private tryAppendPresentValue
     (builder : StringBuilder)
     (depth : int)
     (typeDef : TypeDef)
+    (declaredType : Type)
     (value : obj)
     =
     match typeDef with
     | List itemDef ->
         match value with
         // A string is a sequence of characters, but it is a single list item
-        | :? string -> tryAppendValue jsonOptions builder depth itemDef value
+        | :? string -> tryAppendValue jsonOptions builder depth itemDef declaredType value
         | :? IEnumerable when depth = MaxDepth -> false
         | :? IEnumerable as items ->
+            let itemType = getItemType declaredType items
             builder.Append ('[') |> ignore
             let printed =
                 items
                 |> Seq.cast<obj>
-                |> tryAppendSeparated builder (tryAppendValue jsonOptions builder (depth + 1) itemDef)
+                |> tryAppendSeparated builder (tryAppendValue jsonOptions builder (depth + 1) itemDef itemType)
             builder.Append (']') |> ignore
             printed
         // Input coercion accepts a single item in place of a list
-        | _ -> tryAppendValue jsonOptions builder depth itemDef value
+        | _ -> tryAppendValue jsonOptions builder depth itemDef declaredType value
     // A value that is not one of the enum values has no literal
     | Enum _ -> appendName builder (tryFindEnumName typeDef value)
     | Scalar scalarDef ->
@@ -298,13 +322,12 @@ and private tryAppendPresentValue
             let printed =
                 fieldProperties
                 |> Seq.vchoose (fun struct (field, property) ->
-                    property.GetValue value
-                    |> includedValue
-                    |> ValueOption.map (fun fieldValue -> struct (field, fieldValue))
+                    tryGetFieldValue property value
+                    |> ValueOption.map (fun struct (fieldValue, declaredType) -> struct (field, declaredType, fieldValue))
                 )
-                |> tryAppendSeparated builder (fun struct (field, fieldValue) ->
+                |> tryAppendSeparated builder (fun struct (field, declaredType, fieldValue) ->
                     builder.Append(field.Name).Append(": ") |> ignore
-                    tryAppendValue jsonOptions builder (depth + 1) field.TypeDef fieldValue
+                    tryAppendValue jsonOptions builder (depth + 1) field.TypeDef declaredType fieldValue
                 )
             builder.Append ('}') |> ignore
             printed
@@ -342,7 +365,8 @@ let tryPrint (jsonOptions : JsonSerializerOptions) (typeDef : InputDef) (value :
     let builder = StringBuilder ()
     let printed =
         try
-            tryAppendValue jsonOptions builder 0 typeDef value
+            // The definition of an argument or of an input object field takes a default value of the CLR type of the input
+            tryAppendValue jsonOptions builder 0 typeDef typeDef.Type value
         with _ ->
             // An output coercion, a property getter or a JSON converter of a custom type has thrown
             false
