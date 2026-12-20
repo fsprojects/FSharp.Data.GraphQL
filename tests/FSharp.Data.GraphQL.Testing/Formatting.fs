@@ -37,8 +37,8 @@ let details (lines : struct (string * string) list) : string =
     | lines ->
         let width =
             lines
-            |> List.map (fun struct (label, _) -> label.Length)
-            |> List.max
+            |> Seq.map (fun struct (label, _) -> label.Length)
+            |> Seq.max
         lines
         |> Seq.map (fun struct (label, text) ->
             let prefix = $"{label}:".PadRight(width + 2)

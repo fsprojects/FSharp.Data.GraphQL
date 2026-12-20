@@ -559,7 +559,8 @@ type TestDiscoveryGuardTests () =
         let assemblies = [| assemblyWithTestsOfEveryVisibility false; assemblyWithTestsOfEveryVisibility false |]
         Assert.StructurallyEquals (
             namesAndKinds (TestDiscoveryGuard.FindProblems assemblies[0])
-            |> List.collect (List.replicate assemblies.Length),
+            |> Seq.collect (Seq.replicate assemblies.Length)
+            |> Seq.toList,
             namesAndKinds (TestDiscoveryGuard.FindProblems (assemblies |> Seq.collect _.GetTypes())),
             "Each problem must be reported once for each of the two assemblies"
         )
