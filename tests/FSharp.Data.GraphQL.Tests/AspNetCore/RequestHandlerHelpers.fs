@@ -1,0 +1,141 @@
+/// Helpers of the tests that hand HTTP requests to the request handlers
+module internal FSharp.Data.GraphQL.Tests.AspNetCore.RequestHandlerHelpers
+
+open System
+open System.IO
+open System.Net.Http
+open System.Net.Mime
+open System.Text
+open System.Text.Json
+open System.Threading
+open System.Threading.Tasks
+open Microsoft.AspNetCore.Http
+open Microsoft.Extensions.DependencyInjection
+open Xunit
+
+open FSharp.Data.GraphQL
+open FSharp.Data.GraphQL.Server.AspNetCore
+
+// Requests
+
+/// The JSON body of a request for the query
+let requestBody (query : string) = JsonSerializer.Serialize (struct {| query = query |})
+
+/// Sets the request up as one with the JSON body
+let setJsonBody (json : string) (request : HttpRequest) =
+    request.ContentType <- MediaTypeNames.Application.Json
+    let bytes = Encoding.UTF8.GetBytes json
+    request.Body <- new MemoryStream (bytes)
+    request.ContentLength <- int64 bytes.Length
+
+/// Sets the request up as a multipart request, the way file uploads are sent, carrying the given operations
+let setMultipartOperations (operations : string) (request : HttpRequest) =
+    use content = new MultipartFormDataContent ()
+    content.Add (new StringContent (operations), "operations")
+    content.Add (new StringContent ("{}"), "map")
+    let body = new MemoryStream ()
+    content.CopyTo (body, null, CancellationToken.None)
+    body.Position <- 0L
+    request.ContentType <- string content.Headers.ContentType
+    request.Body <- body
+    request.ContentLength <- body.Length
+
+/// Gives the request a query string of the parameters
+let setQueryString (parameters : struct (string * string) array) (request : HttpRequest) =
+    request.QueryString <-
+        parameters
+        |> Array.fold (fun (queryString : QueryString) struct (name, value) -> queryString.Add (name, value)) QueryString.Empty
+
+/// A request body that counts the bytes read from it
+type CountingStream (content : byte array) =
+    inherit MemoryStream (content)
+
+    let mutable bytesRead = 0L
+
+    member _.BytesRead = bytesRead
+
+    // Every other way of reading a derived MemoryStream comes down to this one
+    override _.Read (buffer : byte array, offset : int, count : int) : int =
+        let read = base.Read (buffer, offset, count)
+        bytesRead <- bytesRead + int64 read
+        read
+
+// Handlers
+
+/// <summary>
+/// Builds a handler of the given type wired through the real registration of the services, the same path a hosted app uses.
+/// </summary>
+/// <param name="configureRequest">Fills in the <see cref="HttpContext"/> that the handler serves.</param>
+/// <returns>
+/// The handler as the base type, to prove that <see cref="GraphQLRequestHandler{T}.HandleAsync"/> dispatches virtually, and as
+/// its own type, to assert on what it recorded; the <see cref="HttpContext"/>, to write the result into its response; and the
+/// scope of the services to dispose once the test is done with the handler.
+/// </returns>
+let createHandlerFor<'Handler when 'Handler :> GraphQLRequestHandler<Root> and 'Handler : not struct>
+    (configureRequest : HttpContext -> unit)
+    : struct (GraphQLRequestHandler<Root> * 'Handler * HttpContext * IDisposable) =
+    let services = ServiceCollection ()
+    services.AddLogging () |> ignore
+    services.AddGraphQL<Root, 'Handler>(TestSchema.executor, (fun _ -> { RequestId = "test" }))
+    |> ignore
+    let scope = services.BuildServiceProvider().CreateScope()
+    let serviceProvider = scope.ServiceProvider
+
+    let ctx = DefaultHttpContext (RequestServices = serviceProvider)
+    ctx.Request.Path <- PathString "/graphql"
+    configureRequest ctx
+
+    // The handler captures `httpContextAccessor.HttpContext` in its own constructor, so the accessor
+    // must carry the request's HttpContext before the handler is resolved from the container.
+    serviceProvider.GetRequiredService<IHttpContextAccessor>().HttpContext <- ctx
+
+    let handler = serviceProvider.GetRequiredService<GraphQLRequestHandler<Root>>()
+    struct (handler, (handler :?> 'Handler), (ctx :> HttpContext), (scope :> IDisposable))
+
+/// <summary>Builds a handler as <see cref="createHandlerFor"/> does, for a request with the given method and JSON body.</summary>
+let createHandler<'Handler when 'Handler :> GraphQLRequestHandler<Root> and 'Handler : not struct>
+    (method : string)
+    (body : string voption)
+    : struct (GraphQLRequestHandler<Root> * 'Handler * IDisposable) =
+    let struct (handler, concreteHandler, _, scope) =
+        createHandlerFor<'Handler> (fun ctx ->
+            ctx.Request.Method <- method
+            body |> ValueOption.iter (fun json -> setJsonBody json ctx.Request)
+        )
+    struct (handler, concreteHandler, scope)
+
+// Responses
+
+/// <summary>
+/// Executes the handler's result against its <see cref="HttpContext"/>, as the Giraffe and Oxpecker endpoints do, and returns
+/// the status code and the body written to the response.
+/// </summary>
+let executeOutcome
+    (ctx : HttpContext)
+    (outcome : Result<IResult, IResult>)
+    : Task<struct {| StatusCode : int; Body : string |}> = task {
+    let result =
+        match outcome with
+        | Ok result
+        | Error result -> result
+    use body = new MemoryStream ()
+    ctx.Response.Body <- body
+    do! result.ExecuteAsync ctx
+    return struct {| StatusCode = ctx.Response.StatusCode; Body = Encoding.UTF8.GetString (body.ToArray ()) |}
+}
+
+/// Asserts that the handler executed the request, whatever the GraphQL response says
+let assertOkResponse (outcome : Result<IResult, IResult>) =
+    match outcome with
+    | Ok iresult ->
+        Assert.IsType<HttpResults.Ok<GQLResponse>> iresult
+        |> ignore
+    | Error iresult -> fail $"Expected HandleAsync to succeed, but it returned an error result: %A{iresult}"
+
+/// The member of a part of the response body, which the failure message shows when the part has no such member
+let wantMember (name : string) (responseBody : string) (element : JsonElement) =
+    match element.TryGetProperty name with
+    | true, value -> value
+    | false, _ ->
+        fail $"Expected a '%s{name}' member in %A{element.ValueKind} %s{element.GetRawText ()} of the response:\n%s{responseBody}"
+        Unchecked.defaultof<_>
