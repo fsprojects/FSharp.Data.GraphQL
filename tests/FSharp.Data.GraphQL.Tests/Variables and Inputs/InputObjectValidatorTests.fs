@@ -200,6 +200,8 @@ let ``Execute handles validation of invalid input records from variables with al
     let result = sync <| schema.AsyncExecute(parse query, getMockInputContext, variables = params')
     //let expected = NameValueLookup.ofList [ "recordInputs", upcast testInputObject ]
     ensureRequestError result <| fun [ zipCodeError ; addressError ] ->
+        // The validator rejects the whole object that the variable has, not a field of it, so the path is empty, and the type is the
+        // one that the variable is declared with. The errors are the same for the literals of these types in the test above
         zipCodeError |> ensureInputObjectValidationError (Variable "record") "ZipCode must be 5 characters for US" [] "InputRecord!"
         addressError |> ensureInputObjectValidationError (Variable "recordNested") "HomeAddress and MailingAddress must be different" [] "InputRecordNested"
 

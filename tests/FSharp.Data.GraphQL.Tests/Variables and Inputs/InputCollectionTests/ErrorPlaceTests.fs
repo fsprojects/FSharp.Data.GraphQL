@@ -32,12 +32,7 @@ let private rangeType =
         [ Define.Input ("low", IntType) ],
         fun range ->
             if range.Low < 0 then
-                ValidationError [
-                    {
-                        new IGQLError with
-                            member _.Message = negativeLowMessage
-                    }
-                ]
+                ValidationError (IGQLError.createList negativeLowMessage)
             else
                 Success
     )
