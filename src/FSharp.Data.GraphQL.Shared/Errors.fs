@@ -21,6 +21,15 @@ type internal ICoerceGQLError =
     inherit IGQLError
     abstract member VariableMessage : string with get
 
+/// <summary>
+/// An error that reports another error with more details, such as where the invalid value of an argument is. Whatever
+/// caused the other error caused this one as well.
+/// </summary>
+type internal IGQLWrapperError =
+    inherit IGQLError
+    /// The error that this one reports with more details.
+    abstract member InnerError : IGQLError with get
+
 type IGQLErrorExtensions =
     abstract member Extensions : IReadOnlyDictionary<string, obj> voption with get
 
@@ -61,6 +70,16 @@ module IGQLError =
     let create message = { new IGQLError with member _.Message = message }
     let createList message = [create message]
     let createResultErrorList message = Result.Error (createList message)
+
+    /// <summary>
+    /// The exception that caused the error, which an error that reports another one with more details has of the one it
+    /// reports.
+    /// </summary>
+    let rec internal tryGetException (error : IGQLError) : Exception voption =
+        match error with
+        | :? IGQLExceptionError as exceptionError -> ValueSome exceptionError.Exception
+        | :? IGQLWrapperError as wrapper -> tryGetException wrapper.InnerError
+        | _ -> ValueNone
 
 #nowarn "0386"
 /// <summary>
@@ -226,10 +245,10 @@ type GQLProblemDetails = {
             | :? ICoerceGQLError as error -> error.VariableMessage + error.Message
             | _ -> error.Message
 
-        match error with
-        | :? IGQLExceptionError as exceptionError ->
-            GQLProblemDetails.Create(exceptionError.Message, exceptionError.Exception, extensions = extensions)
-        | _ ->
+        match IGQLError.tryGetException error with
+        | ValueSome ex ->
+            GQLProblemDetails.Create(error.Message, ex, extensions = extensions)
+        | ValueNone ->
             GQLProblemDetails.Create (message, extensions)
 
     static member OfFieldError (path : FieldPath) (error : IGQLError) =
@@ -243,10 +262,10 @@ type GQLProblemDetails = {
             | :? ICoerceGQLError as error -> error.VariableMessage + error.Message
             | _ -> error.Message
 
-        match error with
-        | :? IGQLExceptionError as exceptionError ->
-            GQLProblemDetails.Create(exceptionError.Message, exceptionError.Exception, path, extensions)
-        | _ ->
+        match IGQLError.tryGetException error with
+        | ValueSome ex ->
+            GQLProblemDetails.Create(error.Message, ex, path, extensions)
+        | ValueNone ->
             GQLProblemDetails.Create (message, path, extensions)
 
     static member internal OfFieldExecutionError (path : FieldPath) (error : IGQLError) =
@@ -263,10 +282,10 @@ type GQLProblemDetails = {
             | :? ICoerceGQLError as error -> error.VariableMessage + error.Message
             | _ -> error.Message
 
-        match error with
-        | :? IGQLExceptionError as exceptionError ->
-            GQLProblemDetails.Create(exceptionError.Message, exceptionError.Exception, path, extensions)
-        | _ ->
+        match IGQLError.tryGetException error with
+        | ValueSome ex ->
+            GQLProblemDetails.Create(error.Message, ex, path, extensions)
+        | ValueNone ->
             GQLProblemDetails.Create (message, path, extensions)
 
     override this.GetHashCode () =

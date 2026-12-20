@@ -6,12 +6,15 @@ module FSharp.Data.GraphQL.Tests.InputScalarAndAutoFieldScalarTests
 
 open Xunit
 open System
+open System.Collections.Immutable
+open System.Text.Json
 open System.Text.Json.Serialization
 
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Types
 open FSharp.Data.GraphQL.Parser
 open FSharp.Data.GraphQL.Shared
+open ErrorHelpers
 
 type InputRecord = InputRecordTests.InputRecord
 
@@ -262,3 +265,61 @@ let ``Schema cannot be created for unmatched input field types on record`` () =
                 )
         ) |> Executor :> obj
     )
+
+/// The exception that a failing scalar reports, as the failure of the parser of a backend would be
+let private scalarFailure = InvalidOperationException "The parser of the backend has failed"
+
+/// A scalar that reports an error that an exception caused, for every value that is given to it
+let private FailingScalar =
+    Define.Scalar<string> (
+        name = "Failing",
+        coerceInput =
+            (fun _ ->
+                Error [
+                    { new IGQLExceptionError with
+                        member _.Message = scalarFailure.Message
+                        member _.Exception = scalarFailure }
+                    :> IGQLError
+                ]),
+        coerceOutput = (fun _ -> None)
+    )
+
+type FailingInput = { Value : string }
+
+let private FailingInputObject = Define.InputObject<FailingInput> ("FailingInput", [ Define.Input ("value", FailingScalar) ])
+
+let private failingExecutor =
+    lazy
+        Executor (
+            Schema<unit> (
+                query =
+                    Define.Object (
+                        "Query",
+                        [
+                            Define.Field ("echo", StringType, [ Define.Input ("value", FailingScalar) ], stringifyArg "value")
+                            Define.Field ("echoObject", StringType, [ Define.Input ("input", FailingInputObject) ], stringifyInput)
+                        ]
+                    )
+            )
+        )
+
+// The error of a scalar is only a message, so the coercion of a variable wraps it into an error that tells where the value is,
+// which must stay the error of the exception that caused it, as masking and logging need that exception
+[<Theory>]
+[<InlineData("a scalar", "query q($value: Failing!) { echo(value: $value) }", "{\"value\":\"x\"}", "value", "Failing!")>]
+[<InlineData("a field of an input object", "query q($input: FailingInput!) { echoObject(input: $input) }", "{\"input\":{\"value\":\"x\"}}", "input", "FailingInput!")>]
+let ``Execute handles variables and keeps the exception of the error that a custom scalar reports``
+    (
+        _ : string,
+        query : string,
+        variables : string,
+        variableName : string,
+        variableType : string
+    ) =
+    let variables =
+        JsonDocument.Parse(variables).RootElement.Deserialize<ImmutableDictionary<string, JsonElement>> serializerOptions
+    let result = sync <| failingExecutor.Value.AsyncExecute (parse query, getMockInputContext, variables = variables)
+    ensureRequestError result <| fun errors ->
+        let error = Assert.Single errors
+        error |> ensureInputCoercionError (ErrorSource.Variable variableName) scalarFailure.Message variableType
+        Assert.Equal<exn voption> (ValueSome (scalarFailure :> exn), error.Exception)
