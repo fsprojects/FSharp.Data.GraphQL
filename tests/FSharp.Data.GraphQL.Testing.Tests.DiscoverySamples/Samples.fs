@@ -198,6 +198,22 @@ type IntReturnTests () =
     /// An int.
     override _.Create () = 42
 
+/// Another test class closing the generic base with int: the closure MSTest rejects is the same.
+[<TestClass>]
+type OtherIntReturnTests () =
+    inherit GenericReturnTestsBase<int> ()
+
+    /// Another int.
+    override _.Create () = 43
+
+/// The test class closing the generic base with string: its inherited test returns string (UTA007).
+[<TestClass>]
+type StringReturnTests () =
+    inherit GenericReturnTestsBase<string> ()
+
+    /// A string.
+    override _.Create () = "text"
+
 /// An abstract base without the TestClass attribute holding two tests the test classes deriving from it cannot run: one that is
 /// not public (UTA007), and a static one, which MSTest does not even see through a derived class.
 [<AbstractClass>]
@@ -243,6 +259,19 @@ type GenericStaticTestsBase<'T> () =
 [<TestClass>]
 type ClosedGenericStaticTests () =
     inherit GenericStaticTestsBase<int> ()
+
+/// A generic abstract base without the TestClass attribute whose test is not public, whatever closure a test class gives it.
+[<AbstractClass>]
+type GenericInternalTestsBase<'T> () =
+
+    /// Internal.
+    [<TestMethod>]
+    member internal _.``generic internal test`` () = ignore typeof<'T>
+
+/// The test class closing the generic base with int: its inherited test is not public (UTA007).
+[<TestClass>]
+type ClosedGenericInternalTests () =
+    inherit GenericInternalTestsBase<int> ()
 
 /// A static test method (UTA007).
 [<TestClass>]

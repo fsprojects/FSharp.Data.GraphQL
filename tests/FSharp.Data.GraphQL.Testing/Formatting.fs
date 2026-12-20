@@ -11,7 +11,8 @@ let render (value : 'T) : string = $"%A{value}"
 /// Renders a type name the way it reads in source: generic arguments in angle brackets, no arity suffix, no namespace.
 let rec typeName (type' : Type) : string =
     if type'.IsArray then
-        $"{typeName (nonNull (type'.GetElementType ()))}[]"
+        let commas = String (',', type'.GetArrayRank () - 1)
+        $"{typeName (nonNull (type'.GetElementType ()))}[{commas}]"
     elif type'.IsGenericType then
         let name = type'.Name
         let name =

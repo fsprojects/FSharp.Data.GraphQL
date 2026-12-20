@@ -18,6 +18,9 @@ type TestDiscoveryGuardTests () =
     // What the message says about the closure MSTest rejects: the type the closure makes the inherited test return, and the closure
     static let intClosure = "returns Int32 in GenericReturnTestsBase<Int32>"
 
+    // The fix of a test in a type MSTest cannot create
+    static let deriveTestClass = "Derive a concrete [<TestClass>] from it."
+
     static let problemOf (problems : DiscoveryProblem list) (memberName : string) =
         Assert.ContainsSingle (
             (fun (problem : DiscoveryProblem) -> String.Equals (problem.MemberName, samplesNamespace + memberName, StringComparison.Ordinal)),
@@ -30,6 +33,9 @@ type TestDiscoveryGuardTests () =
         problems
         |> List.map (fun problem -> struct (problem.MemberName.Substring samplesNamespace.Length, problem.Kind))
 
+    static let attributeWithoutArguments (attribute : Type) =
+        CustomAttributeBuilder (nonNull (attribute.GetConstructor Type.EmptyTypes), [||])
+
     // An assembly of its own with one public test class deriving from `baseType`, which lives in another assembly, as a base class
     // of a referenced library does
     static let assemblyDerivingFrom (baseType : Type) : Assembly =
@@ -37,8 +43,44 @@ type TestDiscoveryGuardTests () =
         let moduleBuilder = assembly.DefineDynamicModule "DiscoveryGuardRunners"
         let runner = moduleBuilder.DefineType ("DiscoveryGuardRunners.DerivedTests", TypeAttributes.Public ||| TypeAttributes.Class, baseType)
         runner.DefineDefaultConstructor MethodAttributes.Public |> ignore
-        runner.SetCustomAttribute (CustomAttributeBuilder (nonNull (typeof<TestClassAttribute>.GetConstructor Type.EmptyTypes), [||]))
+        runner.SetCustomAttribute (attributeWithoutArguments typeof<TestClassAttribute>)
         runner.CreateType () |> ignore
+        assembly
+
+    // Defines a valid test in `type'` but for its visibility
+    static let defineTest (name : string) (visibility : MethodAttributes) (type' : TypeBuilder) =
+        let method = type'.DefineMethod (name, visibility, typeof<Void>, Type.EmptyTypes)
+        // The constructor takes the place of the test in the source, which the compiler fills in
+        method.SetCustomAttribute (
+            CustomAttributeBuilder (
+                nonNull (typeof<TestMethodAttribute>.GetConstructor [| typeof<string>; typeof<int> |]),
+                [| box "Samples.fs"; box 1 |]
+            )
+        )
+        method.GetILGenerator().Emit OpCodes.Ret
+
+    // An assembly of its own with tests of every visibility IL knows; F# has no tests that are private or protected internal in IL.
+    // Its types are in the namespace of the samples, for the expectations to read the same
+    static let assemblyWithTestsOfEveryVisibility (discoverInternals : bool) : Assembly =
+        let assembly = AssemblyBuilder.DefineDynamicAssembly (AssemblyName "DiscoveryGuardVisibility", AssemblyBuilderAccess.Run)
+        if discoverInternals then
+            assembly.SetCustomAttribute (attributeWithoutArguments typeof<DiscoverInternalsAttribute>)
+        let moduleBuilder = assembly.DefineDynamicModule "DiscoveryGuardVisibility"
+        let defineTests (type' : TypeBuilder) =
+            type'.SetCustomAttribute (attributeWithoutArguments typeof<TestClassAttribute>)
+            type' |> defineTest "public test" MethodAttributes.Public
+            type' |> defineTest "internal test" MethodAttributes.Assembly
+            type'
+            |> defineTest "protected internal test" MethodAttributes.FamORAssem
+            type' |> defineTest "private test" MethodAttributes.Private
+        let publicTests = moduleBuilder.DefineType ($"%s{samplesNamespace}PublicTests", TypeAttributes.Public)
+        let internalTests = moduleBuilder.DefineType ($"%s{samplesNamespace}InternalTests", TypeAttributes.NotPublic)
+        let nestedInternalTests = internalTests.DefineNestedType ("NestedInternalTests", TypeAttributes.NestedAssembly)
+        let nestedPrivateTests = internalTests.DefineNestedType ("NestedPrivateTests", TypeAttributes.NestedPrivate)
+        // The type that nests the others is created before them
+        for type' in [| publicTests; internalTests; nestedInternalTests; nestedPrivateTests |] do
+            defineTests type'
+            type'.CreateType () |> ignore
         assembly
 
     [<TestMethod>]
@@ -52,6 +94,7 @@ type TestDiscoveryGuardTests () =
             struct ("AbstractTests.test in an abstract class nothing derives from", DiscoveryProblemKind.AbstractTestClass)
             struct ("BrokenInheritedTestsBase.inherited internal test", DiscoveryProblemKind.NonPublicTestMethod)
             struct ("BrokenInheritedTestsBase.inherited static test", DiscoveryProblemKind.StaticTestMethod)
+            struct ("GenericInternalTestsBase`1.generic internal test", DiscoveryProblemKind.NonPublicTestMethod)
             struct ("GenericReturnTestsBase`1.returns the type argument", DiscoveryProblemKind.UnsupportedReturnType)
             struct ("GenericStaticTestsBase`1.generic static test", DiscoveryProblemKind.StaticTestMethod)
             struct ("GenericTests`1", DiscoveryProblemKind.GenericTestClass)
@@ -140,6 +183,18 @@ type TestDiscoveryGuardTests () =
                 "Without the derived test class among the given types, the base's test must be reported"
             )
         Assert.AreEqual (DiscoveryProblemKind.MissingTestClass, problem.Kind, "The base itself has no TestClass attribute")
+        Assert.EndsWith (
+            deriveTestClass,
+            problem.Message,
+            StringComparison.Ordinal,
+            "Marking an abstract base with TestClass would not make MSTest run its test, so the message must ask for a derived class"
+        )
+
+    [<TestMethod>]
+    member _.``A test of an abstract test class nothing derives from is told to derive one`` () =
+        let problem =
+            problemOf (TestDiscoveryGuard.FindProblems samplesAssembly) "AbstractTests.test in an abstract class nothing derives from"
+        Assert.EndsWith (deriveTestClass, problem.Message, StringComparison.Ordinal, "The message must name the fix")
 
     [<TestMethod>]
     member _.``A closed generic base runs its tests through the test class deriving from that closure`` () =
@@ -258,6 +313,26 @@ type TestDiscoveryGuardTests () =
         )
 
     [<TestMethod>]
+    member _.``Every closure MSTest rejects is named once`` () =
+        let problem =
+            Assert.ContainsSingle (
+                TestDiscoveryGuard.FindProblems [
+                    typedefof<GenericReturnTestsBase<_>>
+                    typeof<TaskReturnTests>
+                    typeof<IntReturnTests>
+                    typeof<OtherIntReturnTests>
+                    typeof<StringReturnTests>
+                ],
+                "The test of the generic base is one problem however many closures MSTest rejects"
+            )
+        Assert.Contains (
+            $"%s{intClosure}, String in GenericReturnTestsBase<String>, but MSTest",
+            problem.Message,
+            StringComparison.Ordinal,
+            "The message must name both rejected closures, the one with int once for its two test classes, and not the one with Task"
+        )
+
+    [<TestMethod>]
     member _.``A closure of a generic base that is given is judged as given, and the closures that are not are judged as inherited`` () =
         let problem =
             Assert.ContainsSingle (
@@ -312,11 +387,40 @@ type TestDiscoveryGuardTests () =
                 "The static test must be reported once when the generic definition is given as well"
             )
         Assert.AreEqual (problem.MemberName, withDefinition.MemberName, "The problem must have the same name whether the base is given or not")
-        Assert.ContainsSingle (
-            TestDiscoveryGuard.FindProblems [ typeof<GenericStaticTestsBase<int>>; typeof<ClosedGenericStaticTests> ],
-            "The static test must be reported once when the closure the test class derives from is given as well"
+        let withClosure =
+            Assert.ContainsSingle (
+                TestDiscoveryGuard.FindProblems [ typeof<GenericStaticTestsBase<int>>; typeof<ClosedGenericStaticTests> ],
+                "The static test must be reported once when the closure the test class derives from is given as well"
+            )
+        Assert.AreEqual (problem.MemberName, withClosure.MemberName, "The problem must have the same name when a closure is given")
+
+    [<TestMethod>]
+    member _.``A defect of a generic base is reported once when both the definition and a closure are given`` () =
+        let staticTest =
+            Assert.ContainsSingle (
+                TestDiscoveryGuard.FindProblems [
+                    typedefof<GenericStaticTestsBase<_>>
+                    typeof<GenericStaticTestsBase<int>>
+                    typeof<ClosedGenericStaticTests>
+                ],
+                "The test is static in both forms of the base, which is one defect"
+            )
+        Assert.AreEqual (DiscoveryProblemKind.StaticTestMethod, staticTest.Kind, "The test is static")
+        let internalTest =
+            Assert.ContainsSingle (
+                TestDiscoveryGuard.FindProblems [
+                    typedefof<GenericInternalTestsBase<_>>
+                    typeof<GenericInternalTestsBase<int>>
+                    typeof<ClosedGenericInternalTests>
+                ],
+                "The test is internal in both forms of the base, which is one defect"
+            )
+        Assert.AreEqual (DiscoveryProblemKind.NonPublicTestMethod, internalTest.Kind, "The test is not public")
+        Assert.AreEqual (
+            $"%s{samplesNamespace}GenericInternalTestsBase`1.generic internal test",
+            internalTest.MemberName,
+            "The problem must be named after the generic definition, which is where the fix belongs"
         )
-        |> ignore
 
     [<TestMethod>]
     member _.``A test class is judged for the tests it inherits from a base class that is not given`` () =
@@ -368,6 +472,34 @@ type TestDiscoveryGuardTests () =
         )
 
     [<TestMethod>]
+    member _.``Internal tests are reported unless the assembly is marked with DiscoverInternals`` () =
+        Assert.StructurallyEquals (
+            [
+                struct ("InternalTests", DiscoveryProblemKind.NonPublicTestClass)
+                struct ("InternalTests.NestedInternalTests", DiscoveryProblemKind.NonPublicTestClass)
+                struct ("InternalTests.NestedPrivateTests", DiscoveryProblemKind.NonPublicTestClass)
+                struct ("PublicTests.internal test", DiscoveryProblemKind.NonPublicTestMethod)
+                struct ("PublicTests.private test", DiscoveryProblemKind.NonPublicTestMethod)
+                struct ("PublicTests.protected internal test", DiscoveryProblemKind.NonPublicTestMethod)
+            ],
+            namesAndKinds (TestDiscoveryGuard.FindProblems (assemblyWithTestsOfEveryVisibility false)),
+            "MSTest runs only public tests of public classes without the attribute"
+        )
+        Assert.StructurallyEquals (
+            [
+                struct ("InternalTests.NestedInternalTests.private test", DiscoveryProblemKind.NonPublicTestMethod)
+                struct ("InternalTests.NestedInternalTests.protected internal test", DiscoveryProblemKind.NonPublicTestMethod)
+                struct ("InternalTests.NestedPrivateTests", DiscoveryProblemKind.NonPublicTestClass)
+                struct ("InternalTests.private test", DiscoveryProblemKind.NonPublicTestMethod)
+                struct ("InternalTests.protected internal test", DiscoveryProblemKind.NonPublicTestMethod)
+                struct ("PublicTests.private test", DiscoveryProblemKind.NonPublicTestMethod)
+                struct ("PublicTests.protected internal test", DiscoveryProblemKind.NonPublicTestMethod)
+            ],
+            namesAndKinds (TestDiscoveryGuard.FindProblems (assemblyWithTestsOfEveryVisibility true)),
+            "The attribute makes MSTest run the internal tests as well, and still no private or protected internal ones"
+        )
+
+    [<TestMethod>]
     member _.``Valid tests produce no problems`` () =
         Assert.IsEmpty (
             TestDiscoveryGuard.FindProblems [
@@ -392,7 +524,7 @@ type TestDiscoveryGuardTests () =
         let message =
             failureOf (fun () -> TestDiscoveryGuard.AssertNoProblems (samplesAssembly, "The samples are broken on purpose"))
         Assert.Contains (
-            "TestDiscoveryGuard found 22 problem(s) in FSharp.Data.GraphQL.Testing.Tests.DiscoverySamples that make MSTest skip or reject tests.",
+            "TestDiscoveryGuard found 23 problem(s) in FSharp.Data.GraphQL.Testing.Tests.DiscoverySamples that make MSTest skip or reject tests.",
             message,
             StringComparison.Ordinal,
             "The failure must count the problems and name the assembly"

@@ -23,7 +23,8 @@ type DiscoveryProblemKind =
     /// <summary>
     /// A test method that is not public in a public type. MSTest fails discovery with UTA007 when the type is a test class
     /// and skips the method otherwise. The members of a type that is not public are not reported separately: F# compiles
-    /// them as non-public, and making the type public fixes them along with it.
+    /// them as non-public, and making the type public fixes them along with it. A test class of an assembly marked with
+    /// <see cref="T:Microsoft.VisualStudio.TestTools.UnitTesting.DiscoverInternalsAttribute"/> runs internal test methods too.
     /// </summary>
     | NonPublicTestMethod
     /// <summary>
@@ -45,6 +46,8 @@ type DiscoveryProblemKind =
     | AbstractTestClass
     /// <summary>
     /// A test class that is not public, or is nested in a type or module that is not. MSTest fails discovery with UTA001.
+    /// In an assembly marked with <see cref="T:Microsoft.VisualStudio.TestTools.UnitTesting.DiscoverInternalsAttribute"/> an
+    /// internal test class is as good as a public one.
     /// </summary>
     | NonPublicTestClass
     /// <summary>A test class that is a generic type definition and not abstract. MSTest fails discovery.</summary>
@@ -97,6 +100,11 @@ type DiscoveryProblem = {
 /// derives from, so a method returning a type parameter is valid when that closure makes it <c>Task</c> or <c>ValueTask</c>.
 /// </para>
 /// <para>
+/// MSTest runs internal test classes and internal test methods as well when the assembly of the test class is marked with
+/// <see cref="T:Microsoft.VisualStudio.TestTools.UnitTesting.DiscoverInternalsAttribute"/>, and the guard accepts them there.
+/// Tests of any other visibility, such as <c>private</c> or <c>protected internal</c> ones of a C# base class, stay rejected.
+/// </para>
+/// <para>
 /// MSTest runs the test methods a test class inherits like its own, and rejects them under the same rules, wherever the base
 /// class lives. The guard therefore judges the test methods the checked types declare and the ones their test classes inherit
 /// from base classes outside them, such as the base classes of a referenced library, which
@@ -139,25 +147,48 @@ type TestDiscoveryGuard private () =
     // Derived attributes such as DataTestMethod and STATestMethod mark test methods too
     static let isTestMethod (method : MethodInfo) = method.IsDefined (typeof<TestMethodAttribute>, true)
 
+    // Whether MSTest runs the internal tests of the assembly that `type'` belongs to as well as the public ones
+    static let discoversInternals (type' : Type) = type'.Assembly.IsDefined (typeof<DiscoverInternalsAttribute>, false)
+
+    // Public or internal, and nested in such types only. MSTest takes no test class of another visibility, such as a protected
+    // internal one, whatever the assembly is marked with
+    static let rec isPublicOrInternal (type' : Type) =
+        match type'.DeclaringType with
+        | null -> true
+        | enclosing ->
+            (type'.IsNestedPublic || type'.IsNestedAssembly)
+            && isPublicOrInternal enclosing
+
+    // Whether the visibility of a type lets MSTest take it for a test class
+    static let isAccessible (type' : Type) =
+        type'.IsVisible
+        || (discoversInternals type' && isPublicOrInternal type')
+
+    // Whether the visibility of a test method lets MSTest run it in the test class `runner`, whose assembly decides that for the
+    // methods inherited from another assembly too
+    static let isAccessibleIn (runner : Type) (method : MethodInfo) =
+        method.IsPublic
+        || (method.IsAssembly && discoversInternals runner)
+
     static let isRunnableTestClass (type' : Type) =
         type'.IsClass
         && not type'.IsAbstract
-        && type'.IsVisible
+        && isAccessible type'
         && not type'.ContainsGenericParameters
         && hasTestClass type'
 
     // The classes whose TestContext properties MSTest checks. Abstract ones and modules are among them; a class that is not
-    // public or is generic and concrete is rejected before that
+    // accessible or is generic and concrete is rejected before that
     static let hasCheckedTestContext (type' : Type) =
         type'.IsClass
-        && type'.IsVisible
+        && isAccessible type'
         && not (type'.IsGenericTypeDefinition && not type'.IsAbstract)
         && hasTestClass type'
 
     // MSTest's signature check: a property of exactly the TestContext type, whatever its name, needs a getter that is
     // neither private, static nor abstract. The setter does not matter. F# private is internal in IL, so it passes
     static let isInvalidTestContext (property : PropertyInfo) =
-        property.PropertyType = typeof<TestContext>
+        Type.(=) (property.PropertyType, typeof<TestContext>)
         && match property.GetMethod with
            | null -> true
            | getter -> getter.IsPrivate || getter.IsStatic || getter.IsAbstract
@@ -168,12 +199,20 @@ type TestDiscoveryGuard private () =
         else
             type'
 
+    // The counterpart of a method in another form of the generic type that declares it: in a closure, where the type arguments are
+    // filled in, or in the definition
+    static let inForm (form : Type) (method : MethodInfo) : MethodInfo =
+        match MethodBase.GetMethodFromHandle (method.MethodHandle, form.TypeHandle) with
+        | :? MethodInfo as counterpart -> counterpart
+        | _ -> method
+
     // Whether the test methods `declaring` declares run as part of `runner`: runner is `declaring` or derives from it,
     // possibly through a closed generic base. The types are compared exactly first, since a closed `declaring` is run by that
     // very closure and by no other; only a `declaring` that is a generic type definition is run by any closure of it
     static let rec runsTestsOf (declaring : Type) (runner : Type) =
-        runner = declaring
-        || (declaring.IsGenericTypeDefinition && definitionOf runner = declaring)
+        Type.(=) (runner, declaring)
+        || (declaring.IsGenericTypeDefinition
+            && Type.(=) (definitionOf runner, declaring))
         || (match runner.BaseType with
             | null -> false
             | baseType -> runsTestsOf declaring baseType)
@@ -185,7 +224,11 @@ type TestDiscoveryGuard private () =
             match runner.BaseType with
             | null -> []
             | baseType -> closuresOf definition baseType
-        if runner.IsGenericType && not runner.IsGenericTypeDefinition && definitionOf runner = definition then
+        if
+            runner.IsGenericType
+            && not runner.IsGenericTypeDefinition
+            && Type.(=) (definitionOf runner, definition)
+        then
             runner :: inherited
         else
             inherited
@@ -195,7 +238,7 @@ type TestDiscoveryGuard private () =
     static let rec baseTypesOf (runner : Type) : Type list =
         match runner.BaseType with
         | null -> []
-        | baseType when baseType = typeof<obj> -> []
+        | baseType when Type.(=) (baseType, typeof<obj>) -> []
         | baseType -> baseType :: baseTypesOf baseType
 
     static let nameOf (type' : Type) =
@@ -210,7 +253,8 @@ type TestDiscoveryGuard private () =
             match kind with
             | DiscoveryProblemKind.NonPublicTestClass ->
                 "is marked [<TestClass>] but is not public, or is nested in a type or module that is not, "
-                + "so MSTest fails discovery of the whole assembly with UTA001."
+                + "so MSTest fails discovery of the whole assembly with UTA001. "
+                + "It takes internal test classes only from an assembly marked [<assembly: DiscoverInternals>]."
             | DiscoveryProblemKind.GenericTestClass ->
                 "is marked [<TestClass>] but is a generic type definition MSTest cannot instantiate, so MSTest fails "
                 + "discovery of the whole assembly. Make it an abstract base of a [<TestClass>] that closes it."
@@ -222,9 +266,9 @@ type TestDiscoveryGuard private () =
             Message = $"%s{name} %s{description}"
         }
 
-    // `asRun` is the method the way MSTest sees it: the method itself, or its counterpart in the closure of a generic type
-    // definition that a test class derives from
-    static let methodProblem (declaring : Type) (method : MethodInfo) (asRun : MethodInfo) (kind : DiscoveryProblemKind) =
+    // `rejected` holds what MSTest rejects for the return type: the method itself, or its counterparts in the closures of a generic
+    // type definition that test classes derive from. The other kinds do not need it
+    static let methodProblem (declaring : Type) (method : MethodInfo) (rejected : MethodInfo list) (kind : DiscoveryProblemKind) =
         let declaringName = nameOf declaring
         let name = $"%s{declaringName}.%s{method.Name}"
         let description =
@@ -236,29 +280,44 @@ type TestDiscoveryGuard private () =
                 "is static, but MSTest runs instance test methods only: UTA007 in a [<TestClass>], skipped elsewhere. "
                 + $"Declare it as member _.``%s{method.Name}`` () = ..."
             | DiscoveryProblemKind.NonPublicTestMethod ->
-                "is not public, but MSTest runs public test methods only: UTA007 in a [<TestClass>], skipped elsewhere."
+                "is not public, but MSTest runs public test methods only, and internal ones in an assembly marked "
+                + "[<assembly: DiscoverInternals>]: UTA007 in a [<TestClass>], skipped elsewhere."
             | DiscoveryProblemKind.UnsupportedReturnType ->
                 let fix =
-                    if isAsynchronous asRun.ReturnType then
-                        $"Annotate it: member _.``%s{method.Name}`` () : Task = task {{ ... }}"
-                    elif method.ReturnType.IsGenericParameter then
+                    if method.ReturnType.IsGenericParameter then
                         "Close the type parameter it returns with Task or ValueTask, or make it return unit."
+                    elif isAsynchronous method.ReturnType then
+                        $"Annotate it: member _.``%s{method.Name}`` () : Task = task {{ ... }}"
                     else
                         "Make it return unit: end it with an assertion, or pipe the last value into ignore."
-                // A test method of a generic base returns what the closure of the base makes of its return type
-                let closure =
-                    match asRun.DeclaringType with
-                    | null -> ""
-                    | closure when closure = declaring -> ""
-                    | closure -> $" in %s{Formatting.typeName closure}"
-                $"returns %s{Formatting.typeName asRun.ReturnType}%s{closure}, but MSTest runs test methods returning unit, Task "
-                + $"or ValueTask only: UTA007 in a [<TestClass>], skipped elsewhere. %s{fix}"
+                // A test method of a generic base returns what each closure of the base makes of its return type
+                let returned =
+                    rejected
+                    |> Seq.map (fun asRun ->
+                        let returnType = Formatting.typeName asRun.ReturnType
+                        match asRun.DeclaringType with
+                        | null -> returnType
+                        | closure when Type.(=) (closure, declaring) -> returnType
+                        | closure -> $"%s{returnType} in %s{Formatting.typeName closure}")
+                    |> String.concat ", "
+                $"returns %s{returned}, but MSTest runs test methods returning unit, Task or ValueTask only: UTA007 in a "
+                + $"[<TestClass>], skipped elsewhere. %s{fix}"
             | DiscoveryProblemKind.AbstractTestClass ->
                 $"is declared in the abstract %s{declaringName}, and no concrete [<TestClass>] derives from it, "
-                + "so MSTest skips it without a word."
+                + "so MSTest skips it without a word. Derive a concrete [<TestClass>] from it."
             | _ ->
+                // Marking the type itself helps only when MSTest can then create it
+                let fix =
+                    if declaring.IsAbstract || declaring.IsGenericTypeDefinition then
+                        "Derive a concrete [<TestClass>] from it."
+                    elif declaring.IsValueType then
+                        $"Make %s{declaringName} a class marked [<TestClass>]."
+                    elif not (isAccessible declaring) then
+                        $"Make %s{declaringName} public and mark it with [<TestClass>]."
+                    else
+                        $"Mark %s{declaringName} with [<TestClass>]."
                 $"is declared in %s{declaringName}, which is not marked [<TestClass>], and no [<TestClass>] derives from it, "
-                + $"so MSTest skips it without a word. Mark %s{declaringName} with [<TestClass>]."
+                + $"so MSTest skips it without a word. %s{fix}"
         {
             Kind = kind
             Member = method
@@ -321,7 +380,7 @@ type TestDiscoveryGuard private () =
             |> Seq.choose (fun type' ->
                 if type'.IsValueType then
                     Some (typeProblem type' DiscoveryProblemKind.ValueTypeTestClass)
-                elif not type'.IsVisible then
+                elif not (isAccessible type') then
                     Some (typeProblem type' DiscoveryProblemKind.NonPublicTestClass)
                 elif type'.IsGenericTypeDefinition && not type'.IsAbstract then
                     Some (typeProblem type' DiscoveryProblemKind.GenericTestClass)
@@ -338,41 +397,55 @@ type TestDiscoveryGuard private () =
                 |> Seq.collect (closuresOf declaring)
                 |> Seq.distinct
                 |> Seq.filter (fun closure -> not (given.Contains closure))
-                |> Seq.map (fun closure ->
-                    match MethodBase.GetMethodFromHandle (method.MethodHandle, closure.TypeHandle) with
-                    | :? MethodInfo as inClosure -> inClosure
-                    | _ -> method)
+                |> Seq.map (fun closure -> method |> inForm closure)
                 |> Seq.toList
             else
                 [ method ]
 
-        let methodProblemsOf (declaring : Type) (method : MethodInfo) =
+        let methodProblemsOf (declaring : Type) =
             let inModule = isModule declaring
-            let unsupportedAsRun =
-                methodsAsRun declaring method
-                |> List.tryFind (fun asRun -> not (supportedReturnTypes |> Array.contains asRun.ReturnType))
-            seq {
+            let definition = definitionOf declaring
+            let runnersOfDeclaring = runners |> Array.filter (runsTestsOf declaring)
+            // The test classes decide whether their assemblies run internal tests; without one, the assembly of the method does
+            let judges =
+                match runnersOfDeclaring with
+                | [||] -> [| declaring |]
+                | runners -> runners
+
+            declaring.GetMethods allDeclaredMembers
+            |> Seq.filter isTestMethod
+            |> Seq.collect (fun method -> seq {
+                // A test is static or of some visibility in every form of a generic type, so this is said of the definition
+                let ofDeclaration = methodProblem definition (method |> inForm definition) []
                 if inModule then
-                    DiscoveryProblemKind.ModuleLevelTestMethod
+                    ofDeclaration DiscoveryProblemKind.ModuleLevelTestMethod
                 elif method.IsStatic then
-                    DiscoveryProblemKind.StaticTestMethod
+                    ofDeclaration DiscoveryProblemKind.StaticTestMethod
                 // F# compiles the members of a non-public type as non-public; making the type public fixes both, and the
                 // type has a problem of its own
-                if not method.IsPublic && declaring.IsVisible then
-                    DiscoveryProblemKind.NonPublicTestMethod
-                if unsupportedAsRun.IsSome then
-                    DiscoveryProblemKind.UnsupportedReturnType
-                // A test class that is not public, generic or a struct has a problem of its own, reported above
                 if
-                    not inModule
-                    && not (runners |> Array.exists (runsTestsOf declaring))
+                    isAccessible declaring
+                    && not (
+                        judges
+                        |> Array.forall (fun judge -> method |> isAccessibleIn judge)
+                    )
                 then
+                    ofDeclaration DiscoveryProblemKind.NonPublicTestMethod
+
+                // What a test returns and whether a test class runs it depend on the closure
+                match
+                    methodsAsRun declaring method
+                    |> List.filter (fun asRun -> not (supportedReturnTypes |> Array.contains asRun.ReturnType))
+                with
+                | [] -> ()
+                | rejected -> methodProblem declaring method rejected DiscoveryProblemKind.UnsupportedReturnType
+                // A test class that is not public, generic or a struct has a problem of its own, reported above
+                if not inModule && Array.isEmpty runnersOfDeclaring then
                     if not (hasTestClass declaring) then
-                        DiscoveryProblemKind.MissingTestClass
+                        methodProblem declaring method [] DiscoveryProblemKind.MissingTestClass
                     elif declaring.IsAbstract then
-                        DiscoveryProblemKind.AbstractTestClass
-            }
-            |> Seq.map (methodProblem declaring method (unsupportedAsRun |> Option.defaultValue method))
+                        methodProblem declaring method [] DiscoveryProblemKind.AbstractTestClass
+            })
 
         // MSTest runs the test methods a test class inherits like its own, wherever the base class lives, and the types of an
         // assembly never include a base class of another assembly. So the base classes of the test classes are judged like the given
@@ -393,10 +466,10 @@ type TestDiscoveryGuard private () =
                 yield! types
                 yield! inheritedTypes
             }
-            |> Seq.collect (fun declaring ->
-                declaring.GetMethods allDeclaredMembers
-                |> Seq.filter isTestMethod
-                |> Seq.collect (methodProblemsOf declaring))
+            |> Seq.collect methodProblemsOf
+            // Several forms of a generic type may be given or inherited, and each of them finds the problems of the definition. The
+            // token tells overloads apart
+            |> Seq.distinctBy (fun problem -> struct (problem.Kind, problem.MemberName, problem.Member.MetadataToken))
 
         // MSTest checks the properties a test class declares itself, not those it inherits
         let testContextProblems =
