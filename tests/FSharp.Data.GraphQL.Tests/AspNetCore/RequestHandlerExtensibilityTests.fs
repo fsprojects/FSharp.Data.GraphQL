@@ -379,6 +379,7 @@ let ``POST operation whose extensions do not ask for a persisted query is execut
 [<InlineData("""{"persistedQuery":-1}""")>]
 [<InlineData("""{"persistedQuery":1e400}""")>]
 [<InlineData("""{"persistedQuery":"x"}""")>]
+[<InlineData("""{"persistedQuery":"\u0000"}""")>]
 [<InlineData("""{"persistedQuery":[]}""")>]
 [<InlineData("""{"tracing":{"nested":[1,{"persistedQuery":null}]},"persistedQuery":{}}""")>]
 [<InlineData("""{"persistedQuery":null,"persistedQuery":{}}""")>]
