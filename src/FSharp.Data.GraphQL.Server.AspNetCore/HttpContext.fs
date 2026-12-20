@@ -3,7 +3,6 @@ module FSharp.Data.GraphQL.Server.AspNetCore.HttpContextExtensions
 
 open System
 open System.Collections.Generic
-open System.Collections.Immutable
 open System.IO
 open System.Net.Mime
 open System.Runtime.CompilerServices
@@ -85,16 +84,12 @@ module internal RequestBody =
     /// The response to a body that is not JSON of the expected shape: it shows the expected shape and the reason
     /// of the deserializer, cut to a short excerpt, but never the body itself.
     let invalidJson (request : HttpRequest) (expectedJson : string) (reason : string) : IResult =
-        let extensions =
-            seq { kvpObj "expected" expectedJson }
-            |> ImmutableDictionary.CreateRange
-
         Results.Problem (
             $"Expected JSON similar to the value in 'expected': %s{quote reason}",
             request.Path.Value,
             StatusCodes.Status400BadRequest,
             InvalidJsonTitle,
-            extensions = extensions
+            extensions = [| kvpObj "expected" expectedJson |]
         )
 
     /// <summary>
