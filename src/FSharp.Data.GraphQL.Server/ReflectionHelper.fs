@@ -173,13 +173,30 @@ module internal ReflectionHelper =
             |> Array.filter (ReflectionHelper.isConstructedFrom genericEnumerableTypeDefinition)
             |> Array.map (fun enumerableType -> enumerableType.GenericTypeArguments[0])
 
-    /// The type of the items of a collection type that takes the items of a list: their own type when the collection
-    /// has it, or else the first of its item types that they are assignable to.
-    let private tryGetItemType (collectionType : Type) (listItemType : Type) : Type voption =
-        let itemTypes = getItemTypes collectionType
-        itemTypes
-        |> Array.vtryFind (fun itemType -> Type.(=) (itemType, listItemType))
-        |> ValueOption.orElseWith (fun () -> itemTypes |> Array.vtryFind (fun itemType -> listItemType.IsAssignableTo itemType))
+    /// The types of the items of a collection type that take the items of a list: their own type first when the collection
+    /// has it, and then the other item types that they are assignable to.
+    let private getCompatibleItemTypes (collectionType : Type) (listItemType : Type) : Type array =
+        let exact, wider =
+            getItemTypes collectionType
+            |> Array.filter (fun itemType -> listItemType.IsAssignableTo itemType)
+            |> Array.partition (fun itemType -> Type.(=) (itemType, listItemType))
+        [| yield! exact; yield! wider |]
+
+    /// <summary>
+    /// Creates the function that lists the items of a collection the way its <see cref="T:System.Collections.Generic.IEnumerable`1"/>
+    /// of the item type enumerates them. A collection that implements more than one of them may enumerate other items through
+    /// the <see cref="T:System.Collections.IEnumerable"/> that is not generic.
+    /// </summary>
+    let createItemReader (itemType : Type) : System.Collections.IEnumerable -> list<obj> =
+        let itemsType = genericEnumerableTypeDefinition.MakeGenericType itemType
+        let listOfItems = Gen.listOfSeq.MakeGenericMethod itemType
+        fun collection ->
+            let items =
+                if itemsType.IsInstanceOfType collection then
+                    listOfItems.Invoke (null, [| collection |]) :?> System.Collections.IEnumerable
+                else
+                    collection
+            items |> Seq.cast<obj> |> Seq.toList
 
     /// Whether the items of a collection are the entries of a dictionary.
     let private isEntryType (itemType : Type) = ReflectionHelper.isConstructedFrom keyValuePairTypeDefinition itemType
@@ -246,13 +263,27 @@ module internal ReflectionHelper =
     /// <summary>
     /// The public instance <c>Add</c> method of the parameter types that fills a collection. A static one adds nothing
     /// to the instance, and one that returns the collection type, as an immutable collection's does, leaves it unchanged,
-    /// so only one that returns nothing or a <see cref="T:System.Boolean"/> counts.
+    /// so only one that returns nothing or a <see cref="T:System.Boolean"/> counts. A generic one does not count either:
+    /// nothing tells its type arguments, and it must not make the choice of another one ambiguous.
     /// </summary>
     let private tryFindAdd (collectionType : Type) (parameterTypes : Type array) : MethodInfo voption =
-        match collectionType.GetMethod ("Add", BindingFlags.Public ||| BindingFlags.Instance, parameterTypes) with
-        | null -> ValueNone
-        | add when Type.(=) (add.ReturnType, typeof<Void>) || Type.(=) (add.ReturnType, typeof<bool>) -> ValueSome add
-        | _ -> ValueNone
+        let visibility = BindingFlags.Public ||| BindingFlags.Instance
+        let candidates =
+            collectionType.GetMethods visibility
+            |> Array.filter (fun method ->
+                String.Equals (method.Name, "Add", StringComparison.Ordinal)
+                && not method.IsGenericMethodDefinition)
+        // The binder refuses to choose from nothing
+        if Array.isEmpty candidates then
+            ValueNone
+        else
+            match Type.DefaultBinder.SelectMethod (visibility, candidates |> Array.map (fun add -> add :> MethodBase), parameterTypes, null) with
+            | :? MethodInfo as add when
+                Type.(=) (add.ReturnType, typeof<Void>)
+                || Type.(=) (add.ReturnType, typeof<bool>)
+                ->
+                ValueSome add
+            | _ -> ValueNone
 
     /// The Add method that a collection initializer calls for every item, with the function that gets its arguments
     /// from the item: the item itself, or the key and the value of a dictionary entry.
@@ -291,9 +322,33 @@ module internal ReflectionHelper =
         |]
         |> Array.vtryFind (fun implementation -> collectionType.IsAssignableFrom implementation)
 
+    /// Creates the function that builds a collection of the type from items of one of its item types.
+    let private tryCreateFactoryOf (collectionType : Type) (itemType : Type) : voption<list<obj> -> obj> =
+        let toArray (values : obj list) = ReflectionHelper.arrayOfList itemType values
+        // The array that it builds is a vector, so a rectangular array or an array with another lower bound is not built
+        if collectionType.IsSZArray then
+            ValueSome toArray
+        elif collectionType.IsAssignableFrom (typedefof<_ list>.MakeGenericType itemType) then
+            let cons, nil = ReflectionHelper.listOfType itemType
+            ValueSome (fun values -> List.foldBack cons values nil)
+        else
+            // The declared type comes first, as an interface like IImmutableList<T> names its builder itself
+            tryCollectionBuilderFactory collectionType itemType toArray
+            |> ValueOption.orElseWith (fun () ->
+                let concreteType =
+                    if collectionType.IsInterface || collectionType.IsAbstract then
+                        tryFindImplementation collectionType itemType
+                    else
+                        ValueSome collectionType
+                concreteType
+                |> ValueOption.bind (fun concreteType ->
+                    tryEnumerableConstructorFactory concreteType itemType toArray
+                    |> ValueOption.orElseWith (fun () -> tryCollectionInitializerFactory concreteType itemType)))
+
     /// <summary>
     /// Creates the function that builds a collection of the type from the coerced items of a GraphQL list, which are of
-    /// the list item type. A collection that has several item types is built for the one that takes those items.
+    /// the list item type. A collection that has several item types is built for the first of those that take the items
+    /// and that it can be built from.
     /// </summary>
     /// <remarks>
     /// It supports, in this order: vectors; the types an F# list is assignable to, such as
@@ -307,29 +362,8 @@ module internal ReflectionHelper =
     /// a collection initializer.
     /// </remarks>
     let tryCreateCollectionFactory (collectionType : Type) (listItemType : Type) : voption<list<obj> -> obj> =
-        match tryGetItemType collectionType listItemType with
-        | ValueNone -> ValueNone
-        | ValueSome itemType ->
-            let toArray (values : obj list) = ReflectionHelper.arrayOfList itemType values
-            // The array that it builds is a vector, so a rectangular array or an array with another lower bound is not built
-            if collectionType.IsSZArray then
-                ValueSome toArray
-            elif collectionType.IsAssignableFrom (typedefof<_ list>.MakeGenericType itemType) then
-                let cons, nil = ReflectionHelper.listOfType itemType
-                ValueSome (fun values -> List.foldBack cons values nil)
-            else
-                // The declared type comes first, as an interface like IImmutableList<T> names its builder itself
-                tryCollectionBuilderFactory collectionType itemType toArray
-                |> ValueOption.orElseWith (fun () ->
-                    let concreteType =
-                        if collectionType.IsInterface || collectionType.IsAbstract then
-                            tryFindImplementation collectionType itemType
-                        else
-                            ValueSome collectionType
-                    concreteType
-                    |> ValueOption.bind (fun concreteType ->
-                        tryEnumerableConstructorFactory concreteType itemType toArray
-                        |> ValueOption.orElseWith (fun () -> tryCollectionInitializerFactory concreteType itemType)))
+        getCompatibleItemTypes collectionType listItemType
+        |> Array.vtryPick (tryCreateFactoryOf collectionType)
 
     /// Whether a value of a type can be passed to a constructor parameter of another type. For the value of a list,
     /// the list item type names the items to copy, which a collection of several item types cannot tell by itself.

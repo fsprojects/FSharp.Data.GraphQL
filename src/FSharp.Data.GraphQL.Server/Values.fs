@@ -207,19 +207,19 @@ let private createCollectionConverter (fieldDef : InputDef) (parameterType : Typ
     if targetType.IsAssignableFrom (ReflectionHelper.unwrapOptions fieldDef.Type) then
         id
     else
-        match
-            tryGetCollectionItemType fieldDef
-            |> ValueOption.bind (ReflectionHelper.tryCreateCollectionFactory targetType)
-        with
-        | ValueNone -> id
-        | ValueSome create ->
-            fun value ->
-                // The default value of a nullable list is an option, which the parameter gets wrapped again afterwards
-                match Helpers.unwrap value with
-                | null -> null
-                | value when targetType.IsInstanceOfType value -> value
-                | :? System.Collections.IEnumerable as items -> create (items |> Seq.cast<obj> |> Seq.toList)
-                | value -> value
+        tryGetCollectionItemType fieldDef
+        |> ValueOption.bind (fun itemType ->
+            ReflectionHelper.tryCreateCollectionFactory targetType itemType
+            |> ValueOption.map (fun create ->
+                let readItems = ReflectionHelper.createItemReader itemType
+                fun value ->
+                    // The default value of a nullable list is an option, which the parameter gets wrapped again afterwards
+                    match Helpers.unwrap value with
+                    | null -> null
+                    | value when targetType.IsInstanceOfType value -> value
+                    | :? System.Collections.IEnumerable as items -> create (readItems items)
+                    | value -> value))
+        |> ValueOption.defaultValue id
 
 /// Tries to convert type defined in AST into one of the type defs known in schema.
 let inline tryConvertAst schema ast =
@@ -363,15 +363,31 @@ let rec internal compileByType
                 |> Result.mapError (fun errs -> errs |> List.map mapFieldError)
             | _ -> result
 
-        // The collection type of the parameter may refuse the items of the list that the field has built
-        let convertFieldCollection inputSource path objDef (fieldDef : InputFieldDef) convertCollection value =
+        // Creates the argument for the constructor parameter from the value of its field, which is of the type of the field
+        let createArgument (field : InputFieldDef) (param : ParameterInfo) convertCollection value =
+            // The collection type of the parameter may refuse the items of the list that the field has built
             tryBuild convertCollection value
             |> Result.mapError (
                 createCollectionError
                     inputSource
-                    ((box fieldDef.Name) :: path)
-                    (ValueSome { ObjectDef = objDef; FieldDef = ValueSome fieldDef })
+                    ((box field.Name) :: inputObjectPath)
+                    (ValueSome { ObjectDef = originalInputDef; FieldDef = ValueSome field })
             )
+            |> Result.map (fun value ->
+                if field.IsSkippable then
+                    let innerType = param.ParameterType.GenericTypeArguments[0]
+                    if
+                        not (ReflectionHelper.isTypeOptional innerType)
+                        && (value = null
+                            || (innerType.IsValueType
+                                && value = Activator.CreateInstance innerType))
+                    then
+                        Activator.CreateInstance param.ParameterType
+                    else
+                        let ``include``, _ = ReflectionHelper.ofSkippable param.ParameterType
+                        normalizeOptional innerType value |> ``include``
+                else
+                    normalizeOptional param.ParameterType value)
 
         let mapInputObjectError inputSource inputObjectPath objectType (err : IGQLError) : IGQLError = {
             InputSource = inputSource
@@ -394,26 +410,15 @@ let rec internal compileByType
                         | ValueSome field -> result {
                             match Map.tryFind field.Name props with
                             | None when field.IsSkippable -> return Activator.CreateInstance param.ParameterType
-                            | None -> return wrapOptionalNone param.ParameterType field.TypeDef.Type
+                            | None ->
+                                match field.DefaultValue with
+                                | ValueSome defaultValue -> return! createArgument field param convertCollection defaultValue
+                                | ValueNone -> return wrapOptionalNone param.ParameterType field.TypeDef.Type
                             | Some prop ->
                                 let! value =
                                     field.ExecuteInput getInputContext prop variables
                                     |> attachErrorExtensionsIfScalar inputSource inputObjectPath originalInputDef field
-                                let! value = convertFieldCollection inputSource inputObjectPath originalInputDef field convertCollection value
-                                if field.IsSkippable then
-                                    let innerType = param.ParameterType.GenericTypeArguments[0]
-                                    if
-                                        not (ReflectionHelper.isTypeOptional innerType)
-                                        && (value = null
-                                            || (innerType.IsValueType
-                                                && value = Activator.CreateInstance innerType))
-                                    then
-                                        return Activator.CreateInstance param.ParameterType
-                                    else
-                                        let ``include``, _ = ReflectionHelper.ofSkippable param.ParameterType
-                                        return normalizeOptional innerType value |> ``include``
-                                else
-                                    return normalizeOptional param.ParameterType value
+                                return! createArgument field param convertCollection value
                           }
                         | ValueNone -> Ok <| wrapOptionalNone param.ParameterType typeof<obj>)
                     |> Seq.toList
@@ -445,19 +450,7 @@ let rec internal compileByType
                                         field.ExecuteInput getInputContext (VariableName field.Name) objectFields
                                         // TODO: Take into account variable name
                                         |> attachErrorExtensionsIfScalar inputSource inputObjectPath originalInputDef field
-                                    let! value = convertFieldCollection inputSource inputObjectPath originalInputDef field convertCollection value
-                                    if field.IsSkippable then
-                                        let innerType = param.ParameterType.GenericTypeArguments[0]
-                                        if not (ReflectionHelper.isTypeOptional innerType) &&
-                                            (value = null || (innerType.IsValueType && value = Activator.CreateInstance innerType))
-                                        then
-                                            return Activator.CreateInstance param.ParameterType
-                                        else
-                                            let normalizedValue = normalizeOptional innerType value
-                                            let ``include``, _ = ReflectionHelper.ofSkippable param.ParameterType
-                                            return ``include`` normalizedValue
-                                    else
-                                        return normalizeOptional param.ParameterType value
+                                    return! createArgument field param convertCollection value
                                 | ValueNone -> return wrapOptionalNone param.ParameterType typeof<obj>
                             })
                             |> Seq.toList

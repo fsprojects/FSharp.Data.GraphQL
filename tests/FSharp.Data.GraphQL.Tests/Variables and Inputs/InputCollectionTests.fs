@@ -45,7 +45,46 @@ type StaticBag () =
     interface IEnumerable with
         member _.GetEnumerator () : IEnumerator = (Seq.empty<int> :> IEnumerable).GetEnumerator ()
 
-/// A collection that enumerates the numbers and the texts that are added to it, each through an interface of its own
+/// A collection whose generic Add has the parameter of the other one, and no type argument that could be told
+type GenericAddBag () =
+    let items = ResizeArray<int>()
+    member _.Add (item : int) = items.Add item
+    member _.Add<'Tag> (item : int) = items.Add -item
+    interface IEnumerable<int> with
+        member _.GetEnumerator () : IEnumerator<int> = items.GetEnumerator ()
+    interface IEnumerable with
+        member _.GetEnumerator () : IEnumerator = items.GetEnumerator ()
+
+/// A collection whose only Add is generic
+type OnlyGenericAddBag () =
+    member _.Add<'Tag> (_ : int) = ()
+    interface IEnumerable<int> with
+        member _.GetEnumerator () : IEnumerator<int> = Seq.empty<int>.GetEnumerator ()
+    interface IEnumerable with
+        member _.GetEnumerator () : IEnumerator = (Seq.empty<int> :> IEnumerable).GetEnumerator ()
+
+/// Two collections of objects and of comparable items that can be built from comparable ones only. They implement the
+/// interfaces in both orders, as either of their item types may come first
+type ComparableFirstBag (items : IEnumerable<IComparable>) =
+    interface IEnumerable<IComparable> with
+        member _.GetEnumerator () : IEnumerator<IComparable> = items.GetEnumerator ()
+    interface IEnumerable<obj> with
+        member _.GetEnumerator () : IEnumerator<obj> = (Seq.cast<obj> items).GetEnumerator ()
+    interface IEnumerable with
+        member _.GetEnumerator () : IEnumerator = (items :> IEnumerable).GetEnumerator ()
+
+type ObjectFirstBag (items : IEnumerable<IComparable>) =
+    interface IEnumerable<obj> with
+        member _.GetEnumerator () : IEnumerator<obj> = (Seq.cast<obj> items).GetEnumerator ()
+    interface IEnumerable<IComparable> with
+        member _.GetEnumerator () : IEnumerator<IComparable> = items.GetEnumerator ()
+    interface IEnumerable with
+        member _.GetEnumerator () : IEnumerator = (items :> IEnumerable).GetEnumerator ()
+
+type ComparableBags = { ComparableFirst : ComparableFirstBag; ObjectFirst : ObjectFirstBag }
+
+/// A collection that enumerates the numbers and the texts that are added to it, each through an interface of its own.
+/// The interface that is not generic enumerates the texts only
 type MixedBag () =
     let numbers = ResizeArray<int>()
     let texts = ResizeArray<string>()
@@ -56,14 +95,12 @@ type MixedBag () =
     interface IEnumerable<string> with
         member _.GetEnumerator () : IEnumerator<string> = texts.GetEnumerator ()
     interface IEnumerable with
-        member _.GetEnumerator () : IEnumerator =
-            let items : seq<obj> = seq {
-                yield! Seq.cast<obj> numbers
-                yield! Seq.cast<obj> texts
-            }
-            (items :> IEnumerable).GetEnumerator ()
+        member _.GetEnumerator () : IEnumerator = texts.GetEnumerator ()
 
 type MixedBags = { Texts : MixedBag; Numbers : MixedBag }
+
+/// Its lists are copied from the collections that the fields have
+type CopiedBags = { Texts : ResizeArray<string>; Numbers : ResizeArray<int> }
 
 /// A builder whose only CreateRange method builds collections of value types
 type ValueBagBuilder =
@@ -103,8 +140,17 @@ type Collections = {
     Optional : option<ResizeArray<int>>
 }
 
-/// Its only list is optional and has a default that is an option too
-type Defaulted = { Items : option<ResizeArray<int>> }
+type DefaultedNested = { Name : string }
+
+/// Its fields have defaults: an option of a list for a parameter of another collection type, a list of options for a parameter
+/// that is not optional, a value for a value option, and an input object
+type Defaulted = {
+    Items : option<ResizeArray<int>>
+    Options : option<int>[]
+    Count : int
+    Limit : voption<int>
+    Nested : option<DefaultedNested>
+}
 
 /// Its list has the dictionary type of the parameter itself
 type DeclaredDictionaries = { Entries : SortedDictionary<int, string> }
@@ -187,8 +233,8 @@ let private schema =
     )
 
 let private executeWith (executor : Executor<unit>) (query : string) (variables : string) =
-    let variables =
-        JsonDocument.Parse(variables).RootElement.Deserialize<ImmutableDictionary<string, JsonElement>>(serializerOptions)
+    use document = JsonDocument.Parse variables
+    let variables = document.RootElement.Deserialize<ImmutableDictionary<string, JsonElement>>(serializerOptions)
     sync
     <| executor.AsyncExecute(parse query, getMockInputContext, variables = variables)
 
@@ -476,7 +522,9 @@ let private ensureCollectionError (path : FieldPath) (error : GQLProblemDetails)
     | Skip -> fail "Expected extensions to be present"
     | Include extensions ->
         equals InputCoercion (unbox extensions[CustomErrorFields.Kind])
-        if not path.IsEmpty then
+        if path.IsEmpty then
+            Assert.DoesNotContain (CustomErrorFields.Path, extensions)
+        else
             equals path (unbox extensions[CustomErrorFields.Path])
 
 /// Ensures that an error reports a refused list, and names the argument or the variable that it is about
@@ -511,6 +559,21 @@ let ``Repeated key of a variable list of entries must be reported with the argum
         let query = $"query Dictionaries($entries: [Entry!]!) {{ %s{field}(entries: $entries) }}"
         ensureRequestError (executeOn dictionarySchema.Value query variables)
         <| fun errors -> Assert.Single errors |> ensureCollectionErrorFrom (Argument "entries") []
+
+[<Fact>]
+let ``Entry repeated with the same value must be accepted by the immutable dictionaries only`` () =
+    let sameEntries = """[{ key: 1, value: "a" }, { key: 1, value: "a" }]"""
+    let immutableFields = [| "immutableDictionary"; "immutableSortedDictionary"; "iImmutableDictionary" |]
+    for field in dictionaryFields do
+        let result = executeOn dictionarySchema.Value $"{{ %s{field}(entries: %s{sameEntries}) }}" "{}"
+        if immutableFields |> Array.contains field then
+            ensureDirect result
+            <| fun data errors ->
+                empty errors
+                Assert.EndsWith ("Dictionary`2: [1, a]", string data[field])
+        else
+            ensureRequestError result
+            <| fun errors -> Assert.Single errors |> ensureCollectionErrorFrom (Argument "entries") []
 
 [<Fact>]
 let ``Repeated key of an input object field must be reported with the field from literals`` () =
@@ -582,6 +645,16 @@ let ``Collection factory must refuse a type whose only Add is static`` () =
     Assert.True ((ReflectionHelper.tryCreateCollectionFactory typeof<StaticBag> typeof<int>).IsNone, "a static Add fills no collection")
 
 [<Fact>]
+let ``Collection factory must fill a collection through the Add that is not generic`` () =
+    let create = ReflectionHelper.tryCreateCollectionFactory typeof<GenericAddBag> typeof<int>
+    let bag = Assert.IsType<GenericAddBag> (create.Value [ box 3; box 1 ])
+    Assert.Equal<int> ([| 3; 1 |], bag)
+    Assert.True (
+        (ReflectionHelper.tryCreateCollectionFactory typeof<OnlyGenericAddBag> typeof<int>).IsNone,
+        "nothing tells the type arguments of a generic Add"
+    )
+
+[<Fact>]
 let ``Collection factory must refuse types it cannot build`` () =
     Assert.True ((ReflectionHelper.tryCreateCollectionFactory typeof<string> typeof<char>).IsNone, "a string is not a collection")
     Assert.True (
@@ -613,11 +686,47 @@ let ``Input object with a rectangular array must be rejected when the schema is 
     let error = throws<InvalidInputTypeException> (fun () -> Executor (Schema (root)) |> ignore)
     Assert.Contains ("Parameter 'cells'", error.Message)
 
+let private defaultedNestedType = Define.InputObject<DefaultedNested>("DefaultedNested", [ Define.Input ("name", StringType) ])
+
 let private defaultedType =
     Define.InputObject<Defaulted>(
         "Defaulted",
-        [ Define.Input ("items", Nullable (ListOf IntType : ListOfDef<int, list<int>>), defaultValue = Some [ 1 ]) ]
+        [
+            Define.Input ("items", Nullable (ListOf IntType : ListOfDef<int, list<int>>), defaultValue = Some [ 1 ])
+            Define.Input (
+                "options",
+                Nullable (ListOf (Nullable IntType) : ListOfDef<option<int>, list<option<int>>>),
+                defaultValue = Some [ Some 3; None ]
+            )
+            Define.Input ("count", IntType, defaultValue = 5)
+            Define.Input ("limit", StructNullable IntType, defaultValue = ValueSome 7)
+            Define.Input ("nested", Nullable defaultedNestedType, defaultValue = Some { Name = "default" })
+        ]
     )
+
+/// The items are written with the case that they hold, as `string` of an option leaves a none out
+let private describeOptions (collection : seq<option<int>>) =
+    let items =
+        collection
+        |> Seq.map (function
+            | Some value -> $"Some(%i{value})"
+            | None -> "None")
+    $"""%s{collection.GetType().Name}: %s{String.Join (", ", items)}"""
+
+let private describeDefaulted (input : Defaulted) =
+    let items =
+        input.Items
+        |> Option.map describe
+        |> Option.defaultValue "None"
+    let options =
+        match input.Options with
+        | null -> "null"
+        | options -> describeOptions options
+    let nested =
+        input.Nested
+        |> Option.map _.Name
+        |> Option.defaultValue "None"
+    $"%s{items} | %s{options} | %i{input.Count} | %A{input.Limit} | %s{nested}"
 
 // Lazy so that a type that cannot be converted fails only the tests of conversions
 let private conversionSchema =
@@ -631,10 +740,7 @@ let private conversionSchema =
                         StringType,
                         "",
                         [ Define.Input ("input", defaultedType) ],
-                        fun ctx _ ->
-                            match (ctx.Arg<Defaulted> "input").Items with
-                            | Some items -> describe items
-                            | None -> "None"
+                        fun ctx _ -> describeDefaulted (ctx.Arg<Defaulted> "input")
                     )
                     Define.Field (
                         "jagged",
@@ -664,13 +770,38 @@ let private conversionSchema =
             )
         )
 
+/// Ensures that the field gives the same for the input object that is a literal, is given by a variable, and is the default
+/// of a variable
+let private ensureDefaulted (expected : string) (literal : string) (variable : string) =
+    for result in
+        [|
+            executeOn conversionSchema.Value $"{{ defaulted(input: %s{literal}) }}" "{}"
+            executeOn
+                conversionSchema.Value
+                "query Defaults($input: Defaulted!) { defaulted(input: $input) }"
+                $"""{{ "input": %s{variable} }}"""
+            executeOn conversionSchema.Value $"query Defaults($input: Defaulted! = %s{literal}) {{ defaulted(input: $input) }}" "{}"
+        |] do
+        ensureDirect result
+        <| fun data errors ->
+            empty errors
+            data |> equals (upcast NameValueLookup.ofList [ "defaulted", upcast expected ])
+
 [<Fact>]
-let ``Omitted optional list with a default that is an option must be copied into the collection type of its parameter`` () =
-    let query = "query Defaults($input: Defaulted!) { defaulted(input: $input) }"
-    ensureDirect (executeOn conversionSchema.Value query """{ "input": {} }""")
-    <| fun data errors ->
-        empty errors
-        data |> equals (upcast NameValueLookup.ofList [ "defaulted", upcast "List`1: 1" ])
+let ``Omitted input object fields must get their defaults converted to the types of their parameters`` () =
+    ensureDefaulted "List`1: 1 | FSharpOption`1[]: Some(3), None | 5 | ValueSome 7 | default" "{}" "{}"
+
+[<Fact>]
+let ``Supplied input object fields must not get their defaults`` () =
+    ensureDefaulted
+        "List`1: 2 | FSharpOption`1[]: None | 6 | ValueSome 8 | supplied"
+        """{ items: [2], options: [null], count: 6, limit: 8, nested: { name: "supplied" } }"""
+        """{ "items": [2], "options": [null], "count": 6, "limit": 8, "nested": { "name": "supplied" } }"""
+    // A null is a value that is supplied
+    ensureDefaulted
+        "None | null | 5 | ValueNone | None"
+        "{ items: null, options: null, limit: null, nested: null }"
+        """{ "items": null, "options": null, "limit": null, "nested": null }"""
 
 [<Fact>]
 let ``Nested lists must be built as the collection types of their definitions from literals and variables`` () =
@@ -815,15 +946,6 @@ let ``Optional values must be converted between options and value options`` () =
     Assert.Equal ("ValueSome 3", convert typeof<voption<int>> 3)
     Assert.Equal ("3", convert typeof<int> (ValueSome 3))
     Assert.Equal ("3", convert typeof<int> (Some 3))
-
-/// The items are written with the case that they hold, as `string` of an option leaves a none out
-let private describeOptions (collection : seq<option<int>>) =
-    let items =
-        collection
-        |> Seq.map (function
-            | Some value -> $"Some(%i{value})"
-            | None -> "None")
-    $"""%s{collection.GetType().Name}: %s{String.Join (", ", items)}"""
 
 let private describeOptionalList<'Item, 'Collection when 'Collection :> seq<'Item>>
     (describeItems : seq<'Item> -> string)
@@ -1084,6 +1206,24 @@ let private mixedBagsType =
         ]
     )
 
+let private copiedBagsType =
+    Define.InputObject<CopiedBags>(
+        "CopiedBags",
+        [
+            Define.Input ("texts", (ListOf StringType : ListOfDef<string, MixedBag>))
+            Define.Input ("numbers", (ListOf IntType : ListOfDef<int, MixedBag>))
+        ]
+    )
+
+let private comparableBagsType =
+    Define.InputObject<ComparableBags>(
+        "ComparableBags",
+        [
+            Define.Input ("comparableFirst", (ListOf IntType : ListOfDef<int, list<int>>))
+            Define.Input ("objectFirst", (ListOf IntType : ListOfDef<int, list<int>>))
+        ]
+    )
+
 // Lazy so that a collection that cannot be built fails only the tests of these collections
 let private bagSchema =
     lazy
@@ -1120,6 +1260,24 @@ let private bagSchema =
                         fun ctx _ ->
                             let input = ctx.Arg<MixedBags> "input"
                             $"%s{describeMixedBag input.Texts} | %s{describeMixedBag input.Numbers}"
+                    )
+                    Define.Field (
+                        "copiedBags",
+                        StringType,
+                        "",
+                        [ Define.Input ("input", copiedBagsType) ],
+                        fun ctx _ ->
+                            let input = ctx.Arg<CopiedBags> "input"
+                            $"%s{describe input.Texts} | %s{describe input.Numbers}"
+                    )
+                    Define.Field (
+                        "comparableBags",
+                        StringType,
+                        "",
+                        [ Define.Input ("input", comparableBagsType) ],
+                        fun ctx _ ->
+                            let input = ctx.Arg<ComparableBags> "input"
+                            $"%s{describe input.ComparableFirst} | %s{describe input.ObjectFirst}"
                     )
                     Define.Field (
                         "constrainedBuilder",
@@ -1169,6 +1327,28 @@ let ``Collection with several item types must be built for the item type of its 
         <| fun data errors ->
             empty errors
             data |> equals (upcast expected)
+
+[<Fact>]
+let ``Collection with several item types must be copied through the interface of the item type of its definition`` () =
+    let expected = NameValueLookup.ofList [ "copiedBags", upcast "List`1: b, a | List`1: 2, 1" ]
+    let query = "query Bags($input: CopiedBags!) { copiedBags(input: $input) }"
+    for result in
+        [|
+            executeOn bagSchema.Value """{ copiedBags(input: { texts: ["b", "a"], numbers: [2, 1] }) }""" "{}"
+            executeOn bagSchema.Value query """{ "input": { "texts": ["b", "a"], "numbers": [2, 1] } }"""
+        |] do
+        ensureDirect result
+        <| fun data errors ->
+            empty errors
+            data |> equals (upcast expected)
+
+[<Fact>]
+let ``Collection with several wider item types must be built for the one that it can be built from`` () =
+    ensureDirect (executeOn bagSchema.Value "{ comparableBags(input: { comparableFirst: [2, 1], objectFirst: [4, 3] }) }" "{}")
+    <| fun data errors ->
+        empty errors
+        data
+        |> equals (upcast NameValueLookup.ofList [ "comparableBags", upcast "ComparableFirstBag: 2, 1 | ObjectFirstBag: 4, 3" ])
 
 [<Fact>]
 let ``Collection whose builder cannot be closed over its items must be built by its constructor`` () =
