@@ -164,6 +164,15 @@ let ``A request error caused by an unexpected exception reaches an HTTP client a
 }
 
 [<Fact>]
+let ``An unexpected exception of a scalar that reads a variable reaches an HTTP client as a generic error`` () : Task = task {
+    let body = """{ "query": "query q($value: Failing!) { echo(value: $value) }", "variables": { "value": "x" } }"""
+    let! json = executeBodyOverHttp (fun options -> { options with SchemaExecutor = TestSchema.scalarFailureExecutor }) body
+
+    Assert.DoesNotContain (TestSchema.SecretDetail, json)
+    Assert.Equal (ErrorMasking.UnexpectedErrorMessage, messageOf (wantSingleError json))
+}
+
+[<Fact>]
 let ``A variable with text that is not valid Unicode is reported to an HTTP client as its error, not as an unexpected one`` () : Task = task {
     let body = """{ "query": "query q($id: String!) { hero(id: $id) { name } }", "variables": { "id": "\uD800" } }"""
     let! json = executeBodyOverHttp id body

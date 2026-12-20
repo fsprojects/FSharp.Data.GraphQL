@@ -354,3 +354,30 @@ module TestSchema =
     /// above for a second executor would register its subscription field a second time in the same provider.
     let requestFailureExecutor =
         Executor (Schema<Root> Query, [ ExecutorMiddleware (execute = fun _ _ _ -> raise (InvalidOperationException SecretDetail)) ])
+
+    /// A scalar that fails to read every value with an unexpected exception, as the parser of a backend would
+    let FailingScalar =
+        Define.Scalar<string> (
+            name = "Failing",
+            coerceInput =
+                (fun _ ->
+                    Error [
+                        { new IGQLExceptionError with
+                            member _.Message = SecretDetail
+                            member _.Exception = InvalidOperationException SecretDetail }
+                        :> IGQLError
+                    ]),
+            coerceOutput = (fun _ -> None)
+        )
+
+    /// An executor whose only field takes an argument of the failing scalar, so that every variable of that type is rejected with a
+    /// request error that the unexpected exception of the scalar caused. Its schema has a query root of its own for the reason above.
+    let scalarFailureExecutor =
+        Executor (
+            Schema<Root> (
+                Define.Object<Root> (
+                    "Query",
+                    [ Define.Field ("echo", StringType, [ Define.Input ("value", FailingScalar) ], fun ctx _ -> ctx.Arg<string> "value") ]
+                )
+            )
+        )
