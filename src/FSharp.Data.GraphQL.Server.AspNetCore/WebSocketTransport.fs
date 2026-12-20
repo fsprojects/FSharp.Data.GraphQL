@@ -182,13 +182,20 @@ type internal SenderQueue
         ()
     }
 
-    /// Waits until there is room for the message, and returns the function that queues it.
+    /// Waits until there is room for the message, and returns the function that queues it. That function queues nothing and gives the room back when
+    /// the token has been cancelled since: the room may have been granted before the cancellation, and the producer continues only later.
     member _.PrepareAsync (cancellationToken : CancellationToken) (message : ServerMessage) : Task<unit -> unit> = task {
         if logger.IsEnabled LogLevel.Trace then
             logger.LogTrace ("<- Response: {response}", message)
         let json = serializeServerMessage serializerOptions message
         let! lease = room.AcquireAsync (min permitLimit (1 + json.Length / bytesPerPermit), cancellationToken)
-        return fun () -> queue.Writer.TryWrite (Send (json, lease)) |> ignore
+        return fun () ->
+            // A producer that was cancelled sends nothing further. Its subscription may have been completed by the client, and its id used again by
+            // then: a message that came late would be taken for one of the new subscription
+            if cancellationToken.IsCancellationRequested then
+                lease.Dispose ()
+            else
+                queue.Writer.TryWrite (Send (json, lease)) |> ignore
     }
 
     /// Queues the close of the socket, which takes no room.

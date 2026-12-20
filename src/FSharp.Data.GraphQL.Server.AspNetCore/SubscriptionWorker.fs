@@ -50,7 +50,8 @@ type internal SubscriptionWorker<'T>
     /// <param name="payloads">Translates the events into the payloads of the subscription's <c>next</c> messages.</param>
     /// <param name="maxWaitingEvents">How many events of the source may wait to be sent; <see cref="ValueNone"/> for any number.</param>
     /// <param name="prepareMessage">
-    /// Waits until there is room for a message in the connection's sender queue, and returns the function that queues it.
+    /// Waits until there is room for a message in the connection's sender queue, and returns the function that queues it, which queues nothing
+    /// once the token it was given is cancelled.
     /// </param>
     /// <param name="inbox">The connection's control loop queue, where the end of the subscription is reported.</param>
     /// <param name="logger">The logger of the connection.</param>

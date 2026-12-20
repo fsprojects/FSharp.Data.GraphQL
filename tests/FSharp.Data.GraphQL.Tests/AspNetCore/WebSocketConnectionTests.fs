@@ -1083,6 +1083,21 @@ let ``A message whose wait for room is cancelled is not queued and takes no room
 }
 
 [<Fact>]
+let ``A message whose producer is cancelled once it has room is not queued and gives its room back`` () : Task = task {
+    let queue = senderQueueFor 1
+    use cancellation = new CancellationTokenSource ()
+    // The room is granted, and then the client completes the subscription of the producer, which frees its id: whatever the producer sends from
+    // then on could be taken for a message of a subscription that the client starts again with that id
+    let! queueMessage = queue.PrepareAsync cancellation.Token smallMessage
+    cancellation.Cancel ()
+    queueMessage ()
+
+    Assert.False (queue.Reader.TryRead () |> fst, "Expected the message of the cancelled producer not to be queued")
+    // The only room there is is free again
+    do! (enqueue queue CancellationToken.None smallMessage).WaitAsync timeout
+}
+
+[<Fact>]
 let ``A send that fails because it was cancelled before it started aborts the socket`` () : Task = task {
     let socket = new FakeWebSocket ()
     let queue = senderQueueFor 1
