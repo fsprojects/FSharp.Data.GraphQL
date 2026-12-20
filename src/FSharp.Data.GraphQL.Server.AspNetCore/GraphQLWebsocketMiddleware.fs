@@ -44,7 +44,16 @@ type GraphQLWebSocketMiddleware<'Root>
                 use! socket = ctx.WebSockets.AcceptWebSocketAsync GraphQLTransportWS.SubProtocol
                 use connectionLifetime =
                     CancellationTokenSource.CreateLinkedTokenSource (ctx.RequestAborted, applicationLifetime.ApplicationStopping)
-                let connection = GraphQLWebSocketConnection<'Root> (ctx, socket, options, serviceProvider, logger, connectionLifetime.Token)
+                let connection =
+                    GraphQLWebSocketConnection<'Root> (
+                        ctx,
+                        socket,
+                        options,
+                        serviceProvider,
+                        logger,
+                        WebSocketConnectionLimits.GracefulCloseTimeout,
+                        connectionLifetime.Token
+                    )
                 try
                     do! connection.RunAsync ()
                 with ex ->

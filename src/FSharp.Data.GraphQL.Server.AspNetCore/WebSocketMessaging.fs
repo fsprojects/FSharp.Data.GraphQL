@@ -1,5 +1,6 @@
 namespace FSharp.Data.GraphQL.Server.AspNetCore
 
+open System
 open System.Net.WebSockets
 open System.Text.Json
 
@@ -7,17 +8,10 @@ open FSharp.Data.GraphQL.Shared.WebSockets
 
 /// A message for the sender loop of a connection, the only writer of its socket.
 type internal OutboundMessage =
-    /// A protocol message to send.
-    | Send of message : ServerMessage
+    /// The JSON of a protocol message to send, and the room it takes in the queue, disposed once the message is sent or dropped.
+    | Send of json : byte array * room : IDisposable
     /// Close the socket with the given status; every message queued before it is sent first, every one after it is dropped.
     | Close of status : WebSocketCloseStatus * description : string
-
-/// A message waiting for the sender loop of a connection, serialized when it was queued.
-type internal QueuedMessage =
-    /// The JSON of a protocol message to send.
-    | QueuedSend of json : byte array
-    /// Close the socket with the given status; every message queued before it is sent first, every one after it is dropped.
-    | QueuedClose of status : WebSocketCloseStatus * description : string
 
 /// An event for the control loop of a connection, the only owner of its subscription registry.
 type internal ConnectionEvent =
