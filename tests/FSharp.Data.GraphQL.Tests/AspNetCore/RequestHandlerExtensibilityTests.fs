@@ -56,7 +56,7 @@ let private createConfiguredHandler<'Handler when 'Handler :> GraphQLRequestHand
     (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>)
     (method : string)
     (body : string voption)
-    : GraphQLRequestHandler<Root> * 'Handler * IDisposable =
+    : struct (GraphQLRequestHandler<Root> * 'Handler * IDisposable) =
     let services = ServiceCollection ()
     services.AddLogging () |> ignore
     services.AddGraphQL<Root, 'Handler>(TestSchema.executor, (fun _ -> { RequestId = "test" }), Func<_, _> configure)
@@ -80,7 +80,7 @@ let private createConfiguredHandler<'Handler when 'Handler :> GraphQLRequestHand
     serviceProvider.GetRequiredService<IHttpContextAccessor>().HttpContext <- ctx
 
     let handler = serviceProvider.GetRequiredService<GraphQLRequestHandler<Root>>()
-    handler, (handler :?> 'Handler), (scope :> IDisposable)
+    struct (handler, (handler :?> 'Handler), (scope :> IDisposable))
 
 /// As createConfiguredHandler, with the options AddGraphQL produces by default
 let private createHandler<'Handler when 'Handler :> GraphQLRequestHandler<Root> and 'Handler : not struct>
@@ -98,7 +98,7 @@ let private assertOkResponse (outcome : Result<IResult, IResult>) =
 
 [<Fact>]
 let ``GET request is dispatched to overridden ExecuteIntrospectionQuery`` () : Task = task {
-    let handler, recorder, scope = createHandler<RecordingHandler> HttpMethods.Get ValueNone
+    let struct (handler, recorder, scope) = createHandler<RecordingHandler> HttpMethods.Get ValueNone
     use _ = scope
 
     let! outcome = handler.HandleAsync ()
@@ -112,7 +112,7 @@ let ``GET request is dispatched to overridden ExecuteIntrospectionQuery`` () : T
 [<Fact>]
 let ``POST introspection query is dispatched to overridden ExecuteIntrospectionQuery with the parsed document`` () : Task = task {
     let body = requestBody "{ __schema { queryType { name } } }"
-    let handler, recorder, scope = createHandler<RecordingHandler> HttpMethods.Post (ValueSome body)
+    let struct (handler, recorder, scope) = createHandler<RecordingHandler> HttpMethods.Post (ValueSome body)
     use _ = scope
 
     let! outcome = handler.HandleAsync ()
@@ -127,7 +127,7 @@ let ``POST introspection query is dispatched to overridden ExecuteIntrospectionQ
 [<Fact>]
 let ``POST operation query is dispatched to overridden ExecuteOperation`` () : Task = task {
     let query = "query { hero(id: \"1000\") { id name } }"
-    let handler, recorder, scope =
+    let struct (handler, recorder, scope) =
         createHandler<RecordingHandler> HttpMethods.Post (ValueSome (requestBody query))
     use _ = scope
 
@@ -141,7 +141,7 @@ let ``POST operation query is dispatched to overridden ExecuteOperation`` () : T
 
 [<Fact>]
 let ``Overridden HandleAsync is used when the handler is resolved as GraphQLRequestHandler`` () : Task = task {
-    let handler, _, scope = createHandler<SentinelHandler> HttpMethods.Get ValueNone
+    let struct (handler, _, scope) = createHandler<SentinelHandler> HttpMethods.Get ValueNone
     use _ = scope
 
     let! outcome = handler.HandleAsync ()
@@ -155,15 +155,18 @@ let ``Overridden HandleAsync is used when the handler is resolved as GraphQLRequ
 
 /// Executes the request body through the default handler with the options adjusted by configure, returning the response
 /// and the JSON an HTTP client receives for it
-let private executeBodyOverHttp (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) (body : string) : Task<struct (GQLResponse * string)> = task {
-    let handler, _, scope =
+let private executeBodyOverHttp
+    (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>)
+    (body : string)
+    : Task<struct {| Response : GQLResponse; Json : string |}> = task {
+    let struct (handler, _, scope) =
         createConfiguredHandler<DefaultGraphQLRequestHandler<Root>> configure HttpMethods.Post (ValueSome body)
     use _ = scope
 
     match! handler.HandleAsync () with
     | Ok iresult ->
         let response = (Assert.IsType<Microsoft.AspNetCore.Http.HttpResults.Ok<GQLResponse>> iresult).Value
-        return struct (response, JsonSerializer.Serialize (response, Json.getSerializerOptions Seq.empty))
+        return struct {| Response = response; Json = JsonSerializer.Serialize (response, Json.getSerializerOptions Seq.empty) |}
     | Error iresult -> return failwith $"Expected HandleAsync to succeed, but it returned an error result: %A{iresult}"
 }
 
@@ -177,59 +180,59 @@ let private errorsOf (response : GQLResponse) =
 
 [<Fact>]
 let ``An unexpected exception of a resolver reaches an HTTP client as a generic error at its path`` () : Task = task {
-    let! struct (response, json) = executeOverHttp id """{ hero(id: "1000") { name unexpectedFailure } }"""
+    let! result = executeOverHttp id """{ hero(id: "1000") { name unexpectedFailure } }"""
 
-    Assert.DoesNotContain (TestSchema.SecretDetail, json)
-    let error = errorsOf response |> single
+    Assert.DoesNotContain (TestSchema.SecretDetail, result.Json)
+    let error = errorsOf result.Response |> single
     Assert.Equal (ErrorMasking.UnexpectedErrorMessage, error.Message)
     error.Path |> equals (Include [ box "hero"; box "unexpectedFailure" ])
 }
 
 [<Fact>]
 let ``An unexpected exception of a resolver keeps its message over HTTP when masking is disabled`` () : Task = task {
-    let! struct (response, _) =
+    let! result =
         executeOverHttp (fun options -> { options with MaskUnexpectedErrors = false }) """{ hero(id: "1000") { name unexpectedFailure } }"""
 
-    let error = errorsOf response |> single
+    let error = errorsOf result.Response |> single
     Assert.Equal (TestSchema.SecretDetail, error.Message)
     error.Path |> equals (Include [ box "hero"; box "unexpectedFailure" ])
 }
 
 [<Fact>]
 let ``A GraphQL error a resolver raises on purpose keeps its message over HTTP`` () : Task = task {
-    let! struct (response, _) = executeOverHttp id """{ hero(id: "1000") { name deliberateFailure } }"""
+    let! result = executeOverHttp id """{ hero(id: "1000") { name deliberateFailure } }"""
 
-    let error = errorsOf response |> single
+    let error = errorsOf result.Response |> single
     Assert.Equal (TestSchema.DeliberateFailureMessage, error.Message)
     error.Path |> equals (Include [ box "hero"; box "deliberateFailure" ])
 }
 
 [<Fact>]
 let ``A request error caused by an unexpected exception reaches an HTTP client as a generic error, as over WebSocket`` () : Task = task {
-    let! struct (response, json) =
+    let! result =
         executeOverHttp (fun options -> { options with SchemaExecutor = TestSchema.requestFailureExecutor }) """{ hero(id: "1000") { name } }"""
 
-    Assert.DoesNotContain (TestSchema.SecretDetail, json)
-    Assert.True (response.Data.IsSkip, $"A request error must not carry data, but got %A{response.Data}")
-    Assert.Equal (ErrorMasking.UnexpectedErrorMessage, (errorsOf response |> single).Message)
+    Assert.DoesNotContain (TestSchema.SecretDetail, result.Json)
+    Assert.True (result.Response.Data.IsSkip, $"A request error must not carry data, but got %A{result.Response.Data}")
+    Assert.Equal (ErrorMasking.UnexpectedErrorMessage, (errorsOf result.Response |> single).Message)
 }
 
 [<Fact>]
 let ``A variable with text that is not valid Unicode is reported to an HTTP client as its error, not as an unexpected one`` () : Task = task {
     let body = """{ "query": "query q($id: String!) { hero(id: $id) { name } }", "variables": { "id": "\uD800" } }"""
-    let! struct (response, _) = executeBodyOverHttp id body
+    let! result = executeBodyOverHttp id body
 
-    let error = errorsOf response |> single
+    let error = errorsOf result.Response |> single
     Assert.Equal ("A variable '$id' contains text that is not valid Unicode.", error.Message)
 }
 
 [<Fact>]
 let ``A GraphQL error of an exception declaring another message for clients reaches an HTTP client with that message`` () : Task = task {
     // The default ParseError of a schema reports an exception by its own message, which an IGQLError keeps for the server
-    let! struct (response, json) = executeOverHttp id """{ hero(id: "1000") { name divergentFailure } }"""
+    let! result = executeOverHttp id """{ hero(id: "1000") { name divergentFailure } }"""
 
-    Assert.DoesNotContain (TestSchema.SecretDetail, json)
-    let error = errorsOf response |> single
+    Assert.DoesNotContain (TestSchema.SecretDetail, result.Json)
+    let error = errorsOf result.Response |> single
     Assert.Equal (TestSchema.DivergentClientMessage, error.Message)
     error.Path |> equals (Include [ box "hero"; box "divergentFailure" ])
 }
