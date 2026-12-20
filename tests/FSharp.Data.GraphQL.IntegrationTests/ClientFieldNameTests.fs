@@ -111,6 +111,19 @@ let ``Should send the dictionary of a record under the names the schema declares
     variablesOf handler |> equals """{"input":{"ID":"3","name":"n","nested":{"aPI":"a"},"uRL":"u"}}"""
 
 [<Fact>]
+let ``Should not let a member be added to the dictionary of a record`` () =
+    let input =
+        Provider.Types.Input (uRL = "u", ID = "3", name = "n", nested = Provider.Types.NestedInput (aPI = "a"))
+    let values = input.ToDictionary ()
+
+    // A name that is added, such as name next to the property Name, would be sent as the name of another value
+    Assert.True (values.IsReadOnly, "The dictionary of a record must be read-only")
+    Assert.Throws<NotSupportedException> (fun () -> values["name"] <- box "other")
+    |> ignore
+    Assert.Throws<NotSupportedException> (fun () -> values.Add ("extra", box 1))
+    |> ignore
+
+[<Fact>]
 let ``Should send the dictionary of a record without schema names under names that start with a lower case letter`` () =
     use handler = new RecordingMessageHandler (EchoResponse)
     use invoker = new HttpMessageInvoker (handler)

@@ -150,7 +150,7 @@ type RecordBase
     /// Gets a list of this provided record properties.
     member _.GetProperties () = properties
 
-    /// Produces a dictionary containing all the properties of this provided record type. Its keys are the names of the
+    /// Produces a read-only dictionary containing all the properties of this provided record type. Its keys are the names of the
     /// properties, but the client sends the values of an input object under the names the schema declares.
     member x.ToDictionary () : IDictionary<string, obj> =
         let rec mapDictionaryValue (v : obj) =

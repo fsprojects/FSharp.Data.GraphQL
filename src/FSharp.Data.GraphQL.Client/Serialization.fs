@@ -6,6 +6,7 @@ namespace FSharp.Data.GraphQL.Client
 open System
 open System.Collections.Concurrent
 open System.Collections.Generic
+open System.Collections.ObjectModel
 open System.Diagnostics
 open System.Globalization
 open System.Reflection
@@ -19,11 +20,15 @@ open FSharp.Data.GraphQL.Client.ReflectionPatterns
 /// case-sensitive, and the name of a property starts with an upper case letter whatever the schema declares, so a name like
 /// <c>ID</c> cannot be rebuilt from it.
 /// </summary>
+/// <remarks>
+/// The dictionary is read-only. A name that a caller added, such as <c>name</c> next to the property <c>Name</c>, would be sent as
+/// the name of another value, and the names of the values of a record are not checked for that.
+/// </remarks>
 type internal DeclaredNameValues
     /// <param name="values">The values by the names of the properties.</param>
     /// <param name="schemaNames">The names of the properties in the schema, empty when they are unknown.</param>
     (values : struct (string * obj) seq, schemaNames : string[]) =
-    inherit Dictionary<string, obj> (schemaNames.Length, StringComparer.Ordinal)
+    inherit ReadOnlyDictionary<string, obj> (DeclaredNameValues.Collect (values, schemaNames.Length))
 
     // The property of a field has the name of the field with the first letter in upper case. The names are compared, as an input
     // object has few fields and a dictionary of them would be made for every object
@@ -32,9 +37,12 @@ type internal DeclaredNameValues
         && Char.ToUpperInvariant schemaName[0] = propertyName[0]
         && String.CompareOrdinal (schemaName, 1, propertyName, 1, schemaName.Length) = 0
 
-    do
+    // The base class only wraps a dictionary, which nothing can add to afterwards, so it is filled before it is passed
+    static member private Collect (values : struct (string * obj) seq, capacity : int) : Dictionary<string, obj> =
+        let dictionary = Dictionary<string, obj> (capacity, StringComparer.Ordinal)
         for struct (propertyName, value) in values do
-            base.Item propertyName <- value
+            dictionary[propertyName] <- value
+        dictionary
 
     /// Gets the name of a property in the schema. An unknown one most likely starts with a lower case letter, as names such as
     /// name and uRL do, and is the same otherwise.
