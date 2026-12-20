@@ -247,9 +247,19 @@ let ``Extensions of the error of a scalar must be kept next to those that tell t
 
 [<Fact>]
 let ``Result that fails without an error must fail the results that it is among`` () =
-    let results : Result<int, IGQLError list>[] = [| Ok 1; Error []; Ok 2 |]
+    let results : Result<int, IGQLError list> list = [ Ok 1; Error []; Ok 2 ]
 
     Assert.Equal (Error [], splitSeqErrorsList results)
+
+    // A lazy sequence of the results is split by a function of its own, which enumerates it once
+    let enumerations = ref 0
+    let lazyResults =
+        seq {
+            enumerations.Value <- enumerations.Value + 1
+            yield! results
+        }
+    Assert.Equal (Error [], splitSeqErrorsListOnce lazyResults)
+    Assert.Equal (1, enumerations.Value)
 
 [<Fact>]
 let ``Null must be rejected as a mandatory input object of a variable`` () =

@@ -541,7 +541,7 @@ let rec internal compileByType
                         | ValueNone -> Ok (wrapOptionalNone param.ParameterType typeof<obj>)
                     )
 
-                let! args = argResults |> splitSeqErrorsList
+                let! args = argResults |> splitSeqErrorsListOnce
 
                 let instance = ctor.Invoke args
                 do!
@@ -567,7 +567,7 @@ let rec internal compileByType
                                 | ValueNone -> Ok (wrapOptionalNone param.ParameterType typeof<obj>)
                             )
 
-                        let! args = argResults |> splitSeqErrorsList
+                        let! args = argResults |> splitSeqErrorsListOnce
 
                         let instance = ctor.Invoke args
                         do!
