@@ -396,13 +396,35 @@ let ``Masking keeps an error caused by a GraphQL-facing exception`` () =
     let actual = maskProblemDetails NullLogger.Instance expected
     Assert.Equal (expected, actual)
 
-[<Fact>]
-let ``Masking keeps an error caused by an aggregate only when every exception in it is GraphQL-facing`` () =
-    let ofAggregate (innerExceptions : exn list) =
-        let aggregate = AggregateException innerExceptions
-        GQLProblemDetails.Create (aggregate.Message, aggregate)
+/// An error reported by the message of its exception, as the default ParseError of a schema reports it
+let private reportedByExceptionMessage (ex : exn) = GQLProblemDetails.Create (ex.Message, ex)
 
-    let deliberate = ofAggregate [ GQLMessageException "Visible to client" ]
-    Assert.Equal (deliberate, maskProblemDetails NullLogger.Instance deliberate)
-    let mixed = ofAggregate [ GQLMessageException "Visible to client"; InvalidOperationException "sensitive backend failure" ]
-    Assert.Equal (UnexpectedErrorMessage, (maskProblemDetails NullLogger.Instance mixed).Message)
+[<Fact>]
+let ``Masking reports a GraphQL exception by the message it declares for clients`` () =
+    let original = reportedByExceptionMessage (DivergentGraphQLException ("Visible to client", "sensitive backend failure"))
+    let masked = maskProblemDetails NullLogger.Instance original
+    Assert.Equal ("Visible to client", masked.Message)
+
+[<Fact>]
+let ``Masking reports an aggregate by the messages of its exceptions only when every one of them is GraphQL-facing`` () =
+    let masked (innerExceptions : exn list) =
+        let original = reportedByExceptionMessage (AggregateException ("sensitive wrapper", innerExceptions))
+        (maskProblemDetails NullLogger.Instance original).Message
+
+    Assert.Equal ("Visible to client", masked [ GQLMessageException "Visible to client" ])
+    Assert.Equal (
+        "Visible to client; Visible too",
+        masked [
+            DivergentGraphQLException ("Visible to client", "sensitive backend failure")
+            AggregateException ("sensitive nested wrapper", GQLMessageException "Visible too", GQLMessageException "Visible to client")
+        ]
+    )
+    Assert.Equal (UnexpectedErrorMessage, masked [ GQLMessageException "Visible to client"; InvalidOperationException "sensitive backend failure" ])
+
+[<Fact>]
+let ``The declared message of a failed subscription source survives masking together with the exception that caused it`` () =
+    let failure = CausedGraphQLError ("Visible to client", InvalidOperationException "sensitive backend failure")
+    for reported in [| failure :> exn; AggregateException failure |] do
+        let errors = reported |> problemDetailsOfObservableError true |> maskErrors NullLogger.Instance
+        let error = Assert.Single errors
+        Assert.Equal ("Visible to client", error.Message)

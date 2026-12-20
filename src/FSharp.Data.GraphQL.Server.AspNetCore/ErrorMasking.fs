@@ -28,34 +28,32 @@ let private MaxLoggedPaths = 10
 /// exception.
 /// </summary>
 /// <remarks>
-/// An <see cref="IGQLError"/> declares its message for clients, which can differ from the message of the exception. The
-/// message of an aggregate embeds the messages of its inner exceptions, so it is meant for the client only when each of
-/// them is, as it is.
+/// An <see cref="IGQLError"/> declares its message for clients, which can differ from the message of the exception,
+/// whatever kind of exception implements it. The text of an aggregate is not declared for clients, and its message embeds
+/// the messages of its inner exceptions, so the client gets the messages the inner exceptions declare instead, provided
+/// that each of them declares one.
 /// </remarks>
 let rec private clientMessageOf (ex : exn) : string voption =
-    match ex with
+    match box ex with
+    | :? IGQLError as error -> ValueSome error.Message
+    | :? GraphQLException -> ValueSome ex.Message
     | :? AggregateException as aggregate ->
-        let innerExceptions = aggregate.Flatten().InnerExceptions
-        let isMeantForClient (inner : exn) =
-            match clientMessageOf inner with
-            | ValueSome message -> String.Equals (message, inner.Message, StringComparison.Ordinal)
-            | ValueNone -> false
-        if innerExceptions.Count > 0 && innerExceptions |> Seq.forall isMeantForClient then
-            ValueSome aggregate.Message
+        let innerMessages =
+            aggregate.Flatten().InnerExceptions
+            |> Seq.map clientMessageOf
+            |> Seq.toArray
+        if innerMessages.Length > 0 && innerMessages |> Array.forall _.IsValueSome then
+            ValueSome (String.Join ("; ", innerMessages |> Seq.map _.Value |> Seq.distinct))
         else
             ValueNone
-    | :? GraphQLException -> ValueSome ex.Message
-    | _ ->
-        match box ex with
-        | :? IGQLError as error -> ValueSome error.Message
-        | _ -> ValueNone
+    | _ -> ValueNone
 
 /// Whether the exception reports a GraphQL error on purpose, so that a message is meant for the client.
 let isGraphQLFacingException (ex : exn) = (clientMessageOf ex).IsSome
 
 /// <summary>
-/// Whether the error is reported by the message of its exception while the exception declares another one for clients,
-/// which is what the default <c>ParseError</c> of a schema does with an <see cref="IGQLError"/> exception.
+/// Whether the error is reported by the message of its exception while the client is to get another one, which is what the
+/// default <c>ParseError</c> of a schema does with an <see cref="IGQLError"/> exception and with an aggregate.
 /// </summary>
 let private isReportedByExceptionMessage (problem : GQLProblemDetails) (ex : exn) (clientMessage : string) =
     String.Equals (problem.Message, ex.Message, StringComparison.Ordinal)
@@ -126,8 +124,8 @@ type private MaskedExceptions
 /// <summary>
 /// The error as a client may see it: unchanged, unless an unexpected exception caused it. Such an error gets
 /// <see cref="UnexpectedErrorMessage"/>, keeps its path, its locations and its kind, and its exception is recorded for the
-/// log instead. An error of an <see cref="IGQLError"/> exception reported by the message of the exception gets the message
-/// the exception declares for clients, as when the exception fails the source of a subscription.
+/// log instead. An error reported by the message of an exception that declares another one for clients, such as an
+/// <see cref="IGQLError"/> exception, gets the declared message, as when the exception fails the source of a subscription.
 /// </summary>
 let private maskProblemDetailsInto (masked : MaskedExceptions) (problem : GQLProblemDetails) =
     match problem.Exception with

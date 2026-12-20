@@ -58,7 +58,8 @@ type GraphQLOptions<'Root> = {
     /// response or message are logged once at the error level, with their number, their first paths and the first
     /// exception, so that a client cannot multiply the entries of the log, and each one at the debug level. An error of
     /// an <see cref="IGQLError"/> exception that reports the message of the exception gets the message the exception
-    /// declares for clients instead.
+    /// declares for clients instead, and an error of an <see cref="AggregateException"/> gets the messages of the
+    /// exceptions in it without the text of the aggregate itself.
     /// </para>
     /// <para>
     /// Masking applies to HTTP responses and to the <c>next</c> and <c>error</c> messages of <c>graphql-transport-ws</c>,

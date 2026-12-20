@@ -51,6 +51,23 @@ type DivergentGraphQLError (clientMessage : string, detail : string) =
     interface IGQLError with
         member _.Message = clientMessage
 
+/// A GraphQLException that declares a message for clients, through IGQLError, other than its own message
+type DivergentGraphQLException (clientMessage : string, detail : string) =
+    inherit GraphQLException (detail)
+
+    interface IGQLError with
+        member _.Message = clientMessage
+
+/// An exception that declares a message for clients and carries the unexpected exception that caused it
+type CausedGraphQLError (clientMessage : string, cause : exn) =
+    inherit Exception (cause.Message, cause)
+
+    interface IGQLError with
+        member _.Message = clientMessage
+
+    interface IGQLExceptionError with
+        member _.Exception = cause
+
 module TestSchema =
 
     /// The message of the unexpected exception the unexpectedFailure field fails with, which must never reach a client while errors are masked

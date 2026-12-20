@@ -34,7 +34,10 @@ let private deduplicationKey (problem : GQLProblemDetails) =
 /// details do not carry it.
 /// </summary>
 let rec problemDetailsOfObservableError (maskUnexpectedErrors : bool) (ex : exn) =
-    match ex with
+    match box ex with
+    // The exception the error may carry is dropped: masking would take the error for one that exception caused, and replace
+    // the message declared for the client
+    | :? IGQLError as error -> [ { GQLProblemDetails.OfError error with Exception = ValueNone } ]
     | :? AggregateException as aggregate ->
         let problemDetails =
             aggregate.Flatten().InnerExceptions
@@ -45,8 +48,5 @@ let rec problemDetailsOfObservableError (maskUnexpectedErrors : bool) (ex : exn)
         match problemDetails with
         | [] -> [ GQLProblemDetails.Create UnexpectedObservableErrorMessage ]
         | _ -> problemDetails
-    | _ ->
-        match box ex with
-        | :? IGQLError as error -> [ GQLProblemDetails.OfError error ]
-        | _ when maskUnexpectedErrors && not (isGraphQLFacingException ex) -> [ GQLProblemDetails.Create UnexpectedObservableErrorMessage ]
-        | _ -> [ GQLProblemDetails.Create ex.Message ]
+    | _ when maskUnexpectedErrors && not (isGraphQLFacingException ex) -> [ GQLProblemDetails.Create UnexpectedObservableErrorMessage ]
+    | _ -> [ GQLProblemDetails.Create ex.Message ]
