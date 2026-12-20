@@ -8,6 +8,7 @@ open System.Threading.Channels
 open System.Threading.Tasks
 open Microsoft.Extensions.Logging
 
+open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Shared.WebSockets
 open FSharp.Data.GraphQL.Server.AspNetCore.ObservableErrorHandling
 
@@ -35,8 +36,11 @@ type internal SubscriptionHandle = {
 /// failure of the source is therefore still preceded by the initial payload.
 /// </para>
 /// <para>
-/// Cancellation ends the worker silently: nothing further is sent, the source is unsubscribed, and the end is reported. The connection's sender
-/// queue is never completed before every worker has ended, so a queued message is never lost.
+/// Every message waits for room in the connection's sender queue, so when the events come faster than the client reads, they wait in the channel. Once as
+/// many wait as may, the next one ends the subscription: the source is unsubscribed, and an error follows the events that wait.
+/// </para>
+/// <para>
+/// Cancellation ends the worker silently: nothing further is sent, the source is unsubscribed, and the end is reported.
 /// </para>
 /// </remarks>
 type internal SubscriptionWorker<'T>
@@ -44,7 +48,10 @@ type internal SubscriptionWorker<'T>
     /// <param name="generation">Distinguishes this subscription from an earlier or later one the client gave the same id.</param>
     /// <param name="source">The events of the subscription, as the executor produces them.</param>
     /// <param name="payloads">Translates the events into the payloads of the subscription's <c>next</c> messages.</param>
-    /// <param name="outbound">The connection's sender queue, where every message of the subscription is written.</param>
+    /// <param name="maxWaitingEvents">How many events of the source may wait to be sent; <see cref="ValueNone"/> for any number.</param>
+    /// <param name="prepareMessage">
+    /// Waits until there is room for a message in the connection's sender queue, and returns the function that queues it.
+    /// </param>
     /// <param name="inbox">The connection's control loop queue, where the end of the subscription is reported.</param>
     /// <param name="logger">The logger of the connection.</param>
     (
@@ -52,72 +59,101 @@ type internal SubscriptionWorker<'T>
         generation : int,
         source : IObservable<'T>,
         payloads : ISubscriptionPayloads<'T>,
-        outbound : ChannelWriter<OutboundMessage>,
+        maxWaitingEvents : int voption,
+        prepareMessage : CancellationToken -> ServerMessage -> Task<unit -> unit>,
         inbox : ChannelWriter<ConnectionEvent>,
         logger : ILogger
     ) =
 
     /// Runs the subscription until its source completes or fails, or the token is cancelled.
     member _.RunAsync (cancellationToken : CancellationToken) : Task = backgroundTask {
+        // Completed when the source completes, with its failure when it fails
         let events =
-            Channel.CreateUnbounded<SubscriptionEvent<'T>>(
-                UnboundedChannelOptions (SingleReader = true, SingleWriter = false, AllowSynchronousContinuations = false)
-            )
-        let post (event : SubscriptionEvent<'T>) = events.Writer.TryWrite event |> ignore
-        let observer =
-            new AnonymousObserver<'T> (
-                onNext = (fun item -> post (Item item)),
-                onError = (fun ex -> post (Faulted ex)),
-                onCompleted = (fun () -> post Completed)
-            )
-        let sendMessage (message : ServerMessage) = outbound.TryWrite (Send message) |> ignore
-        let sendPayload (payload : SubscriptionExecutionResult) = sendMessage (Next (id, payload))
-        let mutable initialSent = false
-        let mutable finished = false
-        let sendInitialOnce () =
-            if not initialSent then
-                initialSent <- true
-                payloads.Initial () |> ValueOption.iter sendPayload
-        let handle event =
-            match event with
-            | Item item when not initialSent && payloads.TryAbsorbBeforeInitial item -> ()
-            | Item item ->
-                sendInitialOnce ()
-                payloads.Translate item |> ValueOption.iter sendPayload
-            | Completed ->
-                sendInitialOnce ()
-                payloads.Final () |> ValueOption.iter sendPayload
-                sendMessage (Complete id)
-                finished <- true
-            | Faulted ex ->
-                sendInitialOnce ()
-                logger.LogError (ex, "Error on subscription with Id = '{id}'", id)
-                sendMessage (ServerError (id, problemDetailsOfObservableError ex))
-                finished <- true
+            match maxWaitingEvents with
+            | ValueSome capacity ->
+                Channel.CreateBounded<'T>(
+                    BoundedChannelOptions (
+                        capacity,
+                        FullMode = BoundedChannelFullMode.Wait,
+                        SingleReader = true,
+                        SingleWriter = false,
+                        AllowSynchronousContinuations = false
+                    )
+                )
+            | ValueNone ->
+                Channel.CreateUnbounded<'T>(
+                    UnboundedChannelOptions (SingleReader = true, SingleWriter = false, AllowSynchronousContinuations = false)
+                )
         use subscription = new SingleAssignmentDisposable ()
-        try
-            try
-                // Whatever the source produces synchronously while subscribing lands in the queue before the loop starts
-                subscription.Disposable <- source.Subscribe observer
-                while not finished do
-                    match events.Reader.TryRead () with
-                    | true, event -> handle event
-                    | false, _ ->
-                        sendInitialOnce ()
-                        let! _ = events.Reader.WaitToReadAsync cancellationToken
-                        ()
-            with
-            | :? OperationCanceledException when cancellationToken.IsCancellationRequested -> ()
-            | ex ->
-                // Subscribing threw, or a translation did: reported as the subscription's terminal error
-                logger.LogError (ex, "Error on subscription with Id = '{id}'", id)
-                sendMessage (ServerError (id, problemDetailsOfObservableError ex))
-        finally
-            // Unsubscribed before the end is reported, so the id is freed only once the source has stopped
+        let unsubscribe () =
             try
                 subscription.Dispose ()
             with ex ->
                 logger.LogError (ex, "Disposing the source of subscription with Id = '{id}' failed", id)
+        let observer =
+            new AnonymousObserver<'T> (
+                onNext =
+                    (fun item ->
+                        if not (events.Writer.TryWrite item) then
+                            let error = GQLMessageException "The subscription ended because too many of its events were waiting to be sent"
+                            events.Writer.TryComplete error |> ignore
+                            unsubscribe ()
+                    ),
+                onError = (fun ex -> events.Writer.TryComplete ex |> ignore),
+                onCompleted = (fun () -> events.Writer.TryComplete () |> ignore)
+            )
+        let sendPayload (payload : SubscriptionExecutionResult voption) : Task = task {
+            match payload with
+            | ValueSome payload ->
+                let! queueMessage = prepareMessage cancellationToken (Next (id, payload))
+                queueMessage ()
+            | ValueNone -> ()
+        }
+        let mutable initialSent = false
+        let sendInitialOnce () : Task = task {
+            if not initialSent then
+                initialSent <- true
+                do! payloads.Initial () |> sendPayload
+        }
+        // Sends every message of the subscription but the last one, which it returns
+        let deliver () : Task<ServerMessage> = task {
+            try
+                // Whatever the source produces synchronously while subscribing lands in the queue before the loop starts
+                subscription.Disposable <- source.Subscribe observer
+                let mutable more = true
+                while more do
+                    cancellationToken.ThrowIfCancellationRequested ()
+                    match events.Reader.TryRead () with
+                    | true, item when not initialSent && payloads.TryAbsorbBeforeInitial item -> ()
+                    | true, item ->
+                        do! sendInitialOnce ()
+                        do! payloads.Translate item |> sendPayload
+                    | false, _ ->
+                        do! sendInitialOnce ()
+                        // Throws the failure of the source, once every event before it was sent
+                        let! available = events.Reader.WaitToReadAsync cancellationToken
+                        more <- available
+                do! payloads.Final () |> sendPayload
+                return Complete id
+            with ex when not cancellationToken.IsCancellationRequested ->
+                // The source failed, subscribing to it threw, or a translation did: reported as the subscription's terminal error
+                logger.LogError (ex, "Error on subscription with Id = '{id}'", id)
+                return ServerError (id, problemDetailsOfObservableError ex)
+        }
+        let mutable queueLastMessage = ignore
+        try
+            try
+                let! lastMessage = deliver ()
+                let! queueMessage = prepareMessage cancellationToken lastMessage
+                queueLastMessage <- queueMessage
+            with
+            | :? OperationCanceledException when cancellationToken.IsCancellationRequested -> ()
+            | ex -> logger.LogError (ex, "Ending subscription with Id = '{id}' failed", id)
+        finally
+            // Unsubscribed before the end is reported, so the id is freed only once the source has stopped, and reported before
+            // the last message is queued, so the client can use the id again as soon as it receives that message
+            unsubscribe ()
             inbox.TryWrite (SubscriptionEnded (id, generation))
             |> ignore
+            queueLastMessage ()
     }

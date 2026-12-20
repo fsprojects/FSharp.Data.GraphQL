@@ -19,8 +19,8 @@ open FSharp.Data.GraphQL.Server.AspNetCore
 open FSharp.Data.GraphQL.Shared.WebSockets
 
 // Drives GraphQLWebSocketConnection over a fake socket: the protocol handshake, close codes, queries, request
-// errors, subscriptions, client-side completion, incremental delivery, the message size limit and the bounded
-// inbox, without a hosted server.
+// errors, subscriptions, client-side completion, incremental delivery, the message size limit, the bounded inbox
+// and the bounded sender queue, without a hosted server.
 
 let private timeout = TimeSpan.FromSeconds 10.0
 
@@ -36,16 +36,25 @@ type private FakeWebSocket () =
     let sent = Channel.CreateUnbounded<string> ()
     let mutable state = WebSocketState.Open
     let mutable serverCloseStatus = ValueNone
+    let mutable serverCloseReason : string | null = null
     let mutable remainder = ReadOnlyMemory<byte>.Empty
     // Written by the server's reader, read by the test
     let mutable deliveredBytes = 0L
     let mutable deliveredMessages = 0
-    let mutable blockSends = false
+    // Set while the client does not read: the sends wait for it
+    let mutable sendGate : TaskCompletionSource voption = ValueNone
+    let mutable waitingSends = 0
 
     member _.EnqueueText (json : string) = incoming.Writer.TryWrite (ValueSome (Encoding.UTF8.GetBytes json)) |> ignore
-    /// Makes every later send wait until it is cancelled, as for a client that does not read; a cancelled send aborts the
-    /// socket, as a managed one does
-    member _.BlockSends () = blockSends <- true
+    /// Makes every later send wait, as for a client that does not read, until the client reads again or the send is cancelled
+    member _.BlockSends () = sendGate <- ValueSome (TaskCompletionSource TaskCreationOptions.RunContinuationsAsynchronously)
+    /// Lets the waiting send and every later one through, as for a client that reads again
+    member _.ResumeSends () =
+        let gate = sendGate
+        sendGate <- ValueNone
+        gate |> ValueOption.iter _.SetResult()
+    /// Whether a send waits for the client to read
+    member _.HasWaitingSend = Volatile.Read &waitingSends > 0
     member _.EnqueueClose () = incoming.Writer.TryWrite ValueNone |> ignore
     member _.Sent = sent.Reader
     member _.ServerCloseStatus : WebSocketCloseStatus voption = serverCloseStatus
@@ -55,7 +64,7 @@ type private FakeWebSocket () =
     member _.DeliveredMessages = Volatile.Read &deliveredMessages
 
     override _.CloseStatus = serverCloseStatus |> ValueOption.toNullable
-    override _.CloseStatusDescription = null
+    override _.CloseStatusDescription = serverCloseReason
     override _.State = state
     override _.SubProtocol = GraphQLTransportWS.SubProtocol
 
@@ -63,8 +72,12 @@ type private FakeWebSocket () =
         state <- WebSocketState.Aborted
         incoming.Writer.TryComplete () |> ignore
 
-    override _.CloseAsync (status, _, _) =
+    override _.CloseAsync (status, reason, _) =
+        // A managed socket sends nothing at all when the reason does not fit into a close frame
+        if Encoding.UTF8.GetByteCount (nonNull reason) > 123 then
+            raise (ArgumentException ("The reason is too long for a close frame", nameof reason))
         serverCloseStatus <- ValueSome status
+        serverCloseReason <- reason
         match state with
         | WebSocketState.CloseReceived -> state <- WebSocketState.Closed
         | _ ->
@@ -102,19 +115,20 @@ type private FakeWebSocket () =
             | ValueSome bytes -> return deliver (ReadOnlyMemory bytes)
     }
 
-    override this.SendAsync (buffer : ArraySegment<byte>, _ : WebSocketMessageType, _ : bool, cancellationToken : CancellationToken) : Task =
-        if blockSends then
-            task {
-                let cancelled = TaskCompletionSource TaskCreationOptions.RunContinuationsAsynchronously
-                use _ = cancellationToken.Register (fun () -> cancelled.TrySetResult () |> ignore)
-                do! cancelled.Task
-                this.Abort ()
-                cancellationToken.ThrowIfCancellationRequested ()
-            }
-            :> Task
-        else
-            sent.Writer.TryWrite (Encoding.UTF8.GetString (buffer.Array, buffer.Offset, buffer.Count)) |> ignore
-            Task.CompletedTask
+    // Leaves the socket open when the send is cancelled: a managed socket aborts itself only if its own callback on the token
+    // runs before the send ends, and never when the token was cancelled before the send started
+    override _.SendAsync (buffer : ArraySegment<byte>, _ : WebSocketMessageType, _ : bool, cancellationToken : CancellationToken) : Task = task {
+        cancellationToken.ThrowIfCancellationRequested ()
+        match sendGate with
+        | ValueSome gate ->
+            Interlocked.Increment &waitingSends |> ignore
+            try
+                do! gate.Task.WaitAsync cancellationToken
+            finally
+                Interlocked.Decrement &waitingSends |> ignore
+        | ValueNone -> ()
+        sent.Writer.TryWrite (Encoding.UTF8.GetString (buffer.Array, buffer.Offset, buffer.Count)) |> ignore
+    }
 
 type private Session = {
     Socket : FakeWebSocket
@@ -123,18 +137,39 @@ type private Session = {
     Scope : IDisposable
 }
 
-let private startConnectionWith (executor : Executor<Root>) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
+/// The services of an application that executes requests with the given executor
+let private buildServices (executor : Executor<Root>) =
     let services = ServiceCollection ()
     services.AddLogging () |> ignore
     services.AddGraphQL<Root> (executor, (fun _ -> { RequestId = "test" })) |> ignore
-    let scope = services.BuildServiceProvider().CreateScope()
+    services.BuildServiceProvider ()
+
+let private startEndingConnectionWith
+    (connectionToken : CancellationToken)
+    (gracefulCloseTimeout : TimeSpan)
+    (executor : Executor<Root>)
+    (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>)
+    =
+    let scope = (buildServices executor).CreateScope()
     let serviceProvider = scope.ServiceProvider
     let httpContext = DefaultHttpContext (RequestServices = serviceProvider)
     serviceProvider.GetRequiredService<IHttpContextAccessor>().HttpContext <- httpContext
     let options = serviceProvider.GetRequiredService<IOptions<GraphQLOptions<Root>>>().Value |> configure
     let socket = new FakeWebSocket ()
-    let connection = GraphQLWebSocketConnection<Root> (httpContext, socket, options, serviceProvider, NullLogger.Instance, CancellationToken.None)
+    let connection =
+        GraphQLWebSocketConnection<Root> (
+            httpContext,
+            socket,
+            options,
+            serviceProvider,
+            NullLogger.Instance,
+            gracefulCloseTimeout,
+            connectionToken
+        )
     { Socket = socket; Options = options; Run = connection.RunAsync (); Scope = scope }
+
+let private startConnectionWith (executor : Executor<Root>) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
+    startEndingConnectionWith CancellationToken.None WebSocketConnectionLimits.GracefulCloseTimeout executor configure
 
 let private startConnection (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) = startConnectionWith TestSchema.executor configure
 
@@ -556,46 +591,360 @@ let ``The ids of subscriptions that ended while the inbox was full are free agai
     session.Socket.ServerCloseStatus |> equals (ValueSome WebSocketCloseStatus.NormalClosure)
 }
 
+/// A ping whose pong, of about the given size, carries its number
+let private numberedPing (number : int) (size : int) = $$$"""{"type":"ping","payload":{"number":{{{number}}},"pad":"{{{String ('x', size)}}}"}}"""
+
+let private numberOf (pong : JsonDocument) = (payloadOf pong).GetProperty("number").GetInt32 ()
+
+/// A ping handler that counts the pings it is called for
+let private countingPingHandler () =
+    let pings = ref 0
+    let handler : PingHandler = fun _ payload ->
+        Interlocked.Increment pings |> ignore
+        Task.FromResult payload
+    struct (pings, handler)
+
+/// The size of a pong of which the sender queue holds three, so that the control loop waits with the fourth one
+let private largePongSize = WebSocketConnectionLimits.OutgoingQueueByteLimit / 4
+
 [<Fact>]
-let ``A client that does not read what the server sends has its connection aborted`` () : Task = task {
+let ``The server handles no more messages while its client does not read, and answers all of them once it does`` () : Task = task {
+    let struct (pings, handler) = countingPingHandler ()
+    let session = startConnection (withPingHandler handler)
+    use _ = session.Scope
+    do! initialize session
+
+    session.Socket.BlockSends ()
+    let capacity = WebSocketConnectionLimits.IncomingMessageQueueCapacity
+    let sent = capacity * 2
+    for number in 1..sent do
+        session.Socket.EnqueueText (numberedPing number largePongSize)
+    // connection_init, the pings whose pongs the sender queue holds, the one the control loop waits with, the pings filling the
+    // inbox, and the one the reader waits to queue
+    let handled = 3 + 1
+    let readerWaiting = 1 + handled + capacity + 1
+    do!
+        (fun () -> session.Socket.DeliveredMessages >= readerWaiting)
+        |> waitUntil (fun () -> $"The server read only %d{session.Socket.DeliveredMessages} messages, fewer than the %d{readerWaiting} it can hold")
+    // Whatever more the server would handle or read, it does in this time: every ping is already in the socket
+    do! Task.Delay 200
+    Assert.Equal (handled, pings.Value)
+    Assert.Equal (readerWaiting, session.Socket.DeliveredMessages)
+    Assert.Equal (WebSocketState.Open, session.Socket.State)
+
+    session.Socket.ResumeSends ()
+    let answered = ResizeArray<int> ()
+    for _ in 1..sent do
+        use! pong = receive session
+        answered.Add (numberOf pong)
+    Assert.Equal<int> ([| 1..sent |], answered)
+    do! closeFromClient session
+    Assert.Equal (ValueSome WebSocketCloseStatus.NormalClosure, session.Socket.ServerCloseStatus)
+}
+
+/// A schema whose fields make a result over the limit of what may wait for a client: one of them alone, the other as a list
+module private LargeResultSchema =
+
+    open FSharp.Data.GraphQL
+    open FSharp.Data.GraphQL.Types
+
+    let Large = String ('x', WebSocketConnectionLimits.OutgoingQueueByteLimit + 1024)
+    let Parts = [ for _ in 1..8 -> String ('x', WebSocketConnectionLimits.OutgoingQueueByteLimit / 2) ]
+
+    let Query =
+        Define.Object<Root> (
+            name = "Query",
+            fields = [
+                Define.Field ("large", StringType, (fun _ (_ : Root) -> Large))
+                Define.Field ("parts", ListOf StringType, (fun _ (_ : Root) -> Parts))
+            ]
+        )
+
+    let executor = Executor (Schema (Query) :> ISchema<Root>, [])
+
+[<Fact>]
+let ``A result over the limit of what may wait reaches a client that reads, together with the messages around it`` () : Task = task {
+    let session = startConnectionWith LargeResultSchema.executor id
+    use _ = session.Scope
+    do! initialize session
+
+    // The client takes a while to read, so that a pong waits when the result comes
+    session.Socket.BlockSends ()
+    session.Socket.EnqueueText """{"type":"ping"}"""
+    subscribe session "large" "{ large }"
+    session.Socket.EnqueueText """{"type":"ping"}"""
+    do! (fun () -> session.Socket.HasWaitingSend) |> waitUntil (fun () -> "The server did not send the pong")
+
+    // Then it reads everything
+    session.Socket.ResumeSends ()
+    use! pong = receive session
+    use! next = receive session
+    use! complete = receive session
+    use! secondPong = receive session
+    Assert.Equal<string> ([| "pong"; "next"; "complete"; "pong" |], [| pong; next; complete; secondPong |] |> Seq.map typeOf)
+    let data = (payloadOf next).GetProperty "data"
+    Assert.Equal (LargeResultSchema.Large.Length, data.GetProperty("large").GetString().Length)
+
+    do! closeFromClient session
+    Assert.Equal (ValueSome WebSocketCloseStatus.NormalClosure, session.Socket.ServerCloseStatus)
+}
+
+[<Fact>]
+let ``A streamed result over the limit of what may wait reaches a client that reads as a whole`` () : Task = task {
+    let session = startConnectionWith LargeResultSchema.executor id
+    use _ = session.Scope
+    do! initialize session
+
+    session.Socket.BlockSends ()
+    subscribe session "parts" "{ parts @stream }"
+    do! (fun () -> session.Socket.HasWaitingSend) |> waitUntil (fun () -> "The server did not send the initial payload")
+    // The items are resolved in this time, and there is no room for all of them
+    do! Task.Delay 200
+
+    session.Socket.ResumeSends ()
+    let! messages = receiveUntilTerminal session "parts"
+    let streamed =
+        messages
+        |> Seq.filter (fun message -> typeOf message = "next")
+        |> Seq.map payloadOf
+        |> Seq.filter (hasProperty "incremental")
+        |> Seq.collect (fun payload -> payload.GetProperty("incremental").EnumerateArray ())
+        |> Seq.collect (fun entry -> entry.GetProperty("items").EnumerateArray ())
+        |> Seq.map (fun item -> item.GetString().Length)
+    Assert.Equal<int> (LargeResultSchema.Parts |> Seq.map _.Length, streamed)
+    Assert.Equal ("complete", messages |> List.last |> typeOf)
+    do! closeFromClient session
+}
+
+[<Fact>]
+let ``A connection that ends while its client does not read is aborted once the time for a graceful close has passed`` () : Task = task {
+    use lifetime = new CancellationTokenSource ()
+    let session = startEndingConnectionWith lifetime.Token (TimeSpan.FromMilliseconds 100.0) TestSchema.executor id
+    use _ = session.Scope
+    do! initialize session
+
+    session.Socket.BlockSends ()
+    session.Socket.EnqueueText """{"type":"ping"}"""
+    do! (fun () -> session.Socket.HasWaitingSend) |> waitUntil (fun () -> "The server did not send the pong")
+
+    lifetime.Cancel ()
+    do! session.Run.WaitAsync timeout
+    Assert.Equal (WebSocketState.Aborted, session.Socket.State)
+}
+
+[<Fact>]
+let ``A connection that ends while its client still reads sends what waits and closes gracefully`` () : Task = task {
+    use lifetime = new CancellationTokenSource ()
+    let session = startEndingConnectionWith lifetime.Token timeout TestSchema.executor id
+    use _ = session.Scope
+    do! initialize session
+
+    session.Socket.BlockSends ()
+    session.Socket.EnqueueText """{"type":"ping"}"""
+    do! (fun () -> session.Socket.HasWaitingSend) |> waitUntil (fun () -> "The server did not send the pong")
+
+    lifetime.Cancel ()
+    session.Socket.ResumeSends ()
+    use! pong = receive session
+    Assert.Equal ("pong", typeOf pong)
+    do! session.Run.WaitAsync timeout
+    Assert.Equal (ValueSome WebSocketCloseStatus.NormalClosure, session.Socket.ServerCloseStatus)
+    Assert.Equal (WebSocketState.Closed, session.Socket.State)
+}
+
+[<Fact>]
+let ``The message handled when the connection ends is still answered before the close`` () : Task = task {
+    use lifetime = new CancellationTokenSource ()
+    let handling = TaskCompletionSource TaskCreationOptions.RunContinuationsAsynchronously
+    let struct (gate, answerOnceOpen) = gatedPingHandler ()
+    let handler : PingHandler = fun services payload ->
+        handling.SetResult ()
+        answerOnceOpen services payload
+    let session = startEndingConnectionWith lifetime.Token timeout TestSchema.executor (withPingHandler handler)
+    use _ = session.Scope
+    do! initialize session
+    session.Socket.EnqueueText """{"type":"ping"}"""
+    do! handling.Task.WaitAsync timeout
+
+    lifetime.Cancel ()
+    gate.SetResult ()
+    use! pong = receive session
+    Assert.Equal ("pong", typeOf pong)
+    do! session.Run.WaitAsync timeout
+    Assert.Equal (ValueSome WebSocketCloseStatus.NormalClosure, session.Socket.ServerCloseStatus)
+}
+
+[<Fact>]
+let ``A connection that ends while the server waits for its client to read is aborted once the time for a graceful close has passed`` () : Task = task {
+    use lifetime = new CancellationTokenSource ()
+    let struct (pings, handler) = countingPingHandler ()
+    let session = startEndingConnectionWith lifetime.Token (TimeSpan.FromMilliseconds 100.0) TestSchema.executor (withPingHandler handler)
+    use _ = session.Scope
+    do! initialize session
+
+    session.Socket.BlockSends ()
+    for number in 1..8 do
+        session.Socket.EnqueueText (numberedPing number largePongSize)
+    do! (fun () -> pings.Value = 4) |> waitUntil (fun () -> "The server did not handle the pings whose pongs may wait")
+
+    lifetime.Cancel ()
+    do! session.Run.WaitAsync timeout
+    Assert.Equal (WebSocketState.Aborted, session.Socket.State)
+    Assert.Equal (4, pings.Value)
+}
+
+[<Fact>]
+let ``What a client sent before it left without reading is still handled`` () : Task = task {
+    let struct (pings, handler) = countingPingHandler ()
+    let session =
+        startEndingConnectionWith CancellationToken.None (TimeSpan.FromMilliseconds 100.0) TestSchema.executor (withPingHandler handler)
+    use _ = session.Scope
+    do! initialize session
+
+    session.Socket.BlockSends ()
+    for number in 1..8 do
+        session.Socket.EnqueueText (numberedPing number largePongSize)
+    do! (fun () -> session.Socket.HasWaitingSend) |> waitUntil (fun () -> "The server did not send the first pong")
+    session.Socket.EnqueueClose ()
+
+    // The control loop waits with the fourth pong until the socket is aborted, and goes on with the rest
+    do! session.Run.WaitAsync timeout
+    Assert.Equal (WebSocketState.Aborted, session.Socket.State)
+    Assert.Equal (8, pings.Value)
+}
+
+[<Fact>]
+let ``A client that stops reading and then sends an invalid message has its connection aborted`` () : Task = task {
+    let session = startEndingConnectionWith CancellationToken.None (TimeSpan.FromMilliseconds 100.0) TestSchema.executor id
+    use _ = session.Scope
+    do! initialize session
+
+    session.Socket.BlockSends ()
+    session.Socket.EnqueueText """{"type":"ping"}"""
+    session.Socket.EnqueueText """{"type":"unknown"}"""
+
+    do! session.Run.WaitAsync timeout
+    Assert.Equal (WebSocketState.Aborted, session.Socket.State)
+}
+
+[<Fact>]
+let ``A connection that ends before connection_init is closed with 1000`` () : Task = task {
+    use lifetime = new CancellationTokenSource ()
+    let session =
+        startEndingConnectionWith lifetime.Token WebSocketConnectionLimits.GracefulCloseTimeout TestSchema.executor (fun options -> {
+            options with
+                WebsocketOptions = { options.WebsocketOptions with ConnectionInitTimeout = Timeout.InfiniteTimeSpan }
+        })
+    use _ = session.Scope
+
+    lifetime.Cancel ()
+    do! session.Run.WaitAsync timeout
+    Assert.Equal (ValueSome WebSocketCloseStatus.NormalClosure, session.Socket.ServerCloseStatus)
+}
+
+[<Fact>]
+let ``A close reason that does not fit into a close frame is cut between two characters`` () : Task = task {
     let session = start ()
     use _ = session.Scope
     do! initialize session
-    session.Socket.BlockSends ()
-    // Every ping is answered with a pong carrying its payload, so 20 pings of 1 MiB would make more than the limit wait
-    for _ in 1..20 do
-        session.Socket.EnqueueText (paddedMessage "ping" (1024 * 1024))
+    // Of the 123 bytes a reason can have, the start of this one leaves 102 for the id, whose characters take four each
+    let emoji = "\U0001F600"
+    let longId = String.replicate 100 emoji
+    subscribe session longId """subscription { watchMoon(id: "1") { id isMoon } }"""
+    subscribe session longId """subscription { watchMoon(id: "2") { id isMoon } }"""
+
     do! session.Run.WaitAsync timeout
-    session.Socket.State |> equals WebSocketState.Aborted
+    Assert.Equal (ValueSome (enum<WebSocketCloseStatus> CustomWebSocketStatus.SubscriberAlreadyExists), session.Socket.ServerCloseStatus)
+    Assert.Equal ("Subscriber for Id = '" + String.replicate 25 emoji, session.Socket.CloseStatusDescription)
 }
 
-/// The options the application of these tests runs with
-let private defaultOptions () =
-    let services = ServiceCollection ()
-    services.AddLogging () |> ignore
-    services.AddGraphQL<Root> (TestSchema.executor, (fun _ -> { RequestId = "test" })) |> ignore
-    let provider = services.BuildServiceProvider ()
-    struct (provider, provider.GetRequiredService<IOptions<GraphQLOptions<Root>>>().Value)
+/// A queue with room for the given number of small messages
+let private senderQueueFor (messages : int) = SenderQueue (serializerOptions, messages * 1024, NullLogger.Instance)
+
+/// Queues the message as the producers of a connection do
+let private enqueue (queue : SenderQueue) (cancellationToken : CancellationToken) (message : ServerMessage) : Task = task {
+    let! queueMessage = queue.PrepareAsync cancellationToken message
+    queueMessage ()
+}
+
+/// Takes the next message from the queue, and frees its room as the sender loop does once it sent the message
+let private takeSent (queue : SenderQueue) =
+    match queue.Reader.TryRead () with
+    | true, Send (_, room) -> room.Dispose ()
+    | _ -> fail "Expected a message to be queued for the sender"
+
+let private smallMessage = ServerPong ValueNone
 
 [<Fact>]
-let ``The sender queue accepts a message over its limit only while nothing else waits`` () =
-    let struct (provider, options) = defaultOptions ()
-    use _ = provider
-    let overflows = ref 0
-    // The JSON of a pong is longer than the limit of 10 bytes
-    let queue = SenderQueue (options.SerializerOptions, 10L, (fun () -> overflows.Value <- overflows.Value + 1), NullLogger.Instance)
-    Assert.True (queue.TryWrite (Send (ServerPong ValueNone)), "Expected a message to be accepted while nothing else waits")
-    Assert.False (queue.TryWrite (Send (ServerPong ValueNone)), "Expected a message to be refused while another one waits over the limit")
-    overflows.Value |> equals 1
-    match queue.Reader.TryRead () with
-    | true, QueuedSend json -> queue.Release json
-    | _ -> fail "Expected the accepted message to be queued for the sender"
-    Assert.True (queue.TryWrite (Send (ServerPong ValueNone)), "Expected a message to be accepted once the sender took the waiting one")
+let ``A message waits while the sender queue has no room for it`` () : Task = task {
+    let queue = senderQueueFor 2
+    // Each takes a whole KiB, although it has only 15 bytes
+    do! enqueue queue CancellationToken.None smallMessage
+    do! queue.WaitForRoomAsync CancellationToken.None
+    do! enqueue queue CancellationToken.None smallMessage
+
+    let anyRoom = queue.WaitForRoomAsync CancellationToken.None
+    let waiting = enqueue queue CancellationToken.None smallMessage
+    Assert.False (anyRoom.IsCompleted, "Expected no room to be left")
+    Assert.False (waiting.IsCompleted, "Expected the third message to wait")
+
+    takeSent queue
+    do! anyRoom.WaitAsync timeout
+    do! waiting.WaitAsync timeout
+}
+
+[<Fact>]
+let ``A message over the limit of the sender queue waits until no other message does, and the ones after it wait until it is sent`` () : Task = task {
+    let queue = senderQueueFor 2
+    do! enqueue queue CancellationToken.None smallMessage
+    let large = enqueue queue CancellationToken.None (Complete (String ('i', 10 * 1024)))
+    let small = enqueue queue CancellationToken.None smallMessage
+    Assert.False (large.IsCompleted, "Expected the large message to wait for the one before it")
+    Assert.False (small.IsCompleted, "Expected the small message to wait behind the large one")
+
+    takeSent queue
+    do! large.WaitAsync timeout
+    Assert.False (small.IsCompleted, "Expected the small message to wait until the large one is sent")
+
+    takeSent queue
+    do! small.WaitAsync timeout
+}
+
+[<Fact>]
+let ``A message whose wait for room is cancelled is not queued and takes no room`` () : Task = task {
+    let queue = senderQueueFor 1
+    use cancellation = new CancellationTokenSource ()
+    do! enqueue queue CancellationToken.None smallMessage
+    let cancelled = enqueue queue cancellation.Token smallMessage
+    let waiting = enqueue queue CancellationToken.None smallMessage
+
+    cancellation.Cancel ()
+    let! _ = Assert.ThrowsAnyAsync<OperationCanceledException> (fun () -> cancelled)
+    takeSent queue
+    do! waiting.WaitAsync timeout
+    takeSent queue
+    Assert.False (queue.Reader.TryRead () |> fst, "Expected the cancelled message not to be queued")
+}
+
+[<Fact>]
+let ``A send that fails because it was cancelled before it started aborts the socket`` () : Task = task {
+    let socket = new FakeWebSocket ()
+    let queue = senderQueueFor 1
+    let sender = WebSocketMessageSender (socket, timeout, NullLogger.Instance)
+    do! enqueue queue CancellationToken.None smallMessage
+    queue.Complete ()
+
+    do! sender.RunAsync (queue.Reader, CancellationToken true)
+
+    // A socket left open would keep the pending receive of its connection, and so the connection, alive
+    Assert.Equal (WebSocketState.Aborted, socket.State)
+    do! (queue.WaitForRoomAsync CancellationToken.None).WaitAsync timeout
+}
 
 [<Fact>]
 let ``A maximum message size that is not positive fails when the middleware is created`` () =
-    let struct (provider, options) = defaultOptions ()
-    use _ = provider
+    use provider = buildServices TestSchema.executor
+    let options = provider.GetRequiredService<IOptions<GraphQLOptions<Root>>>().Value
     let invalid = Options.Create { options with WebsocketOptions = { options.WebsocketOptions with MaxReceiveMessageSize = 0 } }
     let lifetime =
         { new IHostApplicationLifetime with

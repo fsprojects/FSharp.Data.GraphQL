@@ -7,8 +7,10 @@ open System.Linq
 open System.Net.WebSockets
 open System.Text
 open System.Text.Json
+open System.Text.Unicode
 open System.Threading
 open System.Threading.Channels
+open System.Threading.RateLimiting
 open System.Threading.Tasks
 open Microsoft.Extensions.Logging
 
@@ -140,73 +142,74 @@ type internal WebSocketMessageReader
     }
 
 /// <summary>
-/// The queue of the sender loop of a connection: every message is serialized when it is queued, so that what waits for the client is counted
-/// in bytes, and a message that would make more than the limit wait is refused.
+/// The queue of the sender loop of a connection. A message waits for room before it is queued, so that what waits for a client that reads slowly, or
+/// not at all, is limited and yet nothing is dropped: whoever produces the messages waits instead.
 /// </summary>
 /// <remarks>
 /// <para>
-/// A client that does not read what the server sends would otherwise make the connection hold every message for it, such as the pong of every
-/// ping it keeps sending. The producers of a connection never wait for room, so a refused message means that the client does not keep up: the
-/// queue reports it, and the connection aborts the socket.
+/// A message takes its size in whole KiB, and one more, from when it is queued until it is sent or dropped, since a small message takes more memory than
+/// its few bytes. Room is given in the order it was asked for.
 /// </para>
 /// <para>
-/// A message is accepted whatever its size while nothing else waits, so that a result larger than the limit still reaches a client that reads.
+/// A message over the limit takes all the room there is: it waits until no other message does, and the ones after it wait until it is sent. The queue
+/// therefore never holds more than the limit or one such message. Besides that, every producer holds the one message it waits with.
 /// </para>
 /// </remarks>
 [<Sealed>]
 type internal SenderQueue
     /// <param name="serializerOptions">The options server messages are serialized with.</param>
-    /// <param name="byteLimit">The most bytes that may wait for the client.</param>
-    /// <param name="onOverflow">Called, possibly more than once, when a message is refused because too much waits for the client.</param>
+    /// <param name="byteLimit">How many bytes of messages may wait for the client, at least 1024.</param>
     /// <param name="logger">The logger of the connection.</param>
-    (serializerOptions : JsonSerializerOptions, byteLimit : int64, onOverflow : unit -> unit, logger : ILogger) =
-    inherit ChannelWriter<OutboundMessage> ()
+    (serializerOptions : JsonSerializerOptions, byteLimit : int, logger : ILogger) =
 
+    static let bytesPerPermit = 1024
+
+    let permitLimit = byteLimit / bytesPerPermit
+    let room =
+        new ConcurrencyLimiter (
+            ConcurrencyLimiterOptions (
+                PermitLimit = permitLimit,
+                // No producer is ever refused, and each waits for one message at a time
+                QueueLimit = Int32.MaxValue,
+                QueueProcessingOrder = QueueProcessingOrder.OldestFirst
+            )
+        )
     let queue =
-        Channel.CreateUnbounded<QueuedMessage> (UnboundedChannelOptions (SingleReader = true, SingleWriter = false, AllowSynchronousContinuations = false))
+        Channel.CreateUnbounded<OutboundMessage> (
+            UnboundedChannelOptions (SingleReader = true, SingleWriter = false, AllowSynchronousContinuations = false)
+        )
 
-    // The bytes of the messages queued and not sent yet, counted by the producers and released by the sender loop
-    let mutable queuedBytes = 0L
-
-    /// The messages for the sender loop
+    /// The messages for the sender loop.
     member _.Reader = queue.Reader
 
-    /// Releases the bytes of a message the sender loop sent or dropped
-    member _.Release (json : byte array) = Interlocked.Add (&queuedBytes, -int64 json.Length) |> ignore
+    /// Waits until there is any room in the queue.
+    member _.WaitForRoomAsync (cancellationToken : CancellationToken) : Task = task {
+        let! _ = room.AcquireAsync (0, cancellationToken)
+        ()
+    }
 
-    /// <inheritdoc />
-    override _.TryWrite (message : OutboundMessage) =
-        match message with
-        | Close (status, description) -> queue.Writer.TryWrite (QueuedClose (status, description))
-        | Send serverMessage ->
-            logger.LogTrace ("<- Response: {response}", serverMessage)
-            let json = Encoding.UTF8.GetBytes (serializeServerMessage serializerOptions serverMessage)
-            let size = int64 json.Length
-            let total = Interlocked.Add (&queuedBytes, size)
-            if total > byteLimit && total > size then
-                Interlocked.Add (&queuedBytes, -size) |> ignore
-                onOverflow ()
-                false
-            elif queue.Writer.TryWrite (QueuedSend json) then
-                true
-            else
-                Interlocked.Add (&queuedBytes, -size) |> ignore
-                false
+    /// Waits until there is room for the message, and returns the function that queues it.
+    member _.PrepareAsync (cancellationToken : CancellationToken) (message : ServerMessage) : Task<unit -> unit> = task {
+        logger.LogTrace ("<- Response: {response}", message)
+        let json = Encoding.UTF8.GetBytes (serializeServerMessage serializerOptions message)
+        let! lease = room.AcquireAsync (min permitLimit (1 + json.Length / bytesPerPermit), cancellationToken)
+        return fun () -> queue.Writer.TryWrite (Send (json, lease)) |> ignore
+    }
 
-    /// <inheritdoc />
-    override _.WaitToWriteAsync (cancellationToken : CancellationToken) = queue.Writer.WaitToWriteAsync cancellationToken
+    /// Queues the close of the socket, which takes no room.
+    member _.Close (status : WebSocketCloseStatus, description : string) = queue.Writer.TryWrite (Close (status, description)) |> ignore
 
-    /// <inheritdoc />
-    override _.TryComplete (error : exn | null) = queue.Writer.TryComplete error
+    /// Ends the sender loop once it is through with what is queued; nothing may be queued afterwards.
+    member _.Complete () = queue.Writer.TryComplete () |> ignore
 
 /// <summary>
 /// The sender loop of a connection: the sole caller of <see cref="WebSocket.SendAsync"/>, <see cref="WebSocket.CloseAsync"/> and
 /// <see cref="WebSocket.Abort"/> on its socket, so nothing else needs to serialize access to it.
 /// </summary>
 /// <remarks>
-/// Messages are sent in the order they were queued. The first <see cref="QueuedMessage.QueuedClose"/> closes the socket gracefully, aborting it when the
-/// handshake does not complete within the timeout; whatever is queued after it is dropped. A failed send also marks the connection closed, since the
-/// socket is gone.
+/// Messages are sent in the order they were queued. The first <see cref="OutboundMessage.Close"/> closes the socket gracefully, aborting it when the
+/// handshake does not complete within the timeout; whatever is queued after it is dropped. A failed or cancelled send aborts the socket, which ends
+/// the pending receive of the connection too, and whatever is queued after it is dropped.
 /// </remarks>
 type internal WebSocketMessageSender
     /// <param name="socket">The socket to write to.</param>
@@ -214,13 +217,26 @@ type internal WebSocketMessageSender
     /// <param name="logger">The logger of the connection.</param>
     (socket : WebSocket, gracefulCloseTimeout : TimeSpan, logger : ILogger) =
 
+    // A close frame holds at most 125 bytes, two of which are the close code (RFC 6455, sections 5.5 and 5.5.1)
+    static let maxCloseReasonBytes = 123
+
+    /// The start of the reason that fits into a close frame: the socket refuses a longer one, and the client would not even get the close code
+    static let cutCloseReason (reason : string) =
+        let buffer = Array.zeroCreate<byte> maxCloseReasonBytes
+        let mutable charsRead = 0
+        let mutable bytesWritten = 0
+        // Stops before the first character that does not fit as a whole
+        Utf8.FromUtf16 (reason.AsSpan (), buffer.AsSpan (), &charsRead, &bytesWritten)
+        |> ignore
+        reason.Substring (0, charsRead)
+
     let closeSocket (status : WebSocketCloseStatus) (description : string) : Task = task {
         if socket |> WebSocketStates.canClose then
             // Bounded by a timeout of its own, not by the connection's token: a close requested because that token
             // was cancelled must still complete the handshake instead of aborting at once
             use timeout = new CancellationTokenSource (gracefulCloseTimeout)
             try
-                do! socket.CloseAsync (status, description, timeout.Token)
+                do! socket.CloseAsync (status, cutCloseReason description, timeout.Token)
             with
             | :? OperationCanceledException ->
                 logger.LogWarning ("Aborting WebSocket after graceful close did not complete in time. State = '{state}'", socket.State)
@@ -235,12 +251,12 @@ type internal WebSocketMessageSender
     /// <summary>
     /// Sends every queued message until the queue is completed, closing the socket at the first close request.
     /// </summary>
-    /// <param name="queue">The messages to send.</param>
+    /// <param name="outbound">The messages to send.</param>
     /// <param name="sendCancellation">
-    /// Cancelled when the client does not read what waits for it: a pending send then fails and aborts the socket.
+    /// Cancelled once the client had its time to read what was left for it when the connection ended: the pending or the next send then fails, and the
+    /// socket is aborted.
     /// </param>
-    member _.RunAsync (queue : SenderQueue, sendCancellation : CancellationToken) : Task = backgroundTask {
-        let outbound = queue.Reader
+    member _.RunAsync (outbound : ChannelReader<OutboundMessage>, sendCancellation : CancellationToken) : Task = backgroundTask {
         let mutable closed = false
         let mutable more = true
         while more do
@@ -251,27 +267,27 @@ type internal WebSocketMessageSender
                 let mutable draining = true
                 while draining do
                     match outbound.TryRead () with
-                    | true, QueuedSend json when closed ->
-                        queue.Release json
+                    | true, Send (_, room) when closed ->
+                        room.Dispose ()
                         logger.LogTrace "Ignoring a message to be sent after the connection was closed"
-                    | true, QueuedSend json when socket.State <> WebSocketState.Open ->
-                        queue.Release json
+                    | true, Send (_, room) when socket.State <> WebSocketState.Open ->
+                        room.Dispose ()
                         logger.LogTrace (
                             $"Ignoring message to be sent via socket, since its state is not '{nameof WebSocketState.Open}', but '{{state}}'",
                             socket.State
                         )
-                    | true, QueuedSend json ->
+                    | true, Send (json, room) ->
+                        // Taken until the message is sent, so that a send the client does not take keeps the producers waiting
+                        use _ = room
                         try
-                            try
-                                do! socket.SendAsync (ArraySegment<byte> json, WebSocketMessageType.Text, endOfMessage = true, cancellationToken = sendCancellation)
-                            with ex ->
-                                logger.LogWarning (ex, "Sending a message failed; the connection is treated as closed")
-                                closed <- true
-                        finally
-                            // Counted until it is sent, so that a send the client does not take keeps counting against the limit
-                            queue.Release json
-                    | true, QueuedClose _ when closed -> ()
-                    | true, QueuedClose (status, description) ->
+                            do! socket.SendAsync (ArraySegment<byte> json, WebSocketMessageType.Text, endOfMessage = true, cancellationToken = sendCancellation)
+                        with ex ->
+                            logger.LogWarning (ex, "Sending a message failed; the connection is aborted")
+                            closed <- true
+                            // A managed socket can stay open after a cancelled send, and a receive pending on it would then never end
+                            socket.Abort ()
+                    | true, Close _ when closed -> ()
+                    | true, Close (status, description) ->
                         closed <- true
                         do! closeSocket status description
                     | false, _ -> draining <- false

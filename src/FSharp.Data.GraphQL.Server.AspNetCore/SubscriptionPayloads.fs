@@ -7,16 +7,6 @@ open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Execution
 open FSharp.Data.GraphQL.Shared.WebSockets
 
-/// An event of a subscription's source, as its observer queues it for the subscription worker.
-[<Struct>]
-type internal SubscriptionEvent<'T> =
-    /// The source produced a value.
-    | Item of item : 'T
-    /// The source failed.
-    | Faulted of failure : exn
-    /// The source completed.
-    | Completed
-
 /// <summary>
 /// Translates the events of one subscription's source into the payloads of its <c>next</c> messages. Called only by that subscription's worker, one
 /// event at a time, so an implementation needs no synchronization.
