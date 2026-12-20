@@ -228,10 +228,12 @@ let rec private withoutNullable (typeDef : TypeDef) : struct (TypeDef * bool) =
 /// <param name="value">The value.</param>
 let rec private tryGetOwnValue (ownDef : TypeDef) (declaredType : Type) (value : objnull) : struct (objnull * Type) voption =
     let isOwnValue =
-        match ownDef with
-        // An enum lists its values, so an option that is not one of them is an option around one, whatever it is declared as
-        | Enum _ when not (isNull value) -> (tryFindEnumName ownDef value).IsSome
-        | _ -> Type.(=) (declaredType, ownDef.Type)
+        Type.(=) (declaredType, ownDef.Type)
+        // An enum lists its values, so a value that is one of them is its own, whatever it is declared as. One that is not, and is
+        // declared as another type, is an option around one
+        || (match ownDef with
+            | Enum _ when not (isNull value) -> (tryFindEnumName ownDef value).IsSome
+            | _ -> false)
     match value with
     | _ when isOwnValue -> ValueSome (struct (value, declaredType))
     | null -> ValueNone
