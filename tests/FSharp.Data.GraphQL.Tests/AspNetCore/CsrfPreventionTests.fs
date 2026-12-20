@@ -18,12 +18,12 @@ open Xunit
 
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Server.AspNetCore
-open FSharp.Data.GraphQL.Tests.AspNetCore.RequestHandlerExtensibilityTests
+open FSharp.Data.GraphQL.Tests.AspNetCore.RequestHandlerHelpers
 
 [<Literal>]
 let private Boundary = "csrf-test-boundary"
 
-let private operationJson = JsonSerializer.Serialize {| query = "query { hero(id: \"1000\") { id } }" |}
+let private operationJson = requestBody "query { hero(id: \"1000\") { id } }"
 
 /// <summary>
 /// The body of a GraphQL request in each encoding the handler reads: <c>form</c> and <c>multipart</c> carry the
@@ -63,22 +63,15 @@ let private send
             ctx.Request.ContentLength <- int64 body.Length
         )
     use _ = scope
-    use responseBody = new MemoryStream ()
-    ctx.Response.Body <- responseBody
 
     let! outcome = handler.HandleAsync ()
-    let result =
-        match outcome with
-        | Ok result
-        | Error result -> result
-    do! result.ExecuteAsync ctx
+    let! response = executeOutcome ctx outcome
 
-    responseBody.Position <- 0L
-    if responseBody.Length = 0L then
-        return struct {| StatusCode = ctx.Response.StatusCode; Body = JsonElement () |}
+    if response.Body = "" then
+        return struct {| StatusCode = response.StatusCode; Body = JsonElement () |}
     else
-        use! document = JsonDocument.ParseAsync responseBody
-        return struct {| StatusCode = ctx.Response.StatusCode; Body = document.RootElement.Clone () |}
+        use document = JsonDocument.Parse response.Body
+        return struct {| StatusCode = response.StatusCode; Body = document.RootElement.Clone () |}
 }
 
 let private sendWithDefaults = send id
