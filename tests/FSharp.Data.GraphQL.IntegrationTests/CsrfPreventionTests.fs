@@ -25,15 +25,26 @@ let private FileContent = "Hello, CSRF prevention!"
 [<Literal>]
 let private EmptyResponse = """{"data":{}}"""
 
+/// A header with which a caller authenticates itself to a server, and its value
+[<Literal>]
+let private ApiKeyHeader = "X-Api-Key"
+
+[<Literal>]
+let private ApiKey = "secret"
+
 let private createRecordingConnection () =
     let handler = new RecordingMessageHandler (EmptyResponse)
     struct (handler, new GraphQLClientConnection (new HttpClient (handler), true))
 
-/// The values of the preflight header that the request carried
-let private preflightValuesOf (request : RecordedRequest) : string seq =
-    match request.Headers.TryGetValues CsrfPreventionHeaders.GraphQLPreflight with
+/// The values of the header that the request carried
+let private headerValuesOf (name : string) (request : RecordedRequest) : string seq =
+    match request.Headers.TryGetValues name with
     | true, values -> values
     | false, _ -> Seq.empty
+
+/// The values of the preflight header that the request carried
+let private preflightValuesOf (request : RecordedRequest) : string seq =
+    headerValuesOf CsrfPreventionHeaders.GraphQLPreflight request
 
 let private createRequest (query : string) (variables : (string * obj)[]) = {
     ServerUrl = ServerUrl
@@ -114,6 +125,27 @@ let ``The client keeps a preflight header the caller sets itself with an introsp
     let request = Assert.Single handler.Requests
     Assert.Equal (HttpMethod.Get, request.Method)
     Assert.Equal<string> ([| "custom" |], preflightValuesOf request)
+}
+
+[<Fact>]
+let ``The client reads the headers of an introspection request once for the GET and the POST that repeats it`` () : Task = task {
+    // The server answers no GET request, so the client repeats the introspection as a POST
+    let handler = new RecordingMessageHandler (EmptyResponse, GetStatusCode = HttpStatusCode.MethodNotAllowed)
+    use connection = new GraphQLClientConnection (new HttpClient (handler), true)
+    let enumerations = ref 0
+    // A sequence that cannot be read twice: it gives its header the first time only
+    let headers = seq {
+        enumerations.Value <- enumerations.Value + 1
+        if enumerations.Value = 1 then
+            yield ApiKeyHeader, ApiKey
+    }
+
+    use! _ = GraphQLClient.sendIntrospectionRequestAsync CancellationToken.None connection ServerUrl headers
+
+    Assert.Equal (1, enumerations.Value)
+    Assert.Equal<HttpMethod> ([| HttpMethod.Get; HttpMethod.Post |], handler.Requests |> Seq.map _.Method)
+    for request in handler.Requests do
+        Assert.Equal<string> ([| ApiKey |], headerValuesOf ApiKeyHeader request)
 }
 
 [<Fact>]

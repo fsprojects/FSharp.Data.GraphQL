@@ -113,7 +113,13 @@ module GraphQLClient =
         (sendRequestAsync CancellationToken.None client request).GetAwaiter().GetResult ()
 
     /// Executes an introspection schema request to a GraphQL server asynchronously.
-    let sendIntrospectionRequestAsync ct (connection : GraphQLClientConnection) (serverUrl : string) httpHeaders =
+    let sendIntrospectionRequestAsync ct (connection : GraphQLClientConnection) (serverUrl : string) (httpHeaders : seq<string * string>) =
+        // The GET request and the POST request that repeats it when the GET fails send the same headers, so the sequence of
+        // the caller is read once: it may be a one-shot or a stateful one that gives other headers, or none, the second time
+        let httpHeaders =
+            match httpHeaders with
+            | null -> httpHeaders
+            | headers -> Seq.cache headers
         let sendGet () = getAsync ct connection serverUrl httpHeaders
         let rethrow (exns : exn list) =
             let rec mapper (acc : string) (exns : exn list) =

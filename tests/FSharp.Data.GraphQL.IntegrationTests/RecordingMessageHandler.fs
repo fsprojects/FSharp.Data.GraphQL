@@ -40,7 +40,13 @@ type RecordingMessageHandler
     /// The requests in the order in which they were sent
     member _.Requests : IReadOnlyList<RecordedRequest> = requests
 
-    override _.SendAsync (request : HttpRequestMessage, cancellationToken : CancellationToken) = task {
+    /// <summary>
+    /// The status code of the responses to <c>GET</c> requests: one other than <see cref="HttpStatusCode.OK"/> stands in for a
+    /// server that answers no <c>GET</c> request.
+    /// </summary>
+    member val GetStatusCode = HttpStatusCode.OK with get, set
+
+    override this.SendAsync (request : HttpRequestMessage, cancellationToken : CancellationToken) = task {
         // The body is read here, because the client disposes of it after the response
         let parts = Dictionary<string, string> StringComparer.Ordinal
         match request.Content with
@@ -54,9 +60,10 @@ type RecordingMessageHandler
             parts.Add (MultipartRequestParts.Operations, value)
         requests.Add { Method = request.Method; Headers = request.Headers; Parts = parts }
 
+        let statusCode = if request.Method = HttpMethod.Get then this.GetStatusCode else HttpStatusCode.OK
         return
             new HttpResponseMessage (
-                HttpStatusCode.OK,
+                statusCode,
                 Content = new StringContent (responseJson, Encoding.UTF8, MediaTypeNames.Application.Json)
             )
     }
