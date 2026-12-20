@@ -180,6 +180,40 @@ let ``Execute handles variables and errors on incorrect type`` () =
         let message = $"A variable '$input' expected to be '%O{JsonValueKind.Object}' but got '%O{JsonValueKind.String}'."
         error |> ensureInputCoercionError (Variable "input") message "TestInputObject"
 
+let private ensureTextCoercionError (expectedPath : string) (variables : ImmutableDictionary<string, JsonElement>) =
+    let ast =
+        parse
+            """query q($input: TestInputObject) {
+          fieldWithObjectInput(input: $input)
+        }"""
+
+    let result = sync <| Executor(schema).AsyncExecute (ast, getMockInputContext, variables = variables)
+    ensureRequestError result <| fun [ error ] ->
+        error |> ensureInputCoercionError (Variable "input") "A variable '$input' contains text that is not valid Unicode." "TestInputObject"
+        Assert.Equal (ValueNone, error.Exception)
+        let path =
+            match error.Extensions with
+            | Include extensions when extensions.ContainsKey CustomErrorFields.Path -> unbox<FieldPath> extensions[CustomErrorFields.Path]
+            | _ -> []
+        Assert.Equal (expectedPath, String.Join ("/", path))
+
+// JSON allows the escape of a lone surrogate, but no string can be read from it
+[<Theory>]
+[<InlineData("a scalar", "{\"mand\":\"\\uD800\"}", "mand")>]
+[<InlineData("a custom scalar", "{\"mand\":\"baz\",\"glCode\":\"\\uD800\"}", "glCode")>]
+[<InlineData("an item of a list", "{\"mand\":\"baz\",\"optSeq\":[\"bar\",\"\\uD800\"]}", "optSeq/1")>]
+[<InlineData("the name of a property", "{\"\\uD800 is no field\":1,\"mand\":\"baz\"}", "")>]
+[<InlineData("several texts, only the first is reported", "{\"mand\":\"baz\",\"optSeq\":[\"\\uD800\",\"\\uD800\"]}", "optSeq/0")>]
+let ``Execute handles variables and errors on text that is not valid Unicode`` (_ : string, testInputObject : string, expectedPath : string) =
+    paramsWithValueInput testInputObject |> ensureTextCoercionError expectedPath
+
+[<Fact>]
+let ``Execute handles variables and errors on text that is not valid UTF-8`` () =
+    // The byte 0xFF never occurs in UTF-8, but JSON is parsed without checking the text
+    let testInputObject = "{\"mand\":\"?\"}"B |> Array.map (function '?'B -> 0xFFuy | character -> character)
+    ImmutableDictionary.Empty.Add ("input", JsonDocument.Parse(ReadOnlyMemory testInputObject).RootElement)
+    |> ensureTextCoercionError "mand"
+
 [<Fact>]
 let ``Execute handles variables and errors on omission of nested non-nulls`` () =
     let ast =

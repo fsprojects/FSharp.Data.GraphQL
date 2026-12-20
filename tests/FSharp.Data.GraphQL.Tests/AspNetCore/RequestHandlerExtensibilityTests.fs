@@ -153,11 +153,11 @@ let ``Overridden HandleAsync is used when the handler is resolved as GraphQLRequ
     | Error iresult -> fail $"Expected HandleAsync to succeed, but it returned an error result: %A{iresult}"
 }
 
-/// Executes the operation through the default handler with the options adjusted by configure, returning the response
+/// Executes the request body through the default handler with the options adjusted by configure, returning the response
 /// and the JSON an HTTP client receives for it
-let private executeOverHttp (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) (query : string) : Task<struct (GQLResponse * string)> = task {
+let private executeBodyOverHttp (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) (body : string) : Task<struct (GQLResponse * string)> = task {
     let handler, _, scope =
-        createConfiguredHandler<DefaultGraphQLRequestHandler<Root>> configure HttpMethods.Post (ValueSome (requestBody query))
+        createConfiguredHandler<DefaultGraphQLRequestHandler<Root>> configure HttpMethods.Post (ValueSome body)
     use _ = scope
 
     match! handler.HandleAsync () with
@@ -166,6 +166,9 @@ let private executeOverHttp (configure : GraphQLOptions<Root> -> GraphQLOptions<
         return struct (response, JsonSerializer.Serialize (response, Json.getSerializerOptions Seq.empty))
     | Error iresult -> return failwith $"Expected HandleAsync to succeed, but it returned an error result: %A{iresult}"
 }
+
+/// As executeBodyOverHttp, with the body of an operation without variables
+let private executeOverHttp configure (query : string) = executeBodyOverHttp configure (requestBody query)
 
 let private errorsOf (response : GQLResponse) =
     match response.Errors with
@@ -209,6 +212,15 @@ let ``A request error caused by an unexpected exception reaches an HTTP client a
     Assert.DoesNotContain (TestSchema.SecretDetail, json)
     Assert.True (response.Data.IsSkip, $"A request error must not carry data, but got %A{response.Data}")
     Assert.Equal (ErrorMasking.UnexpectedErrorMessage, (errorsOf response |> single).Message)
+}
+
+[<Fact>]
+let ``A variable with text that is not valid Unicode is reported to an HTTP client as its error, not as an unexpected one`` () : Task = task {
+    let body = """{ "query": "query q($id: String!) { hero(id: $id) { name } }", "variables": { "id": "\uD800" } }"""
+    let! struct (response, _) = executeBodyOverHttp id body
+
+    let error = errorsOf response |> single
+    Assert.Equal ("A variable '$id' contains text that is not valid Unicode.", error.Message)
 }
 
 [<Fact>]

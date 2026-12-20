@@ -362,7 +362,8 @@ let ``An unexpected exception of a deferred field reaches a WebSocket client as 
         |> List.tryFind (hasProperty "incremental")
         |> Option.defaultWith (fun () ->
             let received = messages |> List.map _.RootElement.GetRawText() |> String.concat "\n"
-            failwith $"Expected a payload with an incremental entry, but received:\n{received}")
+            failwith $"Expected a payload with an incremental entry, but received:\n{received}"
+        )
     Assert.DoesNotContain (TestSchema.SecretDetail, delivered.GetRawText ())
     let error = errorsOf (delivered.GetProperty("incremental")[0]) |> single
     messageOf error |> equals ErrorMasking.UnexpectedErrorMessage

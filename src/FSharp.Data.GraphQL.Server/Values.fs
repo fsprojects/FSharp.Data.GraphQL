@@ -1198,3 +1198,51 @@ and private coerceVariableInputObject (ctx : CoerceVariableInputContext, getInpu
             }
             :> IGQLError
         ]
+
+/// The path of the first text in the JSON value that cannot be read as a string. JSON allows text that is not valid Unicode, such as
+/// the lone surrogate "\uD800", and only reading it fails
+let rec private tryFindUnreadableText (path : FieldPath) (element : JsonElement) : FieldPath voption =
+    let isReadable (read : unit -> string | null) =
+        try
+            read () |> ignore
+            true
+        with :? InvalidOperationException ->
+            false
+    match element.ValueKind with
+    | JsonValueKind.String -> if isReadable element.GetString then ValueNone else ValueSome path
+    | JsonValueKind.Array ->
+        element.EnumerateArray ()
+        |> Seq.mapi (fun i item -> tryFindUnreadableText (box i :: path) item)
+        |> Seq.vchoose id
+        |> Seq.vtryHead
+    | JsonValueKind.Object ->
+        element.EnumerateObject ()
+        |> Seq.vchoose (fun property ->
+            if isReadable (fun () -> property.Name) then
+                tryFindUnreadableText (box property.Name :: path) property.Value
+            else
+                ValueSome path
+        )
+        |> Seq.vtryHead
+    | _ -> ValueNone
+
+/// Coerces the whole value of a variable
+let internal coerceVariable (ctx : CoerceVariableContext, inputContext : InputExecutionContextProvider) : Result<obj, IGQLError list> =
+    try
+        coerceVariableValue (ctx, inputContext)
+    // Scalars, custom ones included, read the text themselves, so it is searched only once something failed to read it. The first
+    // such text rejects the whole variable: catching an exception for every item would make a long list of them expensive
+    with :? InvalidOperationException ->
+        match tryFindUnreadableText ctx.InputObjectPath ctx.Input with
+        | ValueSome path ->
+            Error [
+                {
+                    InputSource = InputSource.Variable ctx.VarDef
+                    Message = $"A variable '$%s{ctx.VarDef.Name}' contains text that is not valid Unicode."
+                    ErrorKind = InputCoercion
+                    Path = path
+                    FieldErrorDetails = ValueNone
+                }
+                :> IGQLError
+            ]
+        | ValueNone -> reraise ()
