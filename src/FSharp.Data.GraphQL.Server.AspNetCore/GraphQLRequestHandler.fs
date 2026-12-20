@@ -39,14 +39,15 @@ module private DeferredEventLogging =
 /// </remarks>
 module internal CsrfPrevention =
 
-    /// The media types of a request body that a browser sends to another site without a CORS preflight
+    /// The media types of a request body that a browser sends to another site without a CORS preflight. They are segments, so
+    /// that the media type of a header is looked up without copying it out of the header.
     let private preflightFreeMediaTypes =
         ImmutableHashSet.CreateRange (
-            StringComparer.OrdinalIgnoreCase,
+            StringSegmentComparer.OrdinalIgnoreCase,
             seq {
-                MediaTypeNames.Application.FormUrlEncoded
-                MediaTypeNames.Multipart.FormData
-                MediaTypeNames.Text.Plain
+                StringSegment MediaTypeNames.Application.FormUrlEncoded
+                StringSegment MediaTypeNames.Multipart.FormData
+                StringSegment MediaTypeNames.Text.Plain
             }
         )
 
@@ -54,12 +55,18 @@ module internal CsrfPrevention =
     [<Literal>]
     let BlockedRequestCode = "BAD_REQUEST"
 
+    /// The extensions of the error of a blocked request. Shared by every such request, which is safe because the dictionary
+    /// is immutable.
+    let blockedRequestExtensions = ImmutableDictionary.CreateRange (StringComparer.Ordinal, [ kvpObj "code" BlockedRequestCode ])
+
     /// Whether the request carries the header with a non-empty value
     let private hasHeader (headers : IHeaderDictionary) (headerName : string) =
-        match headers.TryGetValue headerName with
-        // A header sent several times has a value for each time, all of which can be empty
-        | true, values -> values |> Seq.exists (fun value -> not (String.IsNullOrEmpty value))
-        | false, _ -> false
+        let mutable hasValue = false
+        // A header sent several times has a value for each time, all of which can be empty. A loop, since a Seq function boxes
+        // the values and their enumerator for every request
+        for value in headers[headerName] do
+            hasValue <- hasValue || not (String.IsNullOrEmpty value)
+        hasValue
 
     /// <summary>
     /// Whether the request is the CORS preflight a browser sends before a request it does not send without one: an
@@ -88,15 +95,17 @@ module internal CsrfPrevention =
             match MediaTypeHeaderValue.TryParse (StringSegment contentType) with
             // The parser skips the white space around the slash, with which the value is not a media type
             | true, mediaType when contentType.AsSpan().TrimStart().StartsWith (mediaType.MediaType.AsSpan (), StringComparison.Ordinal) ->
-                preflightFreeMediaTypes
-                |> Seq.exists (fun simpleMediaType -> mediaType.MediaType.Equals (simpleMediaType, StringComparison.OrdinalIgnoreCase))
+                preflightFreeMediaTypes.Contains mediaType.MediaType
             | _ -> true
         // Joined into one value, as the property of the request gives them, the values would lose the empty ones among them
         | _ -> true
 
     /// Whether the request carries any of the headers with a non-empty value
     let hasAnyHeader (headers : IHeaderDictionary) (headerNames : ImmutableHashSet<string>) =
-        headerNames |> Seq.exists (hasHeader headers)
+        let mutable hasAny = false
+        for headerName in headerNames do
+            hasAny <- hasAny || hasHeader headers headerName
+        hasAny
 
     /// The names joined for a message in ordinal order: a hash set enumerates in no particular order, one that differs
     /// between processes for a case-insensitive comparer, and the message must not change with it
@@ -187,22 +196,23 @@ module internal CsrfPrevention =
                 csrfPrevention.RequestHeaders
                 |> Seq.filter (isHeaderName >> not)
                 |> Seq.map (fun headerName -> $"'{headerName}'")
-                |> Seq.toArray
+                |> joinSorted
             if invalid.Length > 0 then
-                let message = $"The CSRF prevention request headers must be HTTP header names, but these are not: {joinSorted invalid}."
+                let message = $"The CSRF prevention request headers must be HTTP header names, but these are not: {invalid}."
                 raise (OptionsValidationException (Options.DefaultName, optionsType, [ message ]))
+            // None of them is empty, as an empty name is not valid
             let unsuitable =
                 csrfPrevention.RequestHeaders
                 |> Seq.filter canBeSentWithoutPreflight
-                |> Seq.toArray
+                |> joinSorted
             if unsuitable.Length > 0 then
                 let message =
-                    $"The CSRF prevention request headers must make a browser preflight the requests that carry them, but a browser sends these without a preflight: {joinSorted unsuitable}."
+                    $"The CSRF prevention request headers must make a browser preflight the requests that carry them, but a browser sends these without a preflight: {unsuitable}."
                 raise (OptionsValidationException (Options.DefaultName, optionsType, [ message ]))
 
     /// The part of the error message of a blocked request that does not depend on the options
     let private contentTypeAdvice =
-        $"specify one '{HeaderNames.ContentType}' header with a valid media type that is not one of {joinSorted preflightFreeMediaTypes}"
+        $"specify one '{HeaderNames.ContentType}' header with a valid media type that is not one of {preflightFreeMediaTypes |> Seq.map string |> joinSorted}"
 
     /// The error message of a blocked request, modeled on Apollo Server's, telling the client how to get through
     let blockedRequestMessage (headerNames : ImmutableHashSet<string>) =
@@ -496,10 +506,11 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
                     request.Method,
                     request.ContentType
                 )
-                let extensions =
-                    ImmutableDictionary.CreateRange (StringComparer.Ordinal, [ kvpObj "code" CsrfPrevention.BlockedRequestCode ])
                 let error =
-                    GQLProblemDetails.Create (CsrfPrevention.blockedRequestMessage csrfPrevention.RequestHeaders, extensions)
+                    GQLProblemDetails.Create (
+                        CsrfPrevention.blockedRequestMessage csrfPrevention.RequestHeaders,
+                        CsrfPrevention.blockedRequestExtensions
+                    )
                 // No document has been read, so there is no document id to report
                 Error (TypedResults.BadRequest (GQLResponse.RequestError (0, [ error ])) :> IResult)
             else
