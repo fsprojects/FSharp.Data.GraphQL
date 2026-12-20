@@ -38,15 +38,11 @@ let rec problemDetailsOfObservableError (maskUnexpectedErrors : bool) (ex : exn)
     // The exception the error may carry is dropped: masking would take the error for one that exception caused, and replace
     // the message declared for the client
     | :? IGQLError as error -> [ { GQLProblemDetails.OfError error with Exception = ValueNone } ]
-    | :? AggregateException as aggregate ->
-        let problemDetails =
-            aggregate.Flatten().InnerExceptions
-            |> Seq.collect (problemDetailsOfObservableError maskUnexpectedErrors)
-            |> Seq.distinctBy deduplicationKey
-            |> Seq.toList
-
-        match problemDetails with
-        | [] -> [ GQLProblemDetails.Create UnexpectedObservableErrorMessage ]
-        | _ -> problemDetails
+    // An aggregate without exceptions has nothing to report but itself, as any other exception
+    | :? AggregateException as aggregate when aggregate.InnerExceptions.Count > 0 ->
+        flattenAggregate aggregate
+        |> Seq.collect (problemDetailsOfObservableError maskUnexpectedErrors)
+        |> Seq.distinctBy deduplicationKey
+        |> Seq.toList
     | _ when maskUnexpectedErrors && not (isGraphQLFacingException ex) -> [ GQLProblemDetails.Create UnexpectedObservableErrorMessage ]
     | _ -> [ GQLProblemDetails.Create ex.Message ]

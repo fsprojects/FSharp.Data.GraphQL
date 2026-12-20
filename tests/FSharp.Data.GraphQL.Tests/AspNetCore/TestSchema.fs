@@ -68,6 +68,13 @@ type CausedGraphQLError (clientMessage : string, cause : exn) =
     interface IGQLExceptionError with
         member _.Exception = cause
 
+/// An aggregate that declares a message for clients, which says more than the messages of the exceptions in it
+type DeclaredAggregateException (clientMessage : string, [<ParamArray>] innerExceptions : exn array) =
+    inherit AggregateException ("sensitive declared aggregate", innerExceptions)
+
+    interface IGQLError with
+        member _.Message = clientMessage
+
 module TestSchema =
 
     /// The message of the unexpected exception the unexpectedFailure field fails with, which must never reach a client while errors are masked

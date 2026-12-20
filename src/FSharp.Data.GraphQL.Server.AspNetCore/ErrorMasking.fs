@@ -24,6 +24,23 @@ let UnexpectedErrorMessage = "Unexpected error"
 let private MaxLoggedPaths = 10
 
 /// <summary>
+/// The exceptions that an aggregate reports, with those of a nested aggregate in its place.
+/// </summary>
+/// <remarks>
+/// <see cref="AggregateException.Flatten"/> loses two kinds of nested aggregates, which stay as they are here: one without
+/// exceptions, which is an unexpected failure as any other, and one that declares a message for clients as an
+/// <see cref="IGQLError"/>.
+/// </remarks>
+let rec flattenAggregate (aggregate : AggregateException) : exn seq =
+    aggregate.InnerExceptions
+    |> Seq.collect (fun ex ->
+        match box ex with
+        | :? IGQLError -> Seq.singleton ex
+        | :? AggregateException as nested when nested.InnerExceptions.Count > 0 -> flattenAggregate nested
+        | _ -> Seq.singleton ex
+    )
+
+/// <summary>
 /// The message meant for the client of an exception that reports a GraphQL error on purpose, or nothing for an unexpected
 /// exception.
 /// </summary>
@@ -39,7 +56,7 @@ let rec private clientMessageOf (ex : exn) : string voption =
     | :? GraphQLException -> ValueSome ex.Message
     | :? AggregateException as aggregate ->
         let innerMessages =
-            aggregate.Flatten().InnerExceptions
+            flattenAggregate aggregate
             |> Seq.map clientMessageOf
             |> Seq.toArray
         if innerMessages.Length > 0 && innerMessages |> Array.forall _.IsValueSome then

@@ -358,6 +358,27 @@ let ``Observable error details fall back to the generic message for empty aggreg
     Assert.Equal (UnexpectedObservableErrorMessage, error.Message)
 
 [<Fact>]
+let ``Observable error details keep the message of an empty aggregate when masking is disabled`` () =
+    let actual = problemDetailsOfObservableError false (AggregateException "backend failure shown in development")
+    let error = Assert.Single actual
+    Assert.Equal ("backend failure shown in development", error.Message)
+
+[<Fact>]
+let ``Observable error details report the nested aggregates that are empty or declare a message themselves`` () =
+    let failure =
+        AggregateException (
+            GQLMessageException "Visible to client",
+            AggregateException "empty aggregate",
+            AggregateException (DeclaredAggregateException ("Declared for client", InvalidOperationException "sensitive backend failure"))
+        )
+    let messages maskUnexpectedErrors =
+        problemDetailsOfObservableError maskUnexpectedErrors failure
+        |> Seq.map _.Message
+
+    Assert.Equal<string> ([| "Visible to client"; UnexpectedObservableErrorMessage; "Declared for client" |], messages true)
+    Assert.Equal<string> ([| "Visible to client"; "empty aggregate"; "Declared for client" |], messages false)
+
+[<Fact>]
 let ``Observable error details do not duplicate repeated aggregate errors`` () =
     let actual =
         AggregateException [|
@@ -420,6 +441,15 @@ let ``Masking reports an aggregate by the messages of its exceptions only when e
         ]
     )
     Assert.Equal (UnexpectedErrorMessage, masked [ GQLMessageException "Visible to client"; InvalidOperationException "sensitive backend failure" ])
+    // A nested aggregate without exceptions says as little about its reason as the one that holds it
+    Assert.Equal (UnexpectedErrorMessage, masked [ GQLMessageException "Visible to client"; AggregateException "sensitive empty wrapper" ])
+    Assert.Equal (
+        "Visible to client; Declared for client",
+        masked [
+            GQLMessageException "Visible to client"
+            DeclaredAggregateException ("Declared for client", InvalidOperationException "sensitive backend failure")
+        ]
+    )
 
 [<Fact>]
 let ``The declared message of a failed subscription source survives masking together with the exception that caused it`` () =
