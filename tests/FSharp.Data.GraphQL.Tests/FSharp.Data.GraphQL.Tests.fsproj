@@ -80,7 +80,18 @@
     <Compile Include="Variables and Inputs\InputNullableStringTests.fs" />
     <Compile Include="Variables and Inputs\InputEnumTests.fs" />
     <Compile Include="Variables and Inputs\InputListTests.fs" />
-    <Compile Include="Variables and Inputs\InputCollectionTests.fs" />
+    <Compile Include="Variables and Inputs\InputCollectionTests\Common.fs" />
+    <Compile Include="Variables and Inputs\InputCollectionTests\CollectionTypeTests.fs" />
+    <Compile Include="Variables and Inputs\InputCollectionTests\DictionaryTests.fs" />
+    <Compile Include="Variables and Inputs\InputCollectionTests\CustomCollectionTests.fs" />
+    <Compile Include="Variables and Inputs\InputCollectionTests\CollectionFactoryTests.fs" />
+    <Compile Include="Variables and Inputs\InputCollectionTests\NestedListTests.fs" />
+    <Compile Include="Variables and Inputs\InputCollectionTests\OptionItemTests.fs" />
+    <Compile Include="Variables and Inputs\InputCollectionTests\DefaultValueTests.fs" />
+    <Compile Include="Variables and Inputs\InputCollectionTests\NestedVariableTests.fs" />
+    <Compile Include="Variables and Inputs\InputCollectionTests\ErrorPlaceTests.fs" />
+    <Compile Include="Variables and Inputs\InputCollectionTests\SelfEnumeratingItemTests.fs" />
+    <None Include="Variables and Inputs\InputCollectionTests\SelfEnumeratingItems.fsx" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="SelectLinqTests.fs" />
     <Compile Include="ObjectListFilter\ObjectListFilterLinqTests.fs" />
     <Compile Include="ObjectListFilter\ObjectListFilterLinqGenerateTests.fs" />
@@ -107,7 +118,6 @@
     <Compile Include="AspNetCore/WebSocketConnectionTests.fs" />
     <Compile Include="TaskSeqFieldTests.fs" />
     <Compile Include="AssemblyInfo.fs" />
-    <None Include="InputCollectionScripts\SelfEnumeratingItems.fsx" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>
