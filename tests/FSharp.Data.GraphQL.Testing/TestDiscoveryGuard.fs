@@ -388,12 +388,12 @@ type TestDiscoveryGuard private () =
 
     static let sortProblems (problems : DiscoveryProblem seq) =
         problems
-        |> Seq.toList
-        |> List.sortWith (fun left right ->
+        |> Seq.sortWith (fun left right ->
             match String.CompareOrdinal (left.MemberName, right.MemberName) with
             | 0 -> compare left.Kind right.Kind
             | order -> order
         )
+        |> Seq.toList
 
     static let assertNoProblems (problems : DiscoveryProblem list) (scope : string) (message : string | null) =
         match problems with
@@ -442,16 +442,15 @@ type TestDiscoveryGuard private () =
         // a generic type definition is checked in each closure of it that a test class derives from: a return type that is a type
         // parameter is the type the closure gives it. A definition no test class derives from has no return type to check, and is
         // reported for that. A closure that is given is judged as the type it is, so it is left out here, not to be reported twice
-        let methodsAsRun (declaring : Type) (method : MethodInfo) : MethodInfo list =
+        let methodsAsRun (declaring : Type) (method : MethodInfo) : MethodInfo seq =
             if declaring.IsGenericTypeDefinition then
                 runners
                 |> Seq.collect (closuresOf declaring)
                 |> Seq.distinct
                 |> Seq.filter (fun closure -> not (given.Contains closure))
                 |> Seq.map (fun closure -> method |> inForm closure)
-                |> Seq.toList
             else
-                [ method ]
+                Seq.singleton method
 
         let methodProblemsOf (declaring : Type) =
             let inModule = isModule declaring
@@ -467,7 +466,7 @@ type TestDiscoveryGuard private () =
             |> Seq.filter isTestMethod
             |> Seq.collect (fun method -> seq {
                 // A test is static or of some visibility in every form of a generic type, so this is said of the definition
-                let ofDeclaration = methodProblem definition (method |> inForm definition) []
+                let ofDeclaration (kind : DiscoveryProblemKind) = methodProblem definition (method |> inForm definition) [] kind
                 if inModule then
                     ofDeclaration DiscoveryProblemKind.ModuleLevelTestMethod
                 elif method.IsStatic then
@@ -491,7 +490,8 @@ type TestDiscoveryGuard private () =
                 // What a test returns and whether a test class runs it depend on the closure
                 match
                     methodsAsRun declaring method
-                    |> List.filter (hasSupportedReturnType >> not)
+                    |> Seq.filter (hasSupportedReturnType >> not)
+                    |> Seq.toList
                 with
                 | [] -> ()
                 | rejected -> methodProblem declaring method rejected DiscoveryProblemKind.UnsupportedReturnType
@@ -515,7 +515,6 @@ type TestDiscoveryGuard private () =
             |> Seq.filter (fun baseType -> not (given.Contains baseType || given.Contains (definitionOf baseType)))
             |> Seq.map definitionOf
             |> Seq.distinct
-            |> Seq.toArray
 
         let overrideProblems =
             runners
