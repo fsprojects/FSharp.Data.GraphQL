@@ -144,6 +144,9 @@ type internal SubscriptionWorker<'T>
         try
             try
                 let! lastMessage = deliver ()
+                // Nothing reads the events of the source any more, and the last message may wait long for room. The source of
+                // a subscription that a translation has failed for would go on producing them all that time
+                unsubscribe ()
                 let! queueMessage = prepareMessage cancellationToken lastMessage
                 queueLastMessage <- queueMessage
             with
