@@ -3,7 +3,6 @@
 module FSharp.Data.GraphQL.Tests.InputCollectionTests.CollectionFactoryTests
 
 open System
-open System.Collections
 open System.Collections.Generic
 open System.Collections.Immutable
 open System.Collections.ObjectModel
@@ -14,15 +13,13 @@ open FSharp.Data.GraphQL.Types
 
 /// A collection whose static Add does not add to it
 type StaticBag () =
+    inherit TestCollection<int> (Seq.empty)
     static member Add (_ : int) = ()
-    interface IEnumerable<int> with
-        member _.GetEnumerator () : IEnumerator<int> = Seq.empty<int>.GetEnumerator()
-    interface IEnumerable with
-        member _.GetEnumerator () : IEnumerator = (Seq.empty<int> :> IEnumerable).GetEnumerator()
 
 /// A collection whose Add returns a new collection instead of changing this one. The constructor that takes the items is
 /// private, as through a public one the collection could be built, and its Add would not matter
 type ImmutableBag private (items : IEnumerable<int>) =
+    inherit TestCollection<int> (items)
     new () = ImmutableBag Seq.empty
     member _.Add (item : int) =
         ImmutableBag (
@@ -31,49 +28,33 @@ type ImmutableBag private (items : IEnumerable<int>) =
                 item
             }
         )
-    interface IEnumerable<int> with
-        member _.GetEnumerator () : IEnumerator<int> = items.GetEnumerator ()
-    interface IEnumerable with
-        member _.GetEnumerator () : IEnumerator = (items :> IEnumerable).GetEnumerator()
 
 /// A collection whose generic Add has the parameter of the other one, and no type argument that could be told
-type GenericAddBag () =
-    let items = ResizeArray<int>()
+type GenericAddBag private (items : ResizeArray<int>) =
+    inherit TestCollection<int> (items)
+    new () = GenericAddBag (ResizeArray ())
     member _.Add (item : int) = items.Add item
     member _.Add<'Tag> (item : int) = items.Add -item
-    interface IEnumerable<int> with
-        member _.GetEnumerator () : IEnumerator<int> = items.GetEnumerator ()
-    interface IEnumerable with
-        member _.GetEnumerator () : IEnumerator = items.GetEnumerator ()
 
 /// A collection whose only Add is generic
 type OnlyGenericAddBag () =
+    inherit TestCollection<int> (Seq.empty)
     member _.Add<'Tag> (_ : int) = ()
-    interface IEnumerable<int> with
-        member _.GetEnumerator () : IEnumerator<int> = Seq.empty<int>.GetEnumerator()
-    interface IEnumerable with
-        member _.GetEnumerator () : IEnumerator = (Seq.empty<int> :> IEnumerable).GetEnumerator()
 
 /// A collection whose constructor takes an object to synchronize on, which the items must not be taken for
-type SynchronizedBag (syncRoot : obj) =
-    let items = ResizeArray<int>()
+type SynchronizedBag private (syncRoot : obj, items : ResizeArray<int>) =
+    inherit TestCollection<int> (items)
+    new (syncRoot : obj) = SynchronizedBag (syncRoot, ResizeArray ())
     new () = SynchronizedBag (obj ())
     member _.Add (item : int) = lock syncRoot (fun () -> items.Add item)
-    interface IEnumerable<int> with
-        member _.GetEnumerator () : IEnumerator<int> = items.GetEnumerator ()
-    interface IEnumerable with
-        member _.GetEnumerator () : IEnumerator = items.GetEnumerator ()
 
 /// A collection with two constructors and two methods that take its items, none of which is more specific than the other
 type AmbiguousBag () =
+    inherit TestCollection<string> (Seq.empty)
     new (_ : IEnumerable<IComparable>) = AmbiguousBag ()
     new (_ : IEnumerable<IConvertible>) = AmbiguousBag ()
     member _.Add (_ : IComparable) = ()
     member _.Add (_ : IConvertible) = ()
-    interface IEnumerable<string> with
-        member _.GetEnumerator () : IEnumerator<string> = Seq.empty<string>.GetEnumerator()
-    interface IEnumerable with
-        member _.GetEnumerator () : IEnumerator = (Seq.empty<string> :> IEnumerable).GetEnumerator()
 
 type Grid = { Cells : int[,] }
 type ReadOnlyNumbers = { Values : ReadOnlyCollection<int> }

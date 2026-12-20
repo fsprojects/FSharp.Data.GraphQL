@@ -1,7 +1,6 @@
 module FSharp.Data.GraphQL.Tests.InputCollectionTests.CollectionTypeTests
 
 open System
-open System.Collections
 open System.Collections.Generic
 open System.Collections.Immutable
 open Xunit
@@ -10,13 +9,10 @@ open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Types
 
 /// A collection that only a collection initializer builds
-type Bag () =
-    let items = ResizeArray<int>()
+type Bag private (items : ResizeArray<int>) =
+    inherit TestCollection<int> (items)
+    new () = Bag (ResizeArray ())
     member _.Add (item : int) = items.Add item
-    interface IEnumerable<int> with
-        member _.GetEnumerator () : IEnumerator<int> = items.GetEnumerator ()
-    interface IEnumerable with
-        member _.GetEnumerator () : IEnumerator = items.GetEnumerator ()
 
 type Collections = {
     ResizeArray : ResizeArray<int>

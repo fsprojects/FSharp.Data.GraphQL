@@ -81,6 +81,7 @@
     <Compile Include="Variables and Inputs\InputEnumTests.fs" />
     <Compile Include="Variables and Inputs\InputListTests.fs" />
     <Compile Include="Variables and Inputs\InputCollectionTests\Common.fs" />
+    <Compile Include="Variables and Inputs\InputCollectionTests\TestCollection.fs" />
     <Compile Include="Variables and Inputs\InputCollectionTests\CollectionTypeTests.fs" />
     <Compile Include="Variables and Inputs\InputCollectionTests\DictionaryTests.fs" />
     <Compile Include="Variables and Inputs\InputCollectionTests\CustomCollectionTests.fs" />

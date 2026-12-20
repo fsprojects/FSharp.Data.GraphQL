@@ -2,7 +2,6 @@
 module FSharp.Data.GraphQL.Tests.InputCollectionTests.CustomCollectionTests
 
 open System
-open System.Collections
 open System.Collections.Generic
 open System.Runtime.CompilerServices
 open Xunit
@@ -13,36 +12,27 @@ open FSharp.Data.GraphQL.Types
 /// Two collections of objects and of comparable items that can be built from comparable ones only. They implement the
 /// interfaces in both orders, as either of their item types may come first
 type ComparableFirstBag (items : IEnumerable<IComparable>) =
-    interface IEnumerable<IComparable> with
-        member _.GetEnumerator () : IEnumerator<IComparable> = items.GetEnumerator ()
+    inherit TestCollection<IComparable> (items)
     interface IEnumerable<obj> with
         member _.GetEnumerator () : IEnumerator<obj> = (Seq.cast<obj> items).GetEnumerator()
-    interface IEnumerable with
-        member _.GetEnumerator () : IEnumerator = (items :> IEnumerable).GetEnumerator()
 
 type ObjectFirstBag (items : IEnumerable<IComparable>) =
-    interface IEnumerable<obj> with
-        member _.GetEnumerator () : IEnumerator<obj> = (Seq.cast<obj> items).GetEnumerator()
+    inherit TestCollection<obj> (Seq.cast<obj> items)
     interface IEnumerable<IComparable> with
         member _.GetEnumerator () : IEnumerator<IComparable> = items.GetEnumerator ()
-    interface IEnumerable with
-        member _.GetEnumerator () : IEnumerator = (items :> IEnumerable).GetEnumerator()
 
 type ComparableBags = { ComparableFirst : ComparableFirstBag; ObjectFirst : ObjectFirstBag }
 
 /// A collection that enumerates the numbers and the texts that are added to it, each through an interface of its own.
 /// The interface that is not generic enumerates the texts only
-type MixedBag () =
+type MixedBag private (texts : ResizeArray<string>) =
+    inherit TestCollection<string> (texts)
     let numbers = ResizeArray<int>()
-    let texts = ResizeArray<string>()
+    new () = MixedBag (ResizeArray ())
     member _.Add (number : int) = numbers.Add number
     member _.Add (text : string) = texts.Add text
     interface IEnumerable<int> with
         member _.GetEnumerator () : IEnumerator<int> = numbers.GetEnumerator ()
-    interface IEnumerable<string> with
-        member _.GetEnumerator () : IEnumerator<string> = texts.GetEnumerator ()
-    interface IEnumerable with
-        member _.GetEnumerator () : IEnumerator = texts.GetEnumerator ()
 
 type MixedBags = { Texts : MixedBag; Numbers : MixedBag }
 
@@ -56,19 +46,13 @@ type ValueBagBuilder =
 /// A collection of texts whose builder cannot be closed over them, so it is built through its constructor
 [<CollectionBuilder(typeof<ValueBagBuilder>, "CreateRange")>]
 type TextBag (items : IEnumerable<string>) =
-    interface IEnumerable<string> with
-        member _.GetEnumerator () : IEnumerator<string> = items.GetEnumerator ()
-    interface IEnumerable with
-        member _.GetEnumerator () : IEnumerator = (items :> IEnumerable).GetEnumerator()
+    inherit TestCollection<string> (items)
 
 /// A collection of words that only its builder, whose CreateRange method is not generic, can build
 [<CollectionBuilder(typeof<WordBagBuilder>, "CreateRange")>]
 type WordBag private (words : IEnumerable<string>) =
+    inherit TestCollection<string> (words)
     static member OfWords (words : IEnumerable<string>) = WordBag words
-    interface IEnumerable<string> with
-        member _.GetEnumerator () : IEnumerator<string> = words.GetEnumerator ()
-    interface IEnumerable with
-        member _.GetEnumerator () : IEnumerator = (words :> IEnumerable).GetEnumerator()
 
 and WordBagBuilder =
     static member CreateRange (words : IEnumerable<string>) = WordBag.OfWords words
