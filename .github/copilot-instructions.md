@@ -293,7 +293,7 @@ During the implementation, if you need some types or members defined in the othe
 * Use `Assert.HasCount`, `Assert.IsEmpty`, `Assert.ContainsSingle` and `Assert.Contains` instead of checking lengths, and `CollectionAssert` only with arrays. Use `Assert.StructurallyEquals` for F# values that contain arrays, which `Assert.AreEqual` compares by reference.
 * Mark tests with the category attributes of the library, such as `[<EditionSep2025; Lexical>]`, rather than `[<TestCategory "...">]` strings, and select them with `--filter TestCategory=<name>`.
 * Wrap a test that depends on the current culture in `use _ = new CultureScope ()`.
-* Write tests as instance members of a public `[<TestClass>]` type. F# gets no MSTest analyzers, and MSTest silently skips a module-level `[<TestMethod>]` function or a test method of a type without `[<TestClass>]`, so every MSTest project has a test calling `TestDiscoveryGuard.AssertNoProblems (typeof<SomeTests>.Assembly)`.
+* Write tests as instance members of a public `[<TestClass>]` type. F# gets no MSTest analyzers, and MSTest silently skips a module-level `[<TestMethod>]` function, a test method of a type without `[<TestClass>]` and an override of a test that is not marked `[<TestMethod>]` itself, so every MSTest project has a test calling `TestDiscoveryGuard.AssertNoProblems (typeof<SomeTests>.Assembly)`.
 * Run a new MSTest project from the `RunUnitTests` target of #file:'build/Program.fs' with `runTests <project> PlatformTrx <name>.trx ValueNone`, so that CI runs it.
 
 ## Build and Test Steps

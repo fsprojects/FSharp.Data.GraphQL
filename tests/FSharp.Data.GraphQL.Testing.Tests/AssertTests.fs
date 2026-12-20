@@ -29,7 +29,8 @@ type AssertTests () =
     member _.``WantSome failure includes the caller's message`` () =
         assertFailureContains [ "Assert.WantSome expected Some, but got None."; "The parser must return a document" ] (fun () ->
             Assert.WantSome ((None : int option), "The parser must return a document")
-            |> ignore)
+            |> ignore
+        )
 
     [<TestMethod>]
     member _.``IsSome passes on Some`` () = Assert.IsSome (Some "value", "IsSome must accept Some")
@@ -54,7 +55,8 @@ type AssertTests () =
     [<TestMethod>]
     member _.``WantValueSome fails on ValueNone`` () =
         assertFailureContains [ "Assert.WantValueSome expected ValueSome, but got ValueNone." ] (fun () ->
-            Assert.WantValueSome (ValueNone : int voption) |> ignore)
+            Assert.WantValueSome (ValueNone : int voption) |> ignore
+        )
 
     [<TestMethod>]
     member _.``IsValueSome passes on ValueSome`` () = Assert.IsValueSome (ValueSome 1, "IsValueSome must accept ValueSome")
@@ -70,7 +72,8 @@ type AssertTests () =
     [<TestMethod>]
     member _.``IsValueNone fails on ValueSome and shows the value`` () =
         assertFailureContains [ "Assert.IsValueNone expected ValueNone, but got ValueSome."; "actual: ValueSome 42" ] (fun () ->
-            Assert.IsValueNone (ValueSome 42))
+            Assert.IsValueNone (ValueSome 42)
+        )
 
     // Results
 
@@ -81,7 +84,8 @@ type AssertTests () =
     [<TestMethod>]
     member _.``WantOk fails on Error and shows the error`` () =
         assertFailureContains [ "Assert.WantOk expected Ok, but got Error."; "actual: Error \"boom\"" ] (fun () ->
-            Assert.WantOk (Error "boom" : Result<int, string>) |> ignore)
+            Assert.WantOk (Error "boom" : Result<int, string>) |> ignore
+        )
 
     [<TestMethod>]
     member _.``IsOk passes on Ok`` () = Assert.IsOk ((Ok () : Result<unit, string>), "IsOk must accept Ok")
@@ -89,7 +93,8 @@ type AssertTests () =
     [<TestMethod>]
     member _.``IsOk fails on Error and shows the error`` () =
         assertFailureContains [ "Assert.IsOk expected Ok, but got Error."; "actual: Error \"boom\"" ] (fun () ->
-            Assert.IsOk (Error "boom" : Result<int, string>))
+            Assert.IsOk (Error "boom" : Result<int, string>)
+        )
 
     [<TestMethod>]
     member _.``WantError returns the error inside Error`` () =
@@ -98,7 +103,8 @@ type AssertTests () =
     [<TestMethod>]
     member _.``WantError fails on Ok and shows the value`` () =
         assertFailureContains [ "Assert.WantError expected Error, but got Ok."; "actual: Ok 42" ] (fun () ->
-            Assert.WantError (Ok 42 : Result<int, string>) |> ignore)
+            Assert.WantError (Ok 42 : Result<int, string>) |> ignore
+        )
 
     [<TestMethod>]
     member _.``IsError passes on Error`` () =
@@ -107,7 +113,8 @@ type AssertTests () =
     [<TestMethod>]
     member _.``IsError fails on Ok and shows the value`` () =
         assertFailureContains [ "Assert.IsError expected Error, but got Ok."; "actual: Ok 42" ] (fun () ->
-            Assert.IsError (Ok 42 : Result<int, string>))
+            Assert.IsError (Ok 42 : Result<int, string>)
+        )
 
     // Equality of wrapped values
 
@@ -128,7 +135,8 @@ type AssertTests () =
     [<TestMethod>]
     member _.``SomeEquals fails on None`` () =
         assertFailureContains [ "Assert.SomeEquals expected Some, but got None."; "expected: Some 1"; "actual:   None" ] (fun () ->
-            Assert.SomeEquals (1, None))
+            Assert.SomeEquals (1, None)
+        )
 
     [<TestMethod>]
     member _.``ValueSomeEquals passes on ValueSome with a structurally equal value`` () =
@@ -147,7 +155,8 @@ type AssertTests () =
     [<TestMethod>]
     member _.``ValueSomeEquals fails on ValueNone`` () =
         assertFailureContains [ "Assert.ValueSomeEquals expected ValueSome, but got ValueNone."; "actual:   ValueNone" ] (fun () ->
-            Assert.ValueSomeEquals (1, ValueNone))
+            Assert.ValueSomeEquals (1, ValueNone)
+        )
 
     [<TestMethod>]
     member _.``OkEquals passes on Ok with a structurally equal value`` () =
@@ -166,7 +175,8 @@ type AssertTests () =
     [<TestMethod>]
     member _.``OkEquals fails on Error and shows the error`` () =
         assertFailureContains [ "Assert.OkEquals expected Ok, but got Error."; "actual:   Error \"boom\"" ] (fun () ->
-            Assert.OkEquals (1, (Error "boom" : Result<int, string>)))
+            Assert.OkEquals (1, (Error "boom" : Result<int, string>))
+        )
 
     [<TestMethod>]
     member _.``ErrorEquals passes on Error with a structurally equal error`` () =
@@ -185,7 +195,8 @@ type AssertTests () =
     [<TestMethod>]
     member _.``ErrorEquals fails on Ok and shows the value`` () =
         assertFailureContains [ "Assert.ErrorEquals expected Error, but got Ok."; "actual:   Ok 42" ] (fun () ->
-            Assert.ErrorEquals ("boom", (Ok 42 : Result<int, string>)))
+            Assert.ErrorEquals ("boom", (Ok 42 : Result<int, string>))
+        )
 
     // Structural equality
 
@@ -209,7 +220,8 @@ type AssertTests () =
     [<TestMethod>]
     member _.``StructurallyEquals notes values that render the same but differ`` () =
         assertFailureContains [ "expected: 0.3"; "actual:   0.3"; "Both values render the same" ] (fun () ->
-            Assert.StructurallyEquals (0.3, 0.1 + 0.2))
+            Assert.StructurallyEquals (0.3, 0.1 + 0.2)
+        )
 
     [<TestMethod>]
     member _.``StructurallyEquals indents the continuation lines of a multi-line value`` () =
@@ -273,12 +285,14 @@ type AssertTests () =
             | None -> Assert.FailWithData "The sample has no value"
         Assert.AreEqual (1, pick (Some 1), "FailWithData must not affect the other match cases")
         assertFailureContains [ "Assert.FailWithData was reached"; "must not produce a Int32."; "The sample has no value" ] (fun () ->
-            pick None |> ignore)
+            pick None |> ignore
+        )
 
     [<TestMethod>]
     member _.``FailWithData fails without a message`` () =
         assertFailureContains [ "Assert.FailWithData was reached: the test took a path that must not produce a String." ] (fun () ->
-            Assert.FailWithData<string>() |> ignore)
+            Assert.FailWithData<string>() |> ignore
+        )
 
     // Message layout
 

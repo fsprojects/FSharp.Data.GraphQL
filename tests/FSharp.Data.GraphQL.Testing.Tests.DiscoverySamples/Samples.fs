@@ -75,6 +75,30 @@ type TaskReturnTests () =
     /// A Task that is complete.
     override _.Create () = Task.CompletedTask
 
+/// An abstract base without the TestClass attribute whose tests the classes deriving from it override.
+[<AbstractClass>]
+type OverriddenTestsBase () =
+
+    /// Runs where the override is marked as well.
+    [<TestMethod>]
+    abstract ``overridden test`` : unit -> unit
+
+    /// Runs wherever it is overridden: unlike TestMethod, the attribute is inherited.
+    [<STATestMethod>]
+    abstract ``overridden test with an inherited attribute`` : unit -> unit
+
+/// The test class whose overrides are tests.
+[<TestClass>]
+type MarkedOverrideTests () =
+    inherit OverriddenTestsBase ()
+
+    /// Runs.
+    [<TestMethod>]
+    override _.``overridden test`` () = ()
+
+    /// Runs, although the attribute is not repeated.
+    override _.``overridden test with an inherited attribute`` () = ()
+
 /// The TestContext property MSTest sets before each test.
 [<TestClass>]
 type TestContextTests () =
@@ -158,6 +182,31 @@ type AbstractTests () =
     /// Skipped.
     [<TestMethod>]
     member _.``test in an abstract class nothing derives from`` () = ()
+
+/// A test class overriding a test without the attribute.
+[<TestClass>]
+type UnmarkedOverrideTests () =
+    inherit OverriddenTestsBase ()
+
+    /// Skipped, although it overrides a test.
+    override _.``overridden test`` () = ()
+
+    /// Runs.
+    override _.``overridden test with an inherited attribute`` () = ()
+
+/// Another test class with the same override, which is skipped here as well.
+[<TestClass>]
+type InheritedUnmarkedOverrideTests () =
+    inherit UnmarkedOverrideTests ()
+
+/// A test class overriding the skipped override with a test, which runs.
+[<TestClass>]
+type RepairedOverrideTests () =
+    inherit UnmarkedOverrideTests ()
+
+    /// Runs.
+    [<TestMethod>]
+    override _.``overridden test`` () = ()
 
 // F# rejects [<TestClass>] on a struct with FS0842, an error in Release builds; MSTest would skip the struct
 #nowarn "842"
@@ -288,6 +337,14 @@ type NonPublicTestMethodTests () =
     /// Internal.
     [<TestMethod>]
     member internal _.``internal test`` () = ()
+
+/// A test method taking a byref.
+[<TestClass>]
+type ByrefParameterTests () =
+
+    /// Takes a byref.
+    [<TestMethod>]
+    member _.``takes a byref`` (value : byref<int>) = value <- 42
 
 /// A static TestContext property (UTA031).
 [<TestClass>]
