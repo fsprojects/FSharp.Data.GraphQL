@@ -53,6 +53,11 @@ type private FakeWebSocket () =
         let gate = sendGate
         sendGate <- ValueNone
         gate |> ValueOption.iter _.SetResult()
+    /// Lets the waiting send through, and makes the later ones wait, as for a client that reads slowly
+    member this.ResumeOneSend () =
+        let gate = sendGate
+        this.BlockSends ()
+        gate |> ValueOption.iter _.SetResult()
     /// Whether a send waits for the client to read
     member _.HasWaitingSend = Volatile.Read &waitingSends > 0
     member _.EnqueueClose () = incoming.Writer.TryWrite ValueNone |> ignore
@@ -144,9 +149,10 @@ let private buildServices (executor : Executor<Root>) =
     services.AddGraphQL<Root> (executor, (fun _ -> { RequestId = "test" })) |> ignore
     services.BuildServiceProvider ()
 
-let private startEndingConnectionWith
+let private startConnectionWithTimeouts
     (connectionToken : CancellationToken)
     (gracefulCloseTimeout : TimeSpan)
+    (stalledClientTimeout : TimeSpan)
     (executor : Executor<Root>)
     (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>)
     =
@@ -164,9 +170,27 @@ let private startEndingConnectionWith
             serviceProvider,
             NullLogger.Instance,
             gracefulCloseTimeout,
+            stalledClientTimeout,
             connectionToken
         )
     { Socket = socket; Options = options; Run = connection.RunAsync (); Scope = scope }
+
+let private startEndingConnectionWith
+    (connectionToken : CancellationToken)
+    (gracefulCloseTimeout : TimeSpan)
+    (executor : Executor<Root>)
+    (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>)
+    =
+    startConnectionWithTimeouts connectionToken gracefulCloseTimeout WebSocketConnectionLimits.StalledClientTimeout executor configure
+
+/// Starts a connection that gives up on a client that takes nothing for the time, once nothing shows whether the client has left
+let private startConnectionForStalledClient (stalledClientTimeout : TimeSpan) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
+    startConnectionWithTimeouts
+        CancellationToken.None
+        WebSocketConnectionLimits.GracefulCloseTimeout
+        stalledClientTimeout
+        TestSchema.executor
+        configure
 
 let private startConnectionWith (executor : Executor<Root>) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
     startEndingConnectionWith CancellationToken.None WebSocketConnectionLimits.GracefulCloseTimeout executor configure
@@ -476,7 +500,8 @@ let ``A maximum message size that is not positive is rejected`` (maxMessageSize 
 let ``The reader stops reading from the socket while the inbox is full`` () : Task = task {
     let capacity = WebSocketConnectionLimits.IncomingMessageQueueCapacity
     let struct (gate, handler) = gatedPingHandler ()
-    let session = startConnection (withPingHandler handler)
+    // The client is not given up on, however long the server takes to handle a message: no message waits for the client
+    let session = startConnectionForStalledClient (TimeSpan.FromMilliseconds 50.0) (withPingHandler handler)
     use _ = session.Scope
     do! initialize session
     let sent = capacity * 4
@@ -607,6 +632,38 @@ let private countingPingHandler () =
 /// The size of a pong of which the sender queue holds three, so that the control loop waits with the fourth one
 let private largePongSize = WebSocketConnectionLimits.OutgoingQueueByteLimit / 4
 
+/// How many large pings are handled while the client does not read: those whose pongs the sender queue holds, and the one the
+/// control loop waits with
+let private handledWithoutReading = 3 + 1
+
+/// How many large pings fill both queues of a connection, with as many left in its socket
+let private pingsFillingQueues = WebSocketConnectionLimits.IncomingMessageQueueCapacity * 2
+
+/// How many messages the server has read from the socket once both queues are full: connection_init, the pings it handled, the
+/// pings filling the inbox, and the one the reader waits to queue
+let private readWithFullQueues = 1 + handledWithoutReading + WebSocketConnectionLimits.IncomingMessageQueueCapacity + 1
+
+/// Sends large pings without reading the pongs until both queues are full, so that the server does not read from the socket either
+let private fillQueues (session : Session) : Task = task {
+    session.Socket.BlockSends ()
+    for number in 1..pingsFillingQueues do
+        session.Socket.EnqueueText (numberedPing number largePongSize)
+    do!
+        (fun () -> session.Socket.DeliveredMessages >= readWithFullQueues)
+        |> waitUntil (fun () ->
+            $"The server read only %d{session.Socket.DeliveredMessages} messages, fewer than the %d{readWithFullQueues} it can hold"
+        )
+}
+
+/// Receives the pongs of every ping that filled the queues, in the order of the pings
+let private receiveNumberedPongs (session : Session) : Task = task {
+    let answered = ResizeArray<int> ()
+    for _ in 1..pingsFillingQueues do
+        use! pong = receive session
+        answered.Add (numberOf pong)
+    Assert.Equal<int> ([| 1..pingsFillingQueues |], answered)
+}
+
 [<Fact>]
 let ``The server handles no more messages while its client does not read, and answers all of them once it does`` () : Task = task {
     let struct (pings, handler) = countingPingHandler ()
@@ -614,30 +671,50 @@ let ``The server handles no more messages while its client does not read, and an
     use _ = session.Scope
     do! initialize session
 
-    session.Socket.BlockSends ()
-    let capacity = WebSocketConnectionLimits.IncomingMessageQueueCapacity
-    let sent = capacity * 2
-    for number in 1..sent do
-        session.Socket.EnqueueText (numberedPing number largePongSize)
-    // connection_init, the pings whose pongs the sender queue holds, the one the control loop waits with, the pings filling the
-    // inbox, and the one the reader waits to queue
-    let handled = 3 + 1
-    let readerWaiting = 1 + handled + capacity + 1
-    do!
-        (fun () -> session.Socket.DeliveredMessages >= readerWaiting)
-        |> waitUntil (fun () -> $"The server read only %d{session.Socket.DeliveredMessages} messages, fewer than the %d{readerWaiting} it can hold")
+    do! fillQueues session
     // Whatever more the server would handle or read, it does in this time: every ping is already in the socket
     do! Task.Delay 200
-    Assert.Equal (handled, pings.Value)
-    Assert.Equal (readerWaiting, session.Socket.DeliveredMessages)
+    Assert.Equal (handledWithoutReading, pings.Value)
+    Assert.Equal (readWithFullQueues, session.Socket.DeliveredMessages)
     Assert.Equal (WebSocketState.Open, session.Socket.State)
 
     session.Socket.ResumeSends ()
-    let answered = ResizeArray<int> ()
-    for _ in 1..sent do
-        use! pong = receive session
-        answered.Add (numberOf pong)
-    Assert.Equal<int> ([| 1..sent |], answered)
+    do! receiveNumberedPongs session
+    do! closeFromClient session
+    Assert.Equal (ValueSome WebSocketCloseStatus.NormalClosure, session.Socket.ServerCloseStatus)
+}
+
+[<Fact>]
+let ``A client that leaves without reading once both queues are full has its connection aborted`` () : Task = task {
+    let session = startConnectionForStalledClient (TimeSpan.FromMilliseconds 100.0) id
+    use _ = session.Scope
+    do! initialize session
+
+    do! fillQueues session
+    // The server does not read the close frame
+    session.Socket.EnqueueClose ()
+
+    do! session.Run.WaitAsync timeout
+    Assert.Equal (WebSocketState.Aborted, session.Socket.State)
+}
+
+[<Fact>]
+let ``A client that reads slowly gets everything, however long it takes, although the server does not read meanwhile`` () : Task = task {
+    let stalledClientTimeout = TimeSpan.FromSeconds 2.0
+    let session = startConnectionForStalledClient stalledClientTimeout id
+    use _ = session.Scope
+    do! initialize session
+
+    do! fillQueues session
+    // The client takes a message four times as often as it has to, until it has read for longer than it may take nothing
+    for _ in 1..6 do
+        do! Task.Delay (stalledClientTimeout / 4.0)
+        do! (fun () -> session.Socket.HasWaitingSend) |> waitUntil (fun () -> "The server did not send the next pong")
+        session.Socket.ResumeOneSend ()
+    Assert.Equal (WebSocketState.Open, session.Socket.State)
+
+    session.Socket.ResumeSends ()
+    do! receiveNumberedPongs session
     do! closeFromClient session
     Assert.Equal (ValueSome WebSocketCloseStatus.NormalClosure, session.Socket.ServerCloseStatus)
 }
@@ -822,6 +899,23 @@ let ``A client that stops reading and then sends an invalid message has its conn
     session.Socket.BlockSends ()
     session.Socket.EnqueueText """{"type":"ping"}"""
     session.Socket.EnqueueText """{"type":"unknown"}"""
+
+    do! session.Run.WaitAsync timeout
+    Assert.Equal (WebSocketState.Aborted, session.Socket.State)
+}
+
+[<Fact>]
+let ``A client that stops reading and then sends a message over the size limit has its connection aborted`` () : Task = task {
+    let sizeLimit = 2 * largePongSize
+    let session = startConnectionForStalledClient (TimeSpan.FromMilliseconds 100.0) (withSizeLimit sizeLimit)
+    use _ = session.Scope
+    do! initialize session
+
+    session.Socket.BlockSends ()
+    for number in 1..handledWithoutReading do
+        session.Socket.EnqueueText (numberedPing number largePongSize)
+    // The server reads no more after this message, and gets to it only once the client has made room for the last pong
+    session.Socket.EnqueueText (paddedMessage "ping" (sizeLimit + 1))
 
     do! session.Run.WaitAsync timeout
     Assert.Equal (WebSocketState.Aborted, session.Socket.State)

@@ -95,7 +95,7 @@ The tried and trusted `star-wars-api` also shows how to use subscriptions, but i
 
 * A client message over `GraphQLTransportWSOptions.MaxReceiveMessageSize`, 4 MiB by default, closes the connection with `1009`.
 * While about 1 MiB of messages waits for a client to read them, the server starts no operation and sends no event for it, so a client that reads slowly still gets everything. A subscription ends with an `error` message once more than 65 536 of its events wait to be sent.
-* A client that never reads on keeps its connection until it leaves or the application stops. To end such connections earlier, set a keep-alive timeout, which must leave a slow client enough time to read what waits for it and to answer the ping that follows:
+* A client that never reads on keeps its connection until it leaves or the application stops. While 16 messages of the client wait to be handled, or after one over the size limit, the server does not read from the socket and cannot see the client leave: a client that then takes nothing of what waits for it for 2 minutes is disconnected. To end such connections earlier, set a keep-alive timeout, which must leave a slow client enough time to read what waits for it and to answer the ping that follows:
 
 ```fsharp
 app.UseWebSockets (WebSocketOptions (KeepAliveTimeout = TimeSpan.FromSeconds 30.0))

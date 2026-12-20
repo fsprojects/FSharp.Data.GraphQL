@@ -230,6 +230,10 @@ type internal WebSocketMessageSender
         |> ignore
         reason.Substring (0, charsRead)
 
+    // Written by the sender loop alone
+    [<VolatileField>]
+    let mutable sentMessages = 0
+
     let closeSocket (status : WebSocketCloseStatus) (description : string) : Task = task {
         if socket |> WebSocketStates.canClose then
             // Bounded by a timeout of its own, not by the connection's token: a close requested because that token
@@ -247,6 +251,9 @@ type internal WebSocketMessageSender
         else
             logger.LogTrace ("Ignoring socket close request, since its state is neither writable nor closeable, but '{state}'", socket.State)
     }
+
+    /// How many messages the client has taken so far, which tells whether it reads.
+    member _.SentMessages = sentMessages
 
     /// <summary>
     /// Sends every queued message until the queue is completed, closing the socket at the first close request.
@@ -281,6 +288,7 @@ type internal WebSocketMessageSender
                         use _ = room
                         try
                             do! socket.SendAsync (ArraySegment<byte> json, WebSocketMessageType.Text, endOfMessage = true, cancellationToken = sendCancellation)
+                            sentMessages <- sentMessages + 1
                         with ex ->
                             logger.LogWarning (ex, "Sending a message failed; the connection is aborted")
                             closed <- true

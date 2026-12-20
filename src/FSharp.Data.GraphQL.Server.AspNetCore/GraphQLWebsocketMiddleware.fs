@@ -52,6 +52,7 @@ type GraphQLWebSocketMiddleware<'Root>
                         serviceProvider,
                         logger,
                         WebSocketConnectionLimits.GracefulCloseTimeout,
+                        WebSocketConnectionLimits.StalledClientTimeout,
                         connectionLifetime.Token
                     )
                 try
