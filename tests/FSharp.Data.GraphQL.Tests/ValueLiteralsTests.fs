@@ -5,6 +5,7 @@ open System.Text.Json.Serialization
 open Xunit
 
 open FSharp.Data.GraphQL
+open FSharp.Data.GraphQL.Server.Middleware
 open FSharp.Data.GraphQL.Types
 
 [<RequireQualifiedAccess>]
@@ -19,6 +20,9 @@ type Attendee = { UserId : string; Nickname : string option; Modes : AttendanceM
 type Meeting = { Title : string; Host : Attendee }
 
 type Draft = { Title : string; Note : string Skippable }
+
+/// A field of it can be skipped or set to null
+type Update = { Mode : AttendanceMode option Skippable; Count : int voption Skippable }
 
 /// Its flag is the CLR type of an enum, not an option around it
 type Toggle = { Flag : int voption }
@@ -63,6 +67,16 @@ let private meetingType =
 
 let private draftType =
     Define.InputObject<Draft>("Draft", [ Define.Input ("title", StringType); Define.SkippableInput ("note", StringType) ])
+
+/// The types of its skippable fields are nullable already
+let private updateType =
+    Define.InputObject<Update>(
+        "Update",
+        [
+            Define.SkippableInput ("mode", Nullable attendanceModeType)
+            Define.SkippableInput ("count", StructNullable IntType)
+        ]
+    )
 
 let private anonymousType =
     Define.InputObject<Anonymous>("Anonymous", [ Define.Input ("userId", StringType) ])
@@ -109,14 +123,16 @@ let ``Scalars without literals of their own must be printed as the strings they 
 
 [<Fact>]
 let ``Strings must be escaped and parse back to the same text`` () =
-    // The line separator is built from its code, as Fantomas writes its escape sequence out unescaped
+    // The line separator and the noncharacter are built from their codes, as Fantomas writes their escape sequences out
+    // unescaped. The parser takes the noncharacter for the end of the document when it is not escaped
     let text =
         "\"quoted\" \\ / \b \f \n \r \t \u0001 \u007F "
         + string (char 0x2028)
+        + string (char 0xFFFF)
         + " é 😀"
     let literal = print StringType text |> wantValueSome
     literal
-    |> equals "\"\\\"quoted\\\" \\\\ / \\b \\f \\n \\r \\t \\u0001 \\u007F \\u2028 é 😀\""
+    |> equals "\"\\\"quoted\\\" \\\\ / \\b \\f \\n \\r \\t \\u0001 \\u007F \\u2028\\uFFFF é 😀\""
     $"{{ field(argument: %s{literal}) }}"
     |> ParserTests.test (
         ParserTests.doc1 (ParserTests.queryWithSelection (ParserTests.fieldWithNameAndArgs "field" [ ParserTests.argString "argument" text ]))
@@ -159,6 +175,18 @@ let ``Enum values that are options themselves must be matched as they are`` () =
     print flagType (ValueNone : int voption)
     |> equals (ValueSome "UNSET")
     print flagType (ValueSome 1) |> equals (ValueSome "SET")
+
+[<Fact>]
+let ``Options that an enum of objects maps to names must be matched as they are`` () =
+    let versionType =
+        Define.Enum<obj>("Version", [ Define.EnumValue ("FIRST", box (Some 1)); Define.EnumValue ("SECOND", box 2) ])
+    print versionType (Some 1) |> equals (ValueSome "FIRST")
+    print (Nullable versionType) (Some 1) |> equals (ValueSome "FIRST")
+    print (Nullable versionType) (Some (box (Some 1)))
+    |> equals (ValueSome "FIRST")
+    // While any other option wraps a value of the enum
+    print versionType (Some 2) |> equals (ValueSome "SECOND")
+    print (Nullable versionType) (Some 2) |> equals (ValueSome "SECOND")
 
 [<Fact>]
 let ``Enum values that are options must be matched in nullable input object fields`` () =
@@ -205,7 +233,8 @@ let ``Scalar values that are options themselves must be serialized as they are``
             (fun value ->
                 match value with
                 | :? (int option) as optionalValue -> Some optionalValue
-                | _ -> None)
+                | _ -> None
+            )
         )
     print optionalIntType (Some 1) |> equals (ValueSome "1")
 
@@ -283,7 +312,26 @@ let ``Skipped fields must be absent from input objects`` () =
     |> equals (ValueSome "{title: \"Draft\", note: \"Note\"}")
 
 [<Fact>]
+let ``Skippable fields of nullable types must be printed by those types`` () =
+    print updateType { Mode = Include (Some AttendanceMode.Remote); Count = Include (ValueSome 1) }
+    |> equals (ValueSome "{mode: REMOTE, count: 1}")
+    print updateType { Mode = Include None; Count = Include ValueNone }
+    |> equals (ValueSome "{mode: null, count: null}")
+    print updateType { Mode = Skip; Count = Include (ValueSome 1) }
+    |> equals (ValueSome "{count: 1}")
+    print updateType { Mode = Include (Some AttendanceMode.Hybrid); Count = Skip }
+    |> equals ValueNone
+
+[<Fact>]
 let ``Input object without a property for a field must have no literal`` () = print anonymousType (Anonymous "1") |> equals ValueNone
+
+[<Fact>]
+let ``Object list filter must have no literal`` () =
+    // The JSON of the union is not the input object that the filter is read from
+    let filter = ObjectListFilter.Equals ({ FieldName = "name"; Value = "Bob" }, null)
+    print ObjectListFilterType filter |> equals ValueNone
+    print (Nullable ObjectListFilterType) (Some filter)
+    |> equals ValueNone
 
 [<Fact>]
 let ``Custom scalars must be printed as the JSON they serialize to`` () =
