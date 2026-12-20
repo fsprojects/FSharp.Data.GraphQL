@@ -535,12 +535,9 @@ let rec internal compileByType
             |> Result.map (fun value ->
                 if field.IsSkippable then
                     let innerType = param.ParameterType.GenericTypeArguments[0]
-                    if
-                        not (ReflectionHelper.isTypeOptional innerType)
-                        && (value = null
-                            || (innerType.IsValueType
-                                && value = Activator.CreateInstance innerType))
-                    then
+                    // The field is in the request, so only a coercion to `null` means that there is no value:
+                    // `0`, `false` and an empty `Guid` are values as well
+                    if not (ReflectionHelper.isTypeOptional innerType) && value = null then
                         Activator.CreateInstance param.ParameterType
                     else
                         let ``include``, _ = ReflectionHelper.ofSkippable param.ParameterType
