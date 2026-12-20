@@ -505,8 +505,9 @@ and ISchema =
         /// abstract type.
         abstract IsPossibleType : AbstractDef -> ObjectDef -> bool
 
-        /// Returns an introspected representation of current schema. It must be the same instance until the schema changes:
-        /// validation results are cached for the instance, so with a new one on every call they would never be found.
+        /// Returns an introspected representation of current schema. It must be the same instance until the schema changes, and
+        /// a new one after that, while the instances already returned stay as they are: validation results are cached for the
+        /// instance, so with a new one on every call they would never be found, and with a changed one they would be outdated.
         abstract Introspected : Introspection.IntrospectionSchema
 
         /// Returns a function called when errors occurred during query execution.
