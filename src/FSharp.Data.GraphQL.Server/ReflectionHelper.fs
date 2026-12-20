@@ -4,13 +4,13 @@
 namespace FSharp.Data.GraphQL
 
 open System
-open System.Reflection
-open FSharp.Reflection
 open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Collections.Immutable
 open System.Linq
+open System.Reflection
 open System.Runtime.CompilerServices
+open FSharp.Reflection
 open FsToolkit.ErrorHandling
 open FSharp.Data.GraphQL.Types
 open FSharp.Quotations
