@@ -33,6 +33,37 @@ type TestDiscoveryGuardTests () =
         problems
         |> List.map (fun problem -> struct (problem.MemberName.Substring samplesNamespace.Length, problem.Kind))
 
+    // What the guard reports of the samples: each broken one and nothing else, written alphabetically by the member name
+    static let brokenSamples = [
+        struct ("AbstractTestContextTests.TestContext", DiscoveryProblemKind.InvalidTestContextProperty)
+        struct ("AbstractTests.test in an abstract class nothing derives from", DiscoveryProblemKind.AbstractTestClass)
+        struct ("BrokenInheritedTestsBase.inherited internal test", DiscoveryProblemKind.NonPublicTestMethod)
+        struct ("BrokenInheritedTestsBase.inherited static test", DiscoveryProblemKind.StaticTestMethod)
+        struct ("ByrefParameterTests.takes a byref", DiscoveryProblemKind.ByrefParameter)
+        struct ("GenericInternalTestsBase`1.generic internal test", DiscoveryProblemKind.NonPublicTestMethod)
+        struct ("GenericReturnTestsBase`1.returns the type argument", DiscoveryProblemKind.UnsupportedReturnType)
+        struct ("GenericStaticTestsBase`1.generic static test", DiscoveryProblemKind.StaticTestMethod)
+        struct ("GenericTests`1", DiscoveryProblemKind.GenericTestClass)
+        struct ("MissingTestClassTests.test without TestClass", DiscoveryProblemKind.MissingTestClass)
+        struct ("ModuleLevelTests.module-level test", DiscoveryProblemKind.ModuleLevelTestMethod)
+        struct ("ModuleLevelTests.module-level test with a derived attribute", DiscoveryProblemKind.ModuleLevelTestMethod)
+        struct ("ModuleMarkedTestClass.module-level test in a module marked TestClass", DiscoveryProblemKind.ModuleLevelTestMethod)
+        struct ("ModuleTestContext.TestContext", DiscoveryProblemKind.InvalidTestContextProperty)
+        struct ("NonPublicModuleMarkedTestClass", DiscoveryProblemKind.NonPublicTestClass)
+        struct ("NonPublicTestMethodTests.internal test", DiscoveryProblemKind.NonPublicTestMethod)
+        struct ("NonPublicTests", DiscoveryProblemKind.NonPublicTestClass)
+        struct ("SetOnlyTestContextTests.TestContext", DiscoveryProblemKind.InvalidTestContextProperty)
+        struct ("StaticTestContextTests.TestContext", DiscoveryProblemKind.InvalidTestContextProperty)
+        struct ("StaticTestMethodTests.static test", DiscoveryProblemKind.StaticTestMethod)
+        struct ("StructTests", DiscoveryProblemKind.ValueTypeTestClass)
+        struct ("UnmarkedDerivedTestsBase.test of a base whose derived class has no mark", DiscoveryProblemKind.AbstractTestClass)
+        struct ("UnmarkedOverrideTests.overridden test", DiscoveryProblemKind.MissingTestMethod)
+        struct ("UnsupportedReturnTypeTests.is async void", DiscoveryProblemKind.UnsupportedReturnType)
+        struct ("UnsupportedReturnTypeTests.returns Async", DiscoveryProblemKind.UnsupportedReturnType)
+        struct ("UnsupportedReturnTypeTests.returns Task of unit", DiscoveryProblemKind.UnsupportedReturnType)
+        struct ("UnsupportedReturnTypeTests.returns int", DiscoveryProblemKind.UnsupportedReturnType)
+    ]
+
     static let attributeWithoutArguments (attribute : Type) =
         CustomAttributeBuilder (nonNull (attribute.GetConstructor Type.EmptyTypes), [||])
 
@@ -89,37 +120,9 @@ type TestDiscoveryGuardTests () =
 
     [<TestMethod>]
     member _.``The guard reports exactly the broken samples`` () =
-        let expected = [
-            struct ("AbstractTestContextTests.TestContext", DiscoveryProblemKind.InvalidTestContextProperty)
-            struct ("AbstractTests.test in an abstract class nothing derives from", DiscoveryProblemKind.AbstractTestClass)
-            struct ("BrokenInheritedTestsBase.inherited internal test", DiscoveryProblemKind.NonPublicTestMethod)
-            struct ("BrokenInheritedTestsBase.inherited static test", DiscoveryProblemKind.StaticTestMethod)
-            struct ("ByrefParameterTests.takes a byref", DiscoveryProblemKind.ByrefParameter)
-            struct ("GenericInternalTestsBase`1.generic internal test", DiscoveryProblemKind.NonPublicTestMethod)
-            struct ("GenericReturnTestsBase`1.returns the type argument", DiscoveryProblemKind.UnsupportedReturnType)
-            struct ("GenericStaticTestsBase`1.generic static test", DiscoveryProblemKind.StaticTestMethod)
-            struct ("GenericTests`1", DiscoveryProblemKind.GenericTestClass)
-            struct ("MissingTestClassTests.test without TestClass", DiscoveryProblemKind.MissingTestClass)
-            struct ("ModuleLevelTests.module-level test", DiscoveryProblemKind.ModuleLevelTestMethod)
-            struct ("ModuleLevelTests.module-level test with a derived attribute", DiscoveryProblemKind.ModuleLevelTestMethod)
-            struct ("ModuleMarkedTestClass.module-level test in a module marked TestClass", DiscoveryProblemKind.ModuleLevelTestMethod)
-            struct ("ModuleTestContext.TestContext", DiscoveryProblemKind.InvalidTestContextProperty)
-            struct ("NonPublicModuleMarkedTestClass", DiscoveryProblemKind.NonPublicTestClass)
-            struct ("NonPublicTestMethodTests.internal test", DiscoveryProblemKind.NonPublicTestMethod)
-            struct ("NonPublicTests", DiscoveryProblemKind.NonPublicTestClass)
-            struct ("SetOnlyTestContextTests.TestContext", DiscoveryProblemKind.InvalidTestContextProperty)
-            struct ("StaticTestContextTests.TestContext", DiscoveryProblemKind.InvalidTestContextProperty)
-            struct ("StaticTestMethodTests.static test", DiscoveryProblemKind.StaticTestMethod)
-            struct ("StructTests", DiscoveryProblemKind.ValueTypeTestClass)
-            struct ("UnmarkedOverrideTests.overridden test", DiscoveryProblemKind.MissingTestMethod)
-            struct ("UnsupportedReturnTypeTests.is async void", DiscoveryProblemKind.UnsupportedReturnType)
-            struct ("UnsupportedReturnTypeTests.returns Async", DiscoveryProblemKind.UnsupportedReturnType)
-            struct ("UnsupportedReturnTypeTests.returns Task of unit", DiscoveryProblemKind.UnsupportedReturnType)
-            struct ("UnsupportedReturnTypeTests.returns int", DiscoveryProblemKind.UnsupportedReturnType)
-        ]
         // Sorted the same way on both sides: the guard orders by member name, the expectation is written alphabetically
         Assert.StructurallyEquals (
-            expected
+            brokenSamples
             |> List.sortWith (fun struct (left, _) struct (right, _) -> String.CompareOrdinal (left, right)),
             namesAndKinds (TestDiscoveryGuard.FindProblems samplesAssembly),
             "The guard must report each broken sample, and nothing else"
@@ -204,6 +207,25 @@ type TestDiscoveryGuardTests () =
     member _.``A test of an abstract test class nothing derives from is told to derive one`` () =
         let problem =
             problemOf (TestDiscoveryGuard.FindProblems samplesAssembly) "AbstractTests.test in an abstract class nothing derives from"
+        Assert.EndsWith (deriveTestClass, problem.Message, StringComparison.Ordinal, "The message must name the fix")
+
+    [<TestMethod>]
+    member _.``A TestClass attribute declared inherited marks the classes deriving from its class`` () =
+        // MSTest takes the mark of the base for the one of the derived class: it runs the test of the base there
+        Assert.IsEmpty (
+            TestDiscoveryGuard.FindProblems [ typeof<InheritedMarkTestsBase>; typeof<InheritedMarkTests> ],
+            "The test of a base marked with an inherited TestClass attribute runs in the derived class that has no mark of its own"
+        )
+
+    [<TestMethod>]
+    member _.``The built-in TestClass attribute does not mark the classes deriving from its class`` () =
+        let problems = TestDiscoveryGuard.FindProblems [ typeof<UnmarkedDerivedTestsBase>; typeof<UnmarkedDerivedTests> ]
+        let problem = Assert.ContainsSingle (problems, "The guard must report only the test of the abstract base")
+        Assert.AreEqual (
+            DiscoveryProblemKind.AbstractTestClass,
+            problem.Kind,
+            "The test of an abstract base must be reported: the derived class has no mark of its own, and the built-in attribute is not inherited"
+        )
         Assert.EndsWith (deriveTestClass, problem.Message, StringComparison.Ordinal, "The message must name the fix")
 
     [<TestMethod>]
@@ -572,6 +594,8 @@ type TestDiscoveryGuardTests () =
                 typeof<ValidTests>
                 typeof<InheritedTestsBase>
                 typeof<InheritedTests>
+                typeof<InheritedMarkTestsBase>
+                typeof<InheritedMarkTests>
                 typedefof<GenericTestsBase<_>>
                 typeof<ClosedGenericTests>
                 typedefof<GenericReturnTestsBase<_>>
@@ -592,7 +616,7 @@ type TestDiscoveryGuardTests () =
         let message =
             failureOf (fun () -> TestDiscoveryGuard.AssertNoProblems (samplesAssembly, "The samples are broken on purpose"))
         Assert.Contains (
-            "TestDiscoveryGuard found 26 problem(s) in FSharp.Data.GraphQL.Testing.Tests.DiscoverySamples that make MSTest skip or reject tests.",
+            $"TestDiscoveryGuard found %d{brokenSamples.Length} problem(s) in FSharp.Data.GraphQL.Testing.Tests.DiscoverySamples that make MSTest skip or reject tests.",
             message,
             StringComparison.Ordinal,
             "The failure must count the problems and name the assembly"

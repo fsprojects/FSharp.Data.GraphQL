@@ -2,6 +2,7 @@
 // them: this assembly is not a test application.
 namespace FSharp.Data.GraphQL.Testing.Tests.DiscoverySamples
 
+open System
 open System.Runtime.CompilerServices
 open System.Threading.Tasks
 open Microsoft.VisualStudio.TestTools.UnitTesting
@@ -43,6 +44,23 @@ type InheritedTestsBase () =
 [<TestClass>]
 type InheritedTests () =
     inherit InheritedTestsBase ()
+
+/// A TestClass attribute that the classes deriving from a marked one inherit, which the built-in attribute does not.
+[<AttributeUsage (AttributeTargets.Class, AllowMultiple = false, Inherited = true)>]
+type InheritedTestClassAttribute () =
+    inherit TestClassAttribute ()
+
+/// An abstract base marked with the inherited attribute, whose test runs through the derived class that has no mark of its own.
+[<InheritedTestClass; AbstractClass>]
+type InheritedMarkTestsBase () =
+
+    /// Runs as a test of InheritedMarkTests.
+    [<TestMethod>]
+    member _.``test of an inherited mark`` () = ()
+
+/// The test class that is marked through its base class only.
+type InheritedMarkTests () =
+    inherit InheritedMarkTestsBase ()
 
 /// A generic abstract base whose test runs through the test class closing it.
 [<AbstractClass>]
@@ -183,6 +201,18 @@ type AbstractTests () =
     /// Skipped.
     [<TestMethod>]
     member _.``test in an abstract class nothing derives from`` () = ()
+
+/// An abstract test class marked with the built-in attribute, which the class deriving from it does not inherit.
+[<TestClass; AbstractClass>]
+type UnmarkedDerivedTestsBase () =
+
+    /// Skipped: the derived class is no test class.
+    [<TestMethod>]
+    member _.``test of a base whose derived class has no mark`` () = ()
+
+/// A class that has no TestClass attribute of its own, and gets none from its base class.
+type UnmarkedDerivedTests () =
+    inherit UnmarkedDerivedTestsBase ()
 
 /// A test class overriding a test without the attribute.
 [<TestClass>]

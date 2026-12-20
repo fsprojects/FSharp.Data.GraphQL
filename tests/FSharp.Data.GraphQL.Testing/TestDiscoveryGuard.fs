@@ -112,6 +112,12 @@ type DiscoveryProblem = {
 /// derives from, so a method returning a type parameter is valid when that closure makes it <c>Task</c> or <c>ValueTask</c>.
 /// </para>
 /// <para>
+/// The mark is not inherited by the classes deriving from a marked one, because
+/// <see cref="T:Microsoft.VisualStudio.TestTools.UnitTesting.TestClassAttribute"/> is declared so. An attribute derived from it
+/// that is declared inherited, with <see cref="T:System.AttributeUsageAttribute"/> and <c>Inherited = true</c>, marks the classes
+/// deriving from the marked one as well, and the guard counts them as test classes like MSTest does.
+/// </para>
+/// <para>
 /// MSTest runs internal test classes and internal test methods as well when the assembly of the test class is marked with
 /// <see cref="T:Microsoft.VisualStudio.TestTools.UnitTesting.DiscoverInternalsAttribute"/>, and the guard accepts them there.
 /// Tests of any other visibility, such as <c>private</c> or <c>protected internal</c> ones of a C# base class, stay rejected.
@@ -163,8 +169,10 @@ type TestDiscoveryGuard private () =
                 SourceConstructFlags.Module
         )
 
-    // TestClassAttribute is not inherited: MSTest wants it on the class it instantiates
-    static let hasTestClass (type' : Type) = type'.IsDefined (typeof<TestClassAttribute>, false)
+    // MSTest takes the attribute of a base class for the one of the derived class when the attribute type is declared inherited.
+    // TestClassAttribute itself is not, so it is wanted on the class MSTest instantiates, but an attribute derived from it may be
+    // declared with `AttributeUsage (Inherited = true)`. `inherit = true` leaves that to each attribute type, as MSTest does
+    static let hasTestClass (type' : Type) = type'.IsDefined (typeof<TestClassAttribute>, true)
 
     // Derived attributes such as DataTestMethod and STATestMethod mark test methods too
     static let isTestMethod (method : MethodInfo) = method.IsDefined (typeof<TestMethodAttribute>, true)
