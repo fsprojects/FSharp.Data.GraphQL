@@ -355,7 +355,7 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
             ctx.Response.Headers.CacheControl <- PersistedQueries.notSupportedCacheControl
             // Only the errors, as Apollo Server answers: Apollo Client 4 takes a result with any other top-level member than
             // data, errors and extensions for no GraphQL result at all, and then never falls back to the full query
-            let response = {| errors = [ PersistedQueries.notSupportedError ] |}
+            let response = struct {| errors = [ PersistedQueries.notSupportedError ] |}
             // HTTP 200 as Apollo Server answers, so that the client's handling of other statuses cannot mask the error;
             // the error result stops the request from going any further
             Error (TypedResults.Ok response :> IResult)
