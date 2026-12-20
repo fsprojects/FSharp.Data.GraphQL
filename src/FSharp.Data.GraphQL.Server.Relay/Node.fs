@@ -22,6 +22,36 @@ open FSharp.Data.GraphQL.Types
 module GlobalId =
 
     /// <summary>
+    /// Decodes a Relay global node identifier into its component parts as UTF-8 text, both of them slices of one buffer, so
+    /// that a part that is only compared or parsed does not become a string.
+    /// </summary>
+    /// <param name="id">The base64-encoded global ID string.</param>
+    /// <returns>The bytes of the type name and of the local ID, or <c>ValueNone</c> as <see cref="fromGlobalId"/> defines it.</returns>
+    let internal tryDecodeGlobalId (id : string) : struct (ReadOnlyMemory<byte> * ReadOnlyMemory<byte>) voption =
+        // A null ID can only come from a caller that bypasses the non-nullable signature, such as C# code
+        if String.IsNullOrEmpty id then
+            ValueNone
+        else
+            // Base64 writes every 3 bytes as 4 characters, so the decoded bytes never outnumber three quarters
+            // of the characters; whitespace, which the decoder skips, only makes them fewer
+            let bytes = Array.zeroCreate<byte> (id.Length / 4 * 3)
+            // TryFromBase64String reports malformed input through its result, while FromBase64String throws
+            match Convert.TryFromBase64String (id, bytes.AsSpan ()) with
+            | false, _ -> ValueNone
+            | true, written ->
+                let decoded = ReadOnlyMemory<byte> (bytes, 0, written)
+                // toGlobalId always writes valid UTF-8, so other bytes are rejected instead of being decoded
+                // into U+FFFD replacement characters, which would map different IDs to the same text
+                if not (Utf8.IsValid decoded.Span) then
+                    ValueNone
+                else
+                    // ':' is ASCII and UTF-8 never uses ASCII bytes inside a multi-byte sequence,
+                    // so the first ':' byte is the first ':' character
+                    match decoded.Span.IndexOf (byte ':') with
+                    | -1 -> ValueNone
+                    | separator -> ValueSome (struct (decoded.Slice (0, separator), decoded.Slice (separator + 1)))
+
+    /// <summary>
     /// Parses a Relay global node identifier into its component parts.
     /// </summary>
     /// <param name="id">The base64-encoded global ID string.</param>
@@ -39,29 +69,8 @@ module GlobalId =
     /// </remarks>
     /// <seealso cref="toGlobalId"/>
     let fromGlobalId (id : string) : (string * string) voption =
-        // A null ID can only come from a caller that bypasses the non-nullable signature, such as C# code
-        if String.IsNullOrEmpty id then
-            ValueNone
-        else
-            // Base64 writes every 3 bytes as 4 characters, so the decoded bytes never outnumber three quarters
-            // of the characters; whitespace, which the decoder skips, only makes them fewer
-            let bytes = Array.zeroCreate<byte> (id.Length / 4 * 3)
-            // TryFromBase64String reports malformed input through its result, while FromBase64String throws
-            match Convert.TryFromBase64String (id, bytes.AsSpan ()) with
-            | false, _ -> ValueNone
-            | true, written ->
-                let decoded = ReadOnlySpan<byte> (bytes, 0, written)
-                // toGlobalId always writes valid UTF-8, so other bytes are rejected instead of being decoded
-                // into U+FFFD replacement characters, which would map different IDs to the same text
-                if not (Utf8.IsValid decoded) then
-                    ValueNone
-                else
-                    // ':' is ASCII and UTF-8 never uses ASCII bytes inside a multi-byte sequence,
-                    // so the first ':' byte is the first ':' character
-                    match decoded.IndexOf (byte ':') with
-                    | -1 -> ValueNone
-                    | separator ->
-                        ValueSome (Encoding.UTF8.GetString (decoded.Slice (0, separator)), Encoding.UTF8.GetString (decoded.Slice (separator + 1)))
+        tryDecodeGlobalId id
+        |> ValueOption.map (fun struct (typeName, localId) -> Encoding.UTF8.GetString typeName.Span, Encoding.UTF8.GetString localId.Span)
 
     /// <summary>
     /// Active pattern for matching and deconstructing Relay global IDs.
