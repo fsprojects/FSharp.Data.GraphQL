@@ -2,11 +2,13 @@
 module FSharp.Data.GraphQL.Tests.ValidationCacheTests.KeyTests
 
 open System
+open System.Runtime.CompilerServices
 open Xunit
 
 open FSharp.Data.GraphQL.Ast
 open FSharp.Data.GraphQL.Parser
 open FSharp.Data.GraphQL.Types
+open FSharp.Data.GraphQL.Types.Introspection
 open FSharp.Data.GraphQL.Validation
 
 [<Fact>]
@@ -50,6 +52,37 @@ let ``Keys of one document and two schema instances are different`` () =
     Assert.Equal (first, second)
 
     Assert.NotEqual (ValidationResultKey (first, document), ValidationResultKey (second, document))
+
+[<Fact>]
+let ``Keys of one document and two schema instances with equal hash codes are different`` () =
+    // A hash code only buckets the keys, and any two keys can share one, so equality must compare the schemas
+    let document = parse "{ f(x: 1) }"
+    let first = ValidationResultKey (introspected (createSchema (Define.Input ("x", Nullable IntType))), document, 42)
+    let second = ValidationResultKey (introspected (createSchema (Define.Input ("x", Nullable IntType))), document, 42)
+    // The test requires keys with equal hash codes
+    Assert.Equal (first.GetHashCode (), second.GetHashCode ())
+
+    Assert.NotEqual (first, second)
+
+/// <summary>Creates the key of a schema that nothing else refers to, with a weak reference to the schema</summary>
+[<MethodImpl(MethodImplOptions.NoInlining)>]
+let private keyOfDroppedSchema () =
+    let schema = introspected (createSchema (Define.Input ("x", Nullable IntType)))
+    struct (WeakReference<IntrospectionSchema> schema, ValidationResultKey (schema, parse "{ f(x: 1) }"))
+
+[<Fact>]
+let ``Key does not keep its schema alive`` () =
+    // A cache holds the keys of its entries after the application has dropped a schema, and the schema takes far more memory
+    // than the documents and errors that the cache counts
+    let struct (schema, key) = keyOfDroppedSchema ()
+
+    GC.Collect ()
+    GC.WaitForPendingFinalizers ()
+    GC.Collect ()
+
+    let isAlive, _ = schema.TryGetTarget ()
+    Assert.False (isAlive, "Expected the schema to be collected while its key is alive")
+    GC.KeepAlive key
 
 /// <summary>Creates the key of the document <c>{ f(x: value) }</c>, whatever of the value the parser can read</summary>
 let private keyOfValue (value : InputValue) =

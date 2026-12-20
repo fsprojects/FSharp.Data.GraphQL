@@ -215,12 +215,33 @@ module internal DocumentHashing =
         struct (acc.State, acc.Size)
 
 /// <summary>
+/// Gives each schema instance a number, by which a <see cref="ValidationResultKey"/> identifies its schema.
+/// </summary>
+/// <remarks>
+/// A cache holds a key until its entry expires or is evicted, and a schema takes far more memory than the documents and
+/// errors whose size a cache bounds. A key that referred to its schema would keep alive every schema that an application has
+/// replaced, per tenant or when reloading it, with memory that the cache does not count. The numbers are never given
+/// again, so two keys have the same number only for the same instance.
+/// </remarks>
+module private SchemaNumbering =
+
+    let private numbers = ConditionalWeakTable<IntrospectionSchema, obj> ()
+
+    let mutable private last = 0L
+
+    let private createNumber =
+        ConditionalWeakTable<IntrospectionSchema, obj>.CreateValueCallback (fun _ -> box (Interlocked.Increment &last))
+
+    /// Returns the number of the schema instance, which it keeps for as long as the instance lives
+    let numberOf (schema : IntrospectionSchema) = unbox<int64> (numbers.GetValue (schema, createNumber))
+
+/// <summary>
 /// Identifies the result of validating a GraphQL document against a schema.
 /// </summary>
 /// <remarks>
 /// <para>
-/// Two keys are equal only when they hold the same schema instance and structurally equal documents, so a cache never
-/// serves the result of one document for another, nor the result for one schema for another.
+/// Two keys are equal only when they are for the same schema instance and hold structurally equal documents, so a cache
+/// never serves the result of one document for another, nor the result for one schema for another.
 /// </para>
 /// <para>
 /// Hash codes only bucket the keys: to find a key, a cache compares it with every key of the same hash code. If clients
@@ -231,7 +252,8 @@ module internal DocumentHashing =
 /// </para>
 /// <para>
 /// A key keeps its document alive for as long as a cache holds the key; <see cref="ValidationResultKey.DocumentSize"/>
-/// measures it, so that a cache can bound the memory it holds.
+/// measures it, so that a cache can bound the memory it holds. It does not keep its schema alive, which a cache does not
+/// measure and an application may replace while the cache still holds the key.
 /// </para>
 /// <para>
 /// It is a class, because an <see cref="IMemoryCache"/> takes its keys as objects and would box a struct at every use.
@@ -239,9 +261,10 @@ module internal DocumentHashing =
 /// </remarks>
 [<Sealed>]
 type ValidationResultKey =
-    /// The schema the document is validated against, identified by reference: hashing or comparing its structure would
-    /// take time proportional to the size of the whole schema on every request.
-    val Schema : IntrospectionSchema
+    /// The number of the schema the document is validated against, which identifies the schema instance: hashing or
+    /// comparing its structure would take time proportional to the size of the whole schema on every request, and holding
+    /// the instance would keep a schema alive that the application has dropped.
+    val private schemaNumber : int64
 
     /// The validated document, compared structurally.
     val Document : Document
@@ -258,9 +281,10 @@ type ValidationResultKey =
     /// <param name="document">The validated document.</param>
     new (schema : IntrospectionSchema, document : Document) =
         let struct (documentHash, documentSize) = DocumentHashing.hashAndMeasure document
-        let hash = DocumentHashing.mix documentHash (uint64 (RuntimeHelpers.GetHashCode schema))
+        let schemaNumber = SchemaNumbering.numberOf schema
+        let hash = DocumentHashing.mix documentHash (uint64 schemaNumber)
         {
-            Schema = schema
+            schemaNumber = schemaNumber
             Document = document
             DocumentSize = documentSize
             hashCode = int hash ^^^ int (hash >>> 32)
@@ -273,20 +297,20 @@ type ValidationResultKey =
     internal new (schema : IntrospectionSchema, document : Document, hashCode : int) =
         let struct (_, documentSize) = DocumentHashing.hashAndMeasure document
         {
-            Schema = schema
+            schemaNumber = SchemaNumbering.numberOf schema
             Document = document
             DocumentSize = documentSize
             hashCode = hashCode
         }
 
-    /// <summary>Indicates whether both keys hold the same schema instance and structurally equal documents.</summary>
+    /// <summary>Indicates whether both keys are for the same schema instance and hold structurally equal documents.</summary>
     /// <param name="other">The key to compare with.</param>
     member key.Equals (other : ValidationResultKey | null) =
         match other with
         | null -> false
         | other ->
             key.hashCode = other.hashCode
-            && obj.ReferenceEquals (key.Schema, other.Schema)
+            && key.schemaNumber = other.schemaNumber
             // Requests with the same query text usually parse it again, which makes equal documents that are not the same instance
             && (obj.ReferenceEquals (key.Document, other.Document)
                 || EqualityComparer<Document>.Default.Equals (key.Document, other.Document))
