@@ -282,6 +282,32 @@ let ``Cancelling the worker ends it before the next event, however many of them 
 }
 
 [<Fact>]
+let ``The source is unsubscribed before the error of a subscription waits for room`` () : Task = task {
+    use subject = new Subject<int> ()
+    let payloads =
+        { new ISubscriptionPayloads<int> with
+            member _.TryAbsorbBeforeInitial _ = false
+            member _.Initial () = ValueNone
+            member _.Translate _ = raise (InvalidOperationException "Boom translating")
+            member _.Final () = ValueNone
+        }
+    let room = TaskCompletionSource TaskCreationOptions.RunContinuationsAsynchronously
+    let harness = Harness (subject, payloads, room = room.Task)
+    let run = harness.Run ()
+    waitFor (fun () -> subject.HasObservers) 100 "The worker did not subscribe to the source in time"
+
+    subject.OnNext 1
+    waitFor (fun () -> harness.WaitsForRoom) 100 "The worker did not report the failed translation in time"
+    // Nobody reads the events any more, so they would only pile up until the client reads
+    Assert.False (subject.HasObservers, "The source must be unsubscribed once the subscription has failed")
+
+    room.SetResult ()
+    do! run.WaitAsync timeout
+    Assert.Equal<string> ([| "error" |], harness.SentMessages () |> Seq.map kindOf)
+    harness.InboxEvents () |> equals [ SubscriptionEnded (subscriptionId, generation) ]
+}
+
+[<Fact>]
 let ``The end of a subscription is reported before its last message is queued`` () : Task = task {
     let inbox = Channel.CreateUnbounded<ConnectionEvent> ()
     let queued = ResizeArray<struct (string * int)> ()
