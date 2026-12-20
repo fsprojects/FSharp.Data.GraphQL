@@ -50,6 +50,18 @@ module internal WebSocketConnectionLimits =
     let OutgoingQueueByteLimit = 1024 * 1024
 
     /// <summary>
+    /// How many bytes of a message are sent to the client at once: a larger message is sent in fragments of this size.
+    /// </summary>
+    /// <remarks>
+    /// The client receives the fragments as one message. Every fragment the socket takes shows that the client reads, which is what
+    /// <see cref="StalledClientTimeout"/> waits for, whereas a whole message is taken only once the client has taken all of it: a large result over a
+    /// slow network could take longer than that, although the client reads all the time. The value is small enough for any network that works at all
+    /// to take a fragment in that time, and large enough for the few bytes of a frame header to cost nothing.
+    /// </remarks>
+    [<Literal>]
+    let SendFragmentSize = 64 * 1024
+
+    /// <summary>
     /// How many events of a subscription may wait to be sent before the subscription ends with an error.
     /// </summary>
     /// <remarks>
@@ -66,7 +78,7 @@ module internal WebSocketConnectionLimits =
     let GracefulCloseTimeout = TimeSpan.FromSeconds 5.0
 
     /// <summary>
-    /// How long a client may take none of the messages that wait for it, while the connection does not read from its socket, before the socket is aborted.
+    /// How long a client may take nothing of what waits for it, while the connection does not read from its socket, before the socket is aborted.
     /// </summary>
     /// <remarks>
     /// <para>
@@ -75,8 +87,9 @@ module internal WebSocketConnectionLimits =
     /// <see cref="OutgoingQueueByteLimit"/> bytes wait for it already, the connection of a client that has left without reading them would never end.
     /// </para>
     /// <para>
-    /// The time starts again with every message that the client takes, and the time that an operation runs does not count, so a client that reads slowly
-    /// still gets everything. The value leaves time for one large result over a slow network, or for a device that is asleep for a moment.
+    /// The time starts again with every fragment of a message that the client takes (see <see cref="SendFragmentSize"/>), and the time that an
+    /// operation runs does not count, so a client that reads slowly still gets everything, however large a result is. The value leaves time for one
+    /// fragment over a slow network, or for a device that is asleep for a moment.
     /// </para>
     /// </remarks>
     let StalledClientTimeout = TimeSpan.FromMinutes 2.0
@@ -111,7 +124,7 @@ type internal GraphQLWebSocketConnection<'Root>
     /// How long the client may take to read what still waits for it once the connection ends, and then to answer the close.
     /// </param>
     /// <param name="stalledClientTimeout">
-    /// How long the client may take none of the messages that wait for it while the connection does not read from the socket.
+    /// How long the client may take nothing of what waits for it while the connection does not read from the socket.
     /// </param>
     /// <param name="connectionToken">Cancelled when the request is aborted or the application stops.</param>
     (
@@ -160,7 +173,7 @@ type internal GraphQLWebSocketConnection<'Root>
             options.WebsocketOptions.MaxReceiveMessageSize,
             logger
         )
-    let sender = WebSocketMessageSender (socket, gracefulCloseTimeout, logger)
+    let sender = WebSocketMessageSender (socket, WebSocketConnectionLimits.SendFragmentSize, gracefulCloseTimeout, logger)
     // Whether the reader loop reads from the socket, which is what shows that the client has left. It does not while it waits for
     // room in the inbox, nor after a message over the size limit. Written by the reader loop alone
     [<VolatileField>]
@@ -175,15 +188,15 @@ type internal GraphQLWebSocketConnection<'Root>
 
     /// Waits until the client has made the room that the control loop waits for. The control loop takes no message from the inbox
     /// meanwhile, so the reader may have to wait too, and then nothing shows whether the client has left: one that takes nothing
-    /// for the whole time is given up on, as if it had.
+    /// for the whole time is given up on, as if it had. A fragment of a message counts, so that a client that takes a large one slowly is not.
     let waitForClient (room : Task) : Task = task {
         while not room.IsCompleted do
-            let sentMessages = sender.SentMessages
+            let sentFragments = sender.SentFragments
             try
                 do! room.WaitAsync stalledClientTimeout
             with :? TimeoutException ->
-                if not isReading && sender.SentMessages = sentMessages then
-                    logger.LogWarning ("Aborting the WebSocket of a client that has taken none of the messages waiting for it for {timeout}", stalledClientTimeout)
+                if not isReading && sender.SentFragments = sentFragments then
+                    logger.LogWarning ("Aborting the WebSocket of a client that has taken nothing of what waits for it for {timeout}", stalledClientTimeout)
                     sendCancellation.Cancel ()
         do! room
     }

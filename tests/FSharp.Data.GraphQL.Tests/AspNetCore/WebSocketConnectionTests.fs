@@ -1,6 +1,7 @@
 module FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketConnectionTests
 
 open System
+open System.IO
 open System.Net.WebSockets
 open System.Text
 open System.Text.Json
@@ -26,14 +27,16 @@ let private timeout = TimeSpan.FromSeconds 10.0
 
 /// <summary>
 /// A socket whose client side is scripted by the test: text frames and a close frame are queued for the server to
-/// receive, every frame the server sends is recorded, and a server-initiated close is answered by the client the way
-/// a managed socket would, by completing the pending receive with a close frame.
+/// receive, every message the server sends is recorded once all its fragments have arrived, and a server-initiated
+/// close is answered by the client the way a managed socket would, by completing the pending receive with a close frame.
 /// </summary>
 type private FakeWebSocket () =
     inherit WebSocket ()
 
     let incoming = Channel.CreateUnbounded<byte[] voption> ()
     let sent = Channel.CreateUnbounded<string> ()
+    // The fragments of the message the server is sending, until the last one arrives
+    let fragments = new MemoryStream ()
     let mutable state = WebSocketState.Open
     let mutable serverCloseStatus = ValueNone
     let mutable serverCloseReason : string | null = null
@@ -44,10 +47,14 @@ type private FakeWebSocket () =
     // Set while the client does not read: the sends wait for it
     let mutable sendGate : TaskCompletionSource voption = ValueNone
     let mutable waitingSends = 0
+    // How many bytes of a send the client takes each time the gate is opened
+    let mutable bytesPerRelease = Int32.MaxValue
 
     member _.EnqueueText (json : string) = incoming.Writer.TryWrite (ValueSome (Encoding.UTF8.GetBytes json)) |> ignore
     /// Makes every later send wait, as for a client that does not read, until the client reads again or the send is cancelled
     member _.BlockSends () = sendGate <- ValueSome (TaskCompletionSource TaskCreationOptions.RunContinuationsAsynchronously)
+    /// Makes a send wait for as many releases as it has chunks of the given size, as for a client that takes only so many bytes at a time
+    member _.TakeBytesPerRelease (bytes : int) = bytesPerRelease <- bytes
     /// Lets the waiting send and every later one through, as for a client that reads again
     member _.ResumeSends () =
         let gate = sendGate
@@ -96,7 +103,7 @@ type private FakeWebSocket () =
         state <- WebSocketState.CloseSent
         Task.CompletedTask
 
-    override _.Dispose () = ()
+    override _.Dispose () = fragments.Dispose ()
 
     override _.ReceiveAsync (buffer : ArraySegment<byte>, _ : CancellationToken) : Task<WebSocketReceiveResult> = task {
         let deliver (bytes : ReadOnlyMemory<byte>) =
@@ -122,17 +129,23 @@ type private FakeWebSocket () =
 
     // Leaves the socket open when the send is cancelled: a managed socket aborts itself only if its own callback on the token
     // runs before the send ends, and never when the token was cancelled before the send started
-    override _.SendAsync (buffer : ArraySegment<byte>, _ : WebSocketMessageType, _ : bool, cancellationToken : CancellationToken) : Task = task {
+    override _.SendAsync (buffer : ArraySegment<byte>, _ : WebSocketMessageType, isLast : bool, cancellationToken : CancellationToken) : Task = task {
         cancellationToken.ThrowIfCancellationRequested ()
-        match sendGate with
-        | ValueSome gate ->
-            Interlocked.Increment &waitingSends |> ignore
-            try
-                do! gate.Task.WaitAsync cancellationToken
-            finally
-                Interlocked.Decrement &waitingSends |> ignore
-        | ValueNone -> ()
-        sent.Writer.TryWrite (Encoding.UTF8.GetString (buffer.Array, buffer.Offset, buffer.Count)) |> ignore
+        // Once for the send, and once more for every chunk of it that the client takes after the first
+        for _ in 0 .. (buffer.Count - 1) / bytesPerRelease do
+            match sendGate with
+            | ValueSome gate ->
+                Interlocked.Increment &waitingSends |> ignore
+                try
+                    do! gate.Task.WaitAsync cancellationToken
+                finally
+                    Interlocked.Decrement &waitingSends |> ignore
+            | ValueNone -> ()
+        // The message is recorded as a whole, as the client receives it, once its last fragment has arrived
+        fragments.Write (buffer.Array, buffer.Offset, buffer.Count)
+        if isLast then
+            sent.Writer.TryWrite (Encoding.UTF8.GetString (fragments.GetBuffer (), 0, int fragments.Length)) |> ignore
+            fragments.SetLength 0L
     }
 
 type private Session = {
@@ -719,6 +732,55 @@ let ``A client that reads slowly gets everything, however long it takes, althoug
     Assert.Equal (ValueSome WebSocketCloseStatus.NormalClosure, session.Socket.ServerCloseStatus)
 }
 
+[<Fact>]
+let ``A client that takes one large message slowly is not given up on, as long as it takes a part of it in time`` () : Task = task {
+    let stalledClientTimeout = TimeSpan.FromMilliseconds 500.0
+    let session = startConnectionForStalledClient stalledClientTimeout id
+    use _ = session.Scope
+    do! initialize session
+
+    // The pong of the first ping is over the limit, so that it takes all the room there is: the control loop waits with the next pong until
+    // that one is sent, and the reader, once the inbox is full, reads no more
+    session.Socket.BlockSends ()
+    session.Socket.TakeBytesPerRelease WebSocketConnectionLimits.SendFragmentSize
+    session.Socket.EnqueueText (numberedPing 1 WebSocketConnectionLimits.OutgoingQueueByteLimit)
+    // The pong the control loop waits with, the pongs whose pings fill the inbox, and the ping the reader waits to queue
+    let waitingPings = 1 + WebSocketConnectionLimits.IncomingMessageQueueCapacity + 1
+    for number in 2 .. 1 + waitingPings do
+        session.Socket.EnqueueText (numberedPing number 0)
+    // connection_init, the first ping, and the others
+    let readWithFullQueues = 1 + 1 + waitingPings
+    do!
+        (fun () -> session.Socket.DeliveredMessages >= readWithFullQueues)
+        |> waitUntil (fun () ->
+            $"The server read only %d{session.Socket.DeliveredMessages} messages, fewer than the %d{readWithFullQueues} it can hold"
+        )
+
+    // The client takes a part of the pong, one of the 64 KiB it may send at once, in a tenth of the time it is given to take anything. It takes
+    // the whole pong for much longer than that time
+    let largePong = receive session
+    let started = Diagnostics.Stopwatch.StartNew ()
+    while not largePong.IsCompleted do
+        if started.Elapsed > timeout then
+            fail "The client did not get the large pong in time"
+        Assert.Equal (WebSocketState.Open, session.Socket.State)
+        do! Task.Delay (stalledClientTimeout / 10.0)
+        session.Socket.ResumeOneSend ()
+    Assert.True (
+        started.Elapsed > stalledClientTimeout,
+        $"Expected the client to take the pong for longer than the %O{stalledClientTimeout} it is given to take anything, but it took %O{started.Elapsed}"
+    )
+    use! pong = largePong
+    Assert.Equal (1, numberOf pong)
+
+    session.Socket.ResumeSends ()
+    for number in 2 .. 1 + waitingPings do
+        use! pong = receive session
+        Assert.Equal (number, numberOf pong)
+    do! closeFromClient session
+    Assert.Equal (ValueSome WebSocketCloseStatus.NormalClosure, session.Socket.ServerCloseStatus)
+}
+
 /// A schema whose fields make a result over the limit of what may wait for a client: one of them alone, the other as a list
 module private LargeResultSchema =
 
@@ -1024,7 +1086,7 @@ let ``A message whose wait for room is cancelled is not queued and takes no room
 let ``A send that fails because it was cancelled before it started aborts the socket`` () : Task = task {
     let socket = new FakeWebSocket ()
     let queue = senderQueueFor 1
-    let sender = WebSocketMessageSender (socket, timeout, NullLogger.Instance)
+    let sender = WebSocketMessageSender (socket, WebSocketConnectionLimits.SendFragmentSize, timeout, NullLogger.Instance)
     do! enqueue queue CancellationToken.None smallMessage
     queue.Complete ()
 
@@ -1034,6 +1096,41 @@ let ``A send that fails because it was cancelled before it started aborts the so
     Assert.Equal (WebSocketState.Aborted, socket.State)
     do! (queue.WaitForRoomAsync CancellationToken.None).WaitAsync timeout
 }
+
+[<Theory>]
+[<InlineData(99, 1)>]
+[<InlineData(100, 1)>]
+[<InlineData(101, 2)>]
+[<InlineData(200, 2)>]
+[<InlineData(250, 3)>]
+let ``A message is sent in fragments of at most the fragment size, each of which counts`` (messageSize : int, fragments : int) : Task = task {
+    use socket = new FakeWebSocket ()
+    let queue = senderQueueFor 1
+    let sender = WebSocketMessageSender (socket, 100, timeout, NullLogger.Instance)
+    // Padded by its id to the exact size
+    let envelopeSize = (ServerMessageSerialization.serializeServerMessage serializerOptions (Complete "")).Length
+    do! enqueue queue CancellationToken.None (Complete (String ('i', messageSize - envelopeSize)))
+    queue.Complete ()
+
+    do! sender.RunAsync (queue.Reader, CancellationToken.None)
+
+    // The client receives the fragments as one message, and none of them is empty
+    Assert.Equal (fragments, sender.SentFragments)
+    let! received = socket.Sent.ReadAsync().AsTask().WaitAsync timeout
+    Assert.Equal (messageSize, Encoding.UTF8.GetByteCount received)
+}
+
+[<Theory>]
+[<InlineData 0>]
+[<InlineData(-1)>]
+let ``A fragment size that is not positive is rejected`` (fragmentSize : int) =
+    use socket = new FakeWebSocket ()
+    let ex =
+        Assert.Throws<ArgumentOutOfRangeException> (fun () ->
+            WebSocketMessageSender (socket, fragmentSize, timeout, NullLogger.Instance)
+            |> ignore
+        )
+    ex.ParamName |> equals "fragmentSize"
 
 [<Fact>]
 let ``A maximum message size that is not positive fails when the middleware is created`` () =

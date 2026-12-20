@@ -202,15 +202,23 @@ type internal SenderQueue
 /// <see cref="WebSocket.Abort"/> on its socket, so nothing else needs to serialize access to it.
 /// </summary>
 /// <remarks>
+/// <para>
 /// Messages are sent in the order they were queued. The first <see cref="OutboundMessage.Close"/> closes the socket gracefully, aborting it when the
 /// handshake does not complete within the timeout; whatever is queued after it is dropped. A failed or cancelled send aborts the socket, which ends
 /// the pending receive of the connection too, and whatever is queued after it is dropped.
+/// </para>
+/// <para>
+/// A message larger than the fragment size is sent in fragments of at most that size, which the client receives as one message. Every fragment
+/// the socket takes shows that the client reads: counted only once a whole message is sent, a large message that takes the client longer than the
+/// connection waits for any sign of it would make a client that reads it slowly look like one that does not.
+/// </para>
 /// </remarks>
 type internal WebSocketMessageSender
     /// <param name="socket">The socket to write to.</param>
+    /// <param name="fragmentSize">The most bytes of a message that are sent at once; must be positive.</param>
     /// <param name="gracefulCloseTimeout">How long a close handshake may take before the socket is aborted.</param>
     /// <param name="logger">The logger of the connection.</param>
-    (socket : WebSocket, gracefulCloseTimeout : TimeSpan, logger : ILogger) =
+    (socket : WebSocket, fragmentSize : int, gracefulCloseTimeout : TimeSpan, logger : ILogger) =
 
     // A close frame holds at most 125 bytes, two of which are the close code (RFC 6455, sections 5.5 and 5.5.1)
     static let maxCloseReasonBytes = 123
@@ -225,9 +233,11 @@ type internal WebSocketMessageSender
         |> ignore
         reason.Substring (0, charsRead)
 
+    do ArgumentOutOfRangeException.ThrowIfNegativeOrZero (fragmentSize, nameof fragmentSize)
+
     // Written by the sender loop alone
     [<VolatileField>]
-    let mutable sentMessages = 0
+    let mutable sentFragments = 0
 
     let closeSocket (status : WebSocketCloseStatus) (description : string) : Task = task {
         if socket |> WebSocketStates.canClose then
@@ -247,8 +257,8 @@ type internal WebSocketMessageSender
             logger.LogTrace ("Ignoring socket close request, since its state is neither writable nor closeable, but '{state}'", socket.State)
     }
 
-    /// How many messages the client has taken so far, which tells whether it reads.
-    member _.SentMessages = sentMessages
+    /// How many fragments of messages the client has taken so far, which tells whether it reads.
+    member _.SentFragments = sentFragments
 
     /// <summary>
     /// Sends every queued message until the queue is completed, closing the socket at the first close request.
@@ -282,8 +292,23 @@ type internal WebSocketMessageSender
                         // Taken until the message is sent, so that a send the client does not take keeps the producers waiting
                         use _ = room
                         try
-                            do! socket.SendAsync (ArraySegment<byte> json, WebSocketMessageType.Text, endOfMessage = true, cancellationToken = sendCancellation)
-                            sentMessages <- sentMessages + 1
+                            // A fragment at a time, each counted once the socket has taken it: the client takes one before the next is sent, so
+                            // that however long a large message takes, every fragment of it shows that the client reads
+                            let mutable sent = 0
+                            let mutable sending = true
+                            while sending do
+                                let count = min fragmentSize (json.Length - sent)
+                                let isLast = sent + count = json.Length
+                                do!
+                                    socket.SendAsync (
+                                        ArraySegment<byte> (json, sent, count),
+                                        WebSocketMessageType.Text,
+                                        endOfMessage = isLast,
+                                        cancellationToken = sendCancellation
+                                    )
+                                sentFragments <- sentFragments + 1
+                                sent <- sent + count
+                                sending <- not isLast
                         with ex ->
                             logger.LogWarning (ex, "Sending a message failed; the connection is aborted")
                             closed <- true
