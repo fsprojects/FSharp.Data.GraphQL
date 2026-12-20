@@ -14,6 +14,8 @@ open Microsoft.AspNetCore.Http
 open Microsoft.AspNetCore.Http.Features
 open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Options
+open Microsoft.Extensions.Primitives
+open Microsoft.Net.Http.Headers
 
 open FSharp.Core
 open FsToolkit.ErrorHandling
@@ -133,18 +135,27 @@ module internal RequestBody =
             ValueSome (problem request StatusCodes.Status400BadRequest UnreadableBodyTitle ex.Message)
         | _ -> ValueNone
 
+    let private isMultipart (request : HttpRequest) =
+        match MediaTypeHeaderValue.TryParse (StringSegment request.ContentType) with
+        | true, contentType -> contentType.MediaType.Equals (MediaTypeNames.Multipart.FormData, StringComparison.OrdinalIgnoreCase)
+        | false, _ -> false
+
     /// <summary>
     /// Tells whether other middleware, such as the one that checks antiforgery tokens, has read a form from the body already.
     /// The body is at its end then and seems empty, but the form stays with the request, where
     /// <see cref="readFormAsync"/> finds it.
     /// </summary>
+    /// <remarks>
+    /// A URL-encoded form without a field comes from an empty body, as the reader finds a field in any text. A multipart form
+    /// without one still comes from a body, since it has a boundary at least: the reader keeps no form for an empty body.
+    /// </remarks>
     let hasReadForm (request : HttpRequest) =
         match request.HttpContext.Features.Get<IFormFeature>() with
         | null -> false
         | feature ->
             match feature.Form with
             | null -> false
-            | form -> form.Count > 0 || form.Files.Count > 0
+            | form -> form.Count > 0 || form.Files.Count > 0 || isMultipart request
 
     /// <summary>
     /// The message of the exception the multipart reader throws when the rest of a delimiter line is longer than the 100

@@ -329,6 +329,38 @@ let ``Request without a body is answered with the schema`` (buffered : bool) : T
     Assert.Contains ("\"__schema\"", response.Body, StringComparison.Ordinal)
 }
 
+[<Theory>]
+[<InlineData(MediaTypeNames.Application.FormUrlEncoded, false)>]
+[<InlineData(MediaTypeNames.Application.FormUrlEncoded, true)>]
+// Without a length, the form reader fails on a multipart body without a boundary
+[<InlineData(MultipartContentType, true)>]
+let ``Request without a body is answered with the schema when other middleware has read its form`` (contentType : string) (declaresLength : bool) : Task = task {
+    let! response =
+        postAsync contentType (forwardOnlyBodyStream "") (fun ctx ->
+            if declaresLength then
+                ctx.Request.ContentLength <- 0L
+
+            Assert.Empty ctx.Request.Form
+        )
+
+    assertStatus StatusCodes.Status200OK response
+    Assert.Contains ("\"__schema\"", response.Body, StringComparison.Ordinal)
+}
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``Multipart request without any part is answered with 400`` (readByOtherMiddleware : bool) : Task = task {
+    let! response =
+        postAsync MultipartContentType (forwardOnlyBodyStream (multipartBody [||])) (fun ctx ->
+            if readByOtherMiddleware then
+                Assert.Empty ctx.Request.Form
+        )
+
+    response
+    |> assertProblem StatusCodes.Status400BadRequest RequestBody.InvalidMultipartTitle
+}
+
 [<Fact>]
 let ``Multipart request without an operations part is answered with 400`` () : Task = task {
     let body = multipartBody [| formPart RequestBody.MapField ValidMap; filePart "0" "notes.txt" Marker |]
