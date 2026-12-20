@@ -20,7 +20,10 @@ type internal ProviderKey =
       ExplicitOptionalParameters: bool }
 
 module internal ProviderDesignTimeCache =
-    let private slidingExpiration = TimeSpan.FromSeconds 30.0
+    // An editor asks for a type again whenever the file that uses it is checked, so a type should outlive a pause in typing:
+    // creating it again reads the introspection, perhaps from a server, and makes a type that is not the same as the one that
+    // the files checked before have
+    let private slidingExpiration = TimeSpan.FromMinutes 5.0
     // The keys are the static arguments of the providers of a project, which the developer writes, so the cache needs no size limit
     let private cache = new MemoryCache (MemoryCacheOptions ())
     let getOrAdd (key : ProviderKey) (defMaker : unit -> ProvidedTypeDefinition) =
@@ -32,7 +35,10 @@ module internal ProviderDesignTimeCache =
                 fun entry ->
                     entry.SlidingExpiration <- Nullable slidingExpiration
                     defMaker ()
-            ))
+            )
+        )
+    /// Removes a type, so that the next use of its static arguments creates another one
+    let remove (key : ProviderKey) = lock cache (fun () -> cache.Remove key)
 
 module internal QueryValidationDesignTimeCache =
     let cache : IValidationResultCache = upcast MemoryValidationResultCache()

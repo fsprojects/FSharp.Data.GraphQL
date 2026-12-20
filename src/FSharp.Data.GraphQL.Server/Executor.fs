@@ -238,7 +238,7 @@ type Executor<'Root>
 
     /// <summary>
     /// Asynchronously executes a provided execution plan. In case of repetitive queries, execution plan may be preprocessed
-    /// and cached, keyed by the document itself rather than by its `documentId`.
+    /// and cached, keyed by everything that the remarks of <see cref="Executor.CreateExecutionPlan"/> name.
     /// Returned value is a readonly dictionary consisting of following top level entries:
     /// 'documentId' (hash code of current document's AST, which different documents can share, so it identifies neither a document nor its ExecutionPlan),
     /// 'data' (GraphQL response matching the structure provided in GraphQL query string), and

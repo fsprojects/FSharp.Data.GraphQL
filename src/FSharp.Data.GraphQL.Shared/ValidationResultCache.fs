@@ -5,6 +5,7 @@ open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Runtime.CompilerServices
 open System.Security.Cryptography
+open System.Text.Json.Serialization
 open System.Threading
 open Microsoft.Extensions.Caching.Memory
 
@@ -16,10 +17,20 @@ open FSharp.Data.GraphQL.Types.Introspection
 /// Computes the hash codes by which validation results are cached, and the size of documents.
 /// </summary>
 /// <remarks>
+/// <para>
 /// The structural hash code of a document cannot be used: it is the same in every process and its literals collide
 /// trivially, as <c>0</c> and <c>4294967297</c> do, so a client could send many different documents sharing one hash code
 /// and make every cache lookup compare the document with all of them. Here every value is mixed into the hash code in
 /// full, together with a secret seed chosen once per process.
+/// </para>
+/// <para>
+/// <c>System.HashCode</c> has a random seed too, but it takes values by their own 32-bit hash codes, which are the same
+/// for these two literals, and .NET Standard 2.0, which the client provider is built for, does not have it.
+/// </para>
+/// <para>
+/// What is mixed in has to tell documents apart whatever their values are, so every list is preceded by its length: with
+/// the length at the end, the items of one list could be taken for the items and the length of another.
+/// </para>
 /// </remarks>
 module internal DocumentHashing =
 
@@ -63,7 +74,7 @@ module internal DocumentHashing =
         // A string takes two bytes per character, which the size counts: a single literal can be as large as the document
         member this.Add (value : string) =
             size <- size + 2L * int64 value.Length
-            this.Add (uint64 (uint32 (StringComparer.Ordinal.GetHashCode value)))
+            this.Add (uint64 (StringComparer.Ordinal.GetHashCode value))
 
         /// Adds a node of the document, identified by its kind, and counts its memory
         member this.Node (kind : uint64) =
@@ -78,11 +89,9 @@ module internal DocumentHashing =
         | ValueNone -> acc.Add 0UL
 
     let private addList (acc : Accumulator) (add : 'T -> unit) (items : 'T list) =
-        let mutable count = 0UL
+        acc.Add (uint64 items.Length)
         for item in items do
             add item
-            count <- count + 1UL
-        acc.Add count
 
     let rec private addType (acc : Accumulator) (inputType : InputType) =
         match inputType with
@@ -125,10 +134,10 @@ module internal DocumentHashing =
             addList acc (addValue acc) items
         | ObjectValue fields ->
             acc.Node 11UL
+            acc.Add (uint64 fields.Count)
             for KeyValue (name, field) in fields do
                 acc.Add name
                 addValue acc field
-            acc.Add (uint64 fields.Count)
         | VariableName name ->
             acc.Node 12UL
             acc.Add name
@@ -208,9 +217,14 @@ module internal DocumentHashing =
 /// <remarks>
 /// <para>
 /// Two keys are equal only when they hold the same schema instance and structurally equal documents, so a cache never
-/// serves the result of one document for another, nor the result for one schema for another. Hash codes only bucket the
-/// keys: the hash code of a key is computed once, when the key is created, from every value of the document and a secret
-/// seed chosen per process, so that clients cannot craft documents sharing one.
+/// serves the result of one document for another, nor the result for one schema for another.
+/// </para>
+/// <para>
+/// Hash codes only bucket the keys: to find a key, a cache compares it with every key of the same hash code. If clients
+/// could craft documents sharing one, each request would be compared with all of their documents, and a few thousand of
+/// them would take more time than the validation that the cache saves. The hash code is therefore computed from every
+/// value of the document and from a secret seed chosen per process, which a client cannot know. It is computed once, when
+/// the key is created.
 /// </para>
 /// <para>
 /// A key keeps its document alive for as long as a cache holds the key; <see cref="ValidationResultKey.DocumentSize"/>
@@ -264,6 +278,7 @@ type ValidationResultKey =
     member key.Equals (other : ValidationResultKey) =
         key.hashCode = other.hashCode
         && obj.ReferenceEquals (key.Schema, other.Schema)
+        // Requests with the same query text usually parse it again, which makes equal documents that are not the same instance
         && (obj.ReferenceEquals (key.Document, other.Document)
             || EqualityComparer<Document>.Default.Equals (key.Document, other.Document))
 
@@ -279,6 +294,31 @@ type ValidationResultKey =
     interface IEquatable<ValidationResultKey> with
         /// <inheritdoc />
         member key.Equals other = key.Equals other
+
+/// Measures the validation results that a cache holds
+module private ValidationResultSize =
+
+    /// The average memory of an error without the characters of its message and the segments of its path, in bytes. Measured
+    /// on .NET 10
+    [<Literal>]
+    let private ErrorBytes = 360L
+
+    /// The memory of a segment of a path, whose name is shared with the document, in bytes
+    [<Literal>]
+    let private PathSegmentBytes = 32L
+
+    /// Returns the estimated memory of the errors of the result, in bytes
+    let measure (result : ValidationResult<GQLProblemDetails>) =
+        match result with
+        | Success -> 0L
+        | ValidationError errors ->
+            errors
+            |> Seq.sumBy (fun error ->
+                let path = error.Path |> Skippable.defaultValue []
+                ErrorBytes
+                + 2L * int64 error.Message.Length
+                + PathSegmentBytes * int64 path.Length
+            )
 
 /// Produces the result of a validation for a cache that holds no result for its key.
 type ValidationResultProducer = unit -> ValidationResult<GQLProblemDetails>
@@ -306,27 +346,35 @@ type IValidationResultCache =
 /// a validation that throws is run again by the next request.
 /// </para>
 /// <para>
-/// The cache holds the documents of its keys, so every entry declares the estimated memory of its document in bytes
-/// (<see cref="ValidationResultKey.DocumentSize"/>) as its size. A cache created without an <see cref="IMemoryCache"/>
-/// owns one that limits the total of those sizes: an entry that does not fit is not cached, which may start a background
-/// compaction that evicts the least recently used entries, without guaranteeing room for the next attempt. This bounds the memory clients can make the cache hold by sending
-/// distinct documents; the validation results are not counted.
+/// The cache holds the documents of its keys and the errors found in them, so every entry declares their estimated memory
+/// in bytes as its size. A cache created without an <see cref="IMemoryCache"/> owns one that limits the total of those
+/// sizes, which bounds the memory that clients can make it hold by sending distinct documents. An entry that does not fit
+/// is not cached, but makes the memory cache evict the least recently used entries in the background, so that the next one
+/// fits.
+/// </para>
+/// <para>
+/// An entry larger than <see cref="MemoryValidationResultCache.MaximumEntryShare"/> of the size limit is never cached, and
+/// its document is validated on every request. Otherwise a few large documents could push out all the others. A full cache
+/// evicts that share of its limit at a time too, so an entry that is allowed has room after one eviction.
 /// </para>
 /// <para>
 /// An <see cref="IMemoryCache"/> passed in is used as it is configured, so give it a
 /// <see cref="MemoryCacheOptions.SizeLimit"/> in bytes: without one it grows with every distinct document clients send.
-/// A memory cache with a size limit requires every entry to declare its size, and in the same unit, so pass one that
-/// holds validation results only, such as a keyed service, rather than the cache the rest of the application shares.
-/// Pass its size limit too, so that a document larger than the whole limit is not offered to it: a memory cache may
-/// compact, evicting other results, when an entry does not fit.
+/// Set its <see cref="MemoryCacheOptions.CompactionPercentage"/> to
+/// <see cref="MemoryValidationResultCache.MaximumEntryShare"/> as well: with the smaller default, large entries may find no
+/// room in a full cache. A memory cache with a size limit requires every entry to declare its size, and in the same unit,
+/// so pass one that holds validation results only, such as a keyed service, rather than the cache the rest of the
+/// application shares. Pass its size limit to the constructor too, as the memory cache does not tell it, so that the
+/// entries that are too large are not offered to it.
 /// </para>
 /// </remarks>
 type MemoryValidationResultCache private (cache : IMemoryCache, slidingExpiration : TimeSpan, sizeLimit : int64 voption) =
 
+    static let maximumEntryShare = 0.25
+
     static let createOwnCache (sizeLimit : int64) : IMemoryCache =
-        // Evicting a tenth of the limit at a time, instead of the twentieth of the default, lets more additions pass
-        // before the next compaction of a cache kept full by new documents
-        new MemoryCache (MemoryCacheOptions (SizeLimit = Nullable sizeLimit, CompactionPercentage = 0.1))
+        // A compaction makes room for the largest entry that is allowed
+        new MemoryCache (MemoryCacheOptions (SizeLimit = Nullable sizeLimit, CompactionPercentage = maximumEntryShare))
 
     do
         match cache with
@@ -352,19 +400,19 @@ type MemoryValidationResultCache private (cache : IMemoryCache, slidingExpiratio
         | true, (:? ValidationResult<GQLProblemDetails> as result) -> ValueSome result
         | _ -> ValueNone
 
-    let fitsSizeLimit (key : ValidationResultKey) =
-        match sizeLimit with
-        // A memory cache compacts itself whenever an entry does not fit, and a document larger than the whole limit
-        // never fits, so it is not offered at all: it would evict the other documents on every request
-        | ValueSome limit -> key.DocumentSize <= limit
-        | ValueNone -> true
+    let maximumEntrySize =
+        sizeLimit
+        |> ValueOption.map (fun limit -> int64 (float limit * maximumEntryShare))
 
     let store (key : ValidationResultKey) (result : ValidationResult<GQLProblemDetails>) =
-        if fitsSizeLimit key then
+        let size = key.DocumentSize + ValidationResultSize.measure result
+        // A memory cache compacts itself whenever an entry does not fit, so an entry that is too large is not offered at
+        // all: it would evict other entries on every request
+        if maximumEntrySize |> ValueOption.forall (fun maximum -> size <= maximum) then
             // The entry is added when it is disposed
             use entry = cache.CreateEntry (box key)
             entry.SlidingExpiration <- Nullable slidingExpiration
-            entry.Size <- Nullable key.DocumentSize
+            entry.Size <- Nullable size
             entry.Value <- result
 
     let validate (producer : ValidationResultProducer) (key : ValidationResultKey) =
@@ -385,7 +433,8 @@ type MemoryValidationResultCache private (cache : IMemoryCache, slidingExpiratio
                         // that a request finding no flight finds the result instead. The flight of a validation that
                         // threw ends too: the requests sharing it get its exception, and the next one validates again.
                         // No flight can have replaced this one, as only this removes it
-                        flights.TryRemove key |> ignore),
+                        flights.TryRemove key |> ignore
+                ),
                 LazyThreadSafetyMode.ExecutionAndPublication
             )
         let shared = flights.GetOrAdd (key, flight)
@@ -397,6 +446,9 @@ type MemoryValidationResultCache private (cache : IMemoryCache, slidingExpiratio
 
     /// The size limit of a cache created without arguments: 16 MiB of estimated memory, a few thousand typical documents.
     static member DefaultSizeLimit = 16L * 1024L * 1024L
+
+    /// The largest part of the size limit that the entry of one document can take: a quarter.
+    static member MaximumEntryShare = maximumEntryShare
 
     /// Called by each request once it holds the validation it is about to run or to wait for
     member internal _.FlightJoined
@@ -410,7 +462,7 @@ type MemoryValidationResultCache private (cache : IMemoryCache, slidingExpiratio
 
     /// <summary>Creates a cache that owns its memory cache.</summary>
     /// <param name="slidingExpiration">How long an entry stays cached after it was last used.</param>
-    /// <param name="sizeLimit">The maximum total size of the cached documents, in bytes of estimated memory.</param>
+    /// <param name="sizeLimit">The maximum total size of the cached documents and their errors, in bytes of estimated memory.</param>
     new (slidingExpiration : TimeSpan, sizeLimit : int64) =
         MemoryValidationResultCache (createOwnCache sizeLimit, slidingExpiration, ValueSome sizeLimit)
 
@@ -427,8 +479,8 @@ type MemoryValidationResultCache private (cache : IMemoryCache, slidingExpiratio
     new (cache : IMemoryCache, slidingExpiration : TimeSpan) = MemoryValidationResultCache (cache, slidingExpiration, ValueNone)
 
     /// <summary>
-    /// Creates a cache that holds its entries in the given memory cache, and does not offer it the documents that exceed
-    /// its size limit.
+    /// Creates a cache that holds its entries in the given memory cache, and does not offer it the entries that exceed
+    /// <see cref="MemoryValidationResultCache.MaximumEntryShare"/> of its size limit.
     /// </summary>
     /// <param name="cache">The memory cache to hold the validation results in.</param>
     /// <param name="slidingExpiration">How long an entry stays cached after it was last used.</param>

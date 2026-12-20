@@ -729,11 +729,31 @@ module internal Provider =
                 match name with
                 | null | "" -> None
                 | _ -> Some name
+            #if IS_DESIGNTIME
+            let providerKey =
+                { IntrospectionLocation = introspectionLocation
+                  CustomHttpHeadersLocation = httpHeadersLocation
+                  UploadInputTypeName = uploadInputTypeName
+                  ResolutionFolder = resolutionFolder
+                  ClientQueryValidation = clientQueryValidation
+                  ExplicitOptionalParameters = explicitOptionalParameters }
+            #endif
+            // A provided type creates its delayed members once, even when that fails. A type whose introspection could not be
+            // loaded would have no members for as long as it is cached, so it is not kept, and another project, or this one
+            // once it is loaded again, gets a new type. Until then the compiler keeps the type that it has got
+            let forgetTypeOnFailure (createMembers : unit -> MemberInfo list) () =
+                try
+                    createMembers ()
+                with _ ->
+                    #if IS_DESIGNTIME
+                    ProviderDesignTimeCache.remove providerKey
+                    #endif
+                    reraise ()
             let maker =
                 lazy
                     let tdef = ProvidedTypeDefinition(asm, ns, tname, None)
                     tdef.AddXmlDoc("A type provider for GraphQL operations.")
-                    tdef.AddMembersDelayed (fun _ ->
+                    tdef.AddMembersDelayed (forgetTypeOnFailure (fun _ ->
                         let httpHeaders = HttpHeaders.load httpHeadersLocation
                         let schemaJson =
                             match introspectionLocation with
@@ -961,16 +981,10 @@ module internal Provider =
                             let getter = QuotationHelpers.quoteRecord schema (fun (_ : Expr list) schema -> schema)
                             ProvidedProperty("Schema", typeof<IntrospectionSchema>, getter, isStatic = true)
                         let members : MemberInfo list = [typeWrapper; operationWrapper; getContextMethodDef; operationMethodDef; schemaPropertyDef]
-                        members)
+                        members
+                    ))
                     tdef
             #if IS_DESIGNTIME
-            let providerKey =
-                { IntrospectionLocation = introspectionLocation
-                  CustomHttpHeadersLocation = httpHeadersLocation
-                  UploadInputTypeName = uploadInputTypeName
-                  ResolutionFolder = resolutionFolder
-                  ClientQueryValidation = clientQueryValidation
-                  ExplicitOptionalParameters = explicitOptionalParameters }
             ProviderDesignTimeCache.getOrAdd providerKey maker.Force)
             #else
             maker.Force())

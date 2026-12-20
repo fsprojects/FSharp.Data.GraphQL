@@ -505,7 +505,8 @@ and ISchema =
         /// abstract type.
         abstract IsPossibleType : AbstractDef -> ObjectDef -> bool
 
-        /// Returns an introspected representation of current schema.
+        /// Returns an introspected representation of current schema. It must be the same instance until the schema changes:
+        /// validation results are cached for the instance, so with a new one on every call they would never be found.
         abstract Introspected : Introspection.IntrospectionSchema
 
         /// Returns a function called when errors occurred during query execution.
@@ -1006,7 +1007,8 @@ and SchemaCompileContext = {
 /// A planning of an execution phase.
 /// It is used by the execution process to execute an operation.
 and ExecutionPlan = {
-    /// Unique identifier of the current execution plan.
+    /// The hash code of the document that the plan was made for. Different documents can share one, so it identifies
+    /// neither a document nor its execution plan.
     DocumentId : int
     /// AST definition of current operation.
     Operation : OperationDefinition
