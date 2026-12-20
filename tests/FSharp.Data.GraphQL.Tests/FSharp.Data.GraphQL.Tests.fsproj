@@ -31,6 +31,7 @@
     <Compile Include="TestAttributes.fs" />
     <Compile Include="Helpers.fs" />
     <Compile Include="ErrorHelpers.fs" />
+    <Compile Include="MemoryCacheHelpers.fs" />
     <Compile Include="Literals.fs" />
     <Compile Include="GQLExecutionResult.fs" />
     <Compile Include="Relay\NodeTests.fs" />

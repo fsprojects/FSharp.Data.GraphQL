@@ -7,13 +7,13 @@ open System.Threading
 open System.Threading.Tasks
 open Microsoft.Extensions.Caching.Memory
 open Microsoft.Extensions.DependencyInjection
-open Microsoft.Extensions.Internal
 open Microsoft.Extensions.Time.Testing
 open Xunit
 
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Ast
 open FSharp.Data.GraphQL.Parser
+open FSharp.Data.GraphQL.Tests.MemoryCacheHelpers
 open FSharp.Data.GraphQL.Types
 open FSharp.Data.GraphQL.Validation
 
@@ -330,28 +330,6 @@ let ``Validation result declares the memory of its errors to the memory cache`` 
     let statistics = nonNull (memoryCache.GetCurrentStatistics ())
     let errorsSize = statistics.CurrentEstimatedSize.Value - key.DocumentSize
     Assert.InRange (errorsSize, 20_000L, 30_000L)
-
-/// <summary>
-/// Creates the clock of a memory cache, which takes an <see cref="ISystemClock"/>, from a time provider that a test advances.
-/// </summary>
-let private clockOf (time : TimeProvider) = {
-    new ISystemClock with
-        member _.UtcNow = time.GetUtcNow ()
-}
-
-/// A memory cache that counts the entries offered to it
-type private CountingMemoryCache (inner : IMemoryCache) =
-    let mutable offers = 0
-
-    member _.Offers = Volatile.Read &offers
-
-    interface IMemoryCache with
-        member _.TryGetValue (key : obj, value : byref<obj>) = inner.TryGetValue (key, &value)
-        member _.CreateEntry key =
-            Interlocked.Increment &offers |> ignore
-            inner.CreateEntry key
-        member _.Remove key = inner.Remove key
-        member _.Dispose () = inner.Dispose ()
 
 /// Requests the key on a thread of its own, as the validation it runs or waits for blocks until the test releases it
 let private startRequest (cache : IValidationResultCache) (producer : ValidationResultProducer) (key : ValidationResultKey) =
