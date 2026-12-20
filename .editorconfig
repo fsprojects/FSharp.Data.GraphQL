@@ -247,7 +247,7 @@ fsharp_alternative_long_member_definitions=false
 
 # places closing paren in lambda on a newline in multiline lambdas
 # default false
-fsharp_multi_line_lambda_closing_newline=false
+fsharp_multi_line_lambda_closing_newline=true
 
 # keeps the last branch of if/then/else or match at the same indentation as the expression (early-return style)
 # see docs: https://fsprojects.github.io/fantomas/docs/end-users/Configuration.html#fsharp_experimental_keep_indent_in_branch
