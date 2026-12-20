@@ -111,6 +111,7 @@ let private createExecutor () =
                 [ Define.Input ("values", (ListOf GuidType : ListOfDef<Guid, list<Guid>>)) ],
                 fun ctx _ -> (ctx.Arg<list<Guid>> "values").Length
             )
+            Define.Field ("id", IntType, "", [ Define.Input ("value", GuidType) ], (fun ctx _ -> (ctx.Arg<Guid> "value").ToByteArray().Length))
             Define.Field ("links", IntType, "", [ Define.Input ("input", linksType) ], (fun ctx _ -> (ctx.Arg<Links> "input").Related.Length))
             Define.Field ("text", StringType, "", [ Define.Input ("value", silentType) ], (fun ctx _ -> ctx.Arg<string> "value"))
             Define.Field (
@@ -215,6 +216,25 @@ let ``Error of a scalar literal must have the path through the lists and the nul
     """query Links($input: Links! = { related: ["x"] }) { links(input: $input) }"""
     |> ensureGuidError (Variable "input") [ "related"; 0 ]
     |> ignore
+
+[<Fact>]
+let ``Error of a scalar must have the place of the value that is not in a list or an input object`` () =
+    let executor = createExecutor ()
+    let ensureGuidError (source : ErrorSource) (message : string) (query : string) (variables : string) =
+        ensureRequestError (executeWith executor query variables)
+        <| fun errors ->
+            Assert.Single errors
+            |> ensureCoercionErrorAt source [] message
+
+    // The error of a scalar is only a message, which the argument or the variable that has the value must give its place
+    let literalMessage = "Inline value 'x' cannot be parsed into GUID"
+    ensureGuidError (Argument "value") literalMessage """{ id(value: "x") }""" "{}"
+    ensureGuidError (Variable "value") literalMessage """query Ids($value: Guid! = "x") { id(value: $value) }""" "{}"
+    ensureGuidError
+        (Variable "value")
+        "JSON value 'x' of kind 'String' cannot be deserialized into GUID"
+        "query Ids($value: Guid!) { id(value: $value) }"
+        """{ "value": "x" }"""
 
 [<Fact>]
 let ``Value that a scalar refuses without an error must be reported with its place`` () =

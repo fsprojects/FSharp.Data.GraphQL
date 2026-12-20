@@ -1115,16 +1115,28 @@ let private executeSubscription
 }
 
 /// Sets the source of the errors of an input value that have none yet, as the function that coerces the value does not know
-/// whether it belongs to an argument or to a variable.
+/// whether it belongs to an argument or to a variable. The error of a scalar is only a message, so the one of a value that is
+/// not nested in a list or an input object is wrapped into an error that has a source, as the errors of the nested ones are.
 let private attachInputSource (inputSource : InputSource) (value : Result<obj, IGQLError list>) : Result<obj, IGQLError list> =
-    match value with
-    | Ok _ -> ()
-    | Error errors ->
-        for error in errors do
-            match error with
-            | :? IInputSourceError as error when error.InputSource.IsUnknown -> error.InputSource <- inputSource
-            | _ -> ()
     value
+    |> Result.mapError (
+        List.map (fun error ->
+            match error with
+            | :? IInputSourceError as error ->
+                if error.InputSource.IsUnknown then
+                    error.InputSource <- inputSource
+                error :> IGQLError
+            | error ->
+                {
+                    CoercionErrorWrapper.InputSource = inputSource
+                    InnerError = error
+                    ErrorKind = InputCoercion
+                    Path = []
+                    FieldErrorDetails = ValueNone
+                }
+                :> IGQLError
+        )
+    )
 
 let private compileInputObject (inputDef : InputObjectDef) (inputContext : InputExecutionContextProvider) =
     // The variables of the type, wherever they have it, are coerced by this function
