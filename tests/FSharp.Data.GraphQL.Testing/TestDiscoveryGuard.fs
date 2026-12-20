@@ -36,6 +36,15 @@ type DiscoveryProblemKind =
     /// </summary>
     | UnsupportedReturnType
     /// <summary>
+    /// A test method taking a <c>byref</c>. MSTest fails discovery when its type is a test class and skips it otherwise.
+    /// </summary>
+    | ByrefParameter
+    /// <summary>
+    /// A method overriding a test that is not marked <c>[&lt;TestMethod&gt;]</c> itself. An override does not inherit that
+    /// attribute, so MSTest skips the test without a word in every test class that has the override.
+    /// </summary>
+    | MissingTestMethod
+    /// <summary>
     /// A test method of a type without <c>[&lt;TestClass&gt;]</c> that no test class derives from. MSTest skips it without
     /// a word.
     /// </summary>
@@ -89,9 +98,10 @@ type DiscoveryProblem = {
 /// </code>
 /// <para>
 /// The silent cases are the reason for the guard: a <c>[&lt;TestMethod&gt;]</c> on a function of an F# module, a test
-/// method in a type without <c>[&lt;TestClass&gt;]</c>, and a test method in an abstract test class nothing derives from
-/// all pass a run as if they did not exist. The cases MSTest rejects itself (UTA001, UTA007, UTA031, a generic test class)
-/// make it fail discovery and run no test at all; the guard reports each of them with the F# fix.
+/// method in a type without <c>[&lt;TestClass&gt;]</c>, a test method in an abstract test class nothing derives from, and an
+/// override of a test that is not marked <c>[&lt;TestMethod&gt;]</c> itself all pass a run as if they did not exist. The cases
+/// MSTest rejects itself (UTA001, UTA007, UTA031, a generic test class, a <c>byref</c> parameter) make it fail discovery and run
+/// no test at all; the guard reports each of them with the F# fix.
 /// </para>
 /// <para>
 /// A test method belongs to the type that declares it; it runs when that type, or a type deriving from it, is a public,
@@ -139,7 +149,8 @@ type TestDiscoveryGuard private () =
             mapping.SourceConstructFlags
             &&& SourceConstructFlags.KindMask
                 =
-                SourceConstructFlags.Module)
+                SourceConstructFlags.Module
+        )
 
     // TestClassAttribute is not inherited: MSTest wants it on the class it instantiates
     static let hasTestClass (type' : Type) = type'.IsDefined (typeof<TestClassAttribute>, false)
@@ -241,6 +252,23 @@ type TestDiscoveryGuard private () =
         | baseType when Type.(=) (baseType, typeof<obj>) -> []
         | baseType -> baseType :: baseTypesOf baseType
 
+    // The methods of `runner` that override a test without being tests themselves. Of the overrides of a method reflection returns the
+    // last one only, which is the one MSTest judges too
+    static let unmarkedOverridesIn (runner : Type) : MethodInfo seq =
+        let overridableTests =
+            baseTypesOf runner
+            |> Seq.collect _.GetMethods(allDeclaredMembers)
+            |> Seq.filter (fun method -> method.IsVirtual && isTestMethod method)
+            |> Seq.map _.GetBaseDefinition()
+            |> Seq.toArray
+        runner.GetMethods (BindingFlags.Public ||| BindingFlags.NonPublic ||| BindingFlags.Instance)
+        |> Seq.filter (fun method ->
+            let overridden = method.GetBaseDefinition ()
+            not (isTestMethod method)
+            && overridableTests
+               |> Array.exists _.HasSameMetadataDefinitionAs(overridden)
+        )
+
     static let nameOf (type' : Type) =
         // Reflection joins nested types and F# modules with '+'; dots read the way the source does
         match type'.FullName with
@@ -298,10 +326,17 @@ type TestDiscoveryGuard private () =
                         match asRun.DeclaringType with
                         | null -> returnType
                         | closure when Type.(=) (closure, declaring) -> returnType
-                        | closure -> $"%s{returnType} in %s{Formatting.typeName closure}")
+                        | closure -> $"%s{returnType} in %s{Formatting.typeName closure}"
+                    )
                     |> String.concat ", "
                 $"returns %s{returned}, but MSTest runs test methods returning unit, Task or ValueTask only: UTA007 in a "
                 + $"[<TestClass>], skipped elsewhere. %s{fix}"
+            | DiscoveryProblemKind.ByrefParameter ->
+                "takes a byref, which MSTest does not support: it fails discovery of the whole assembly in a [<TestClass>] and "
+                + "skips the method elsewhere. Take the value itself."
+            | DiscoveryProblemKind.MissingTestMethod ->
+                "overrides a test but is not marked [<TestMethod>], which an override does not inherit, "
+                + "so MSTest skips it without a word. Mark the override with [<TestMethod>]."
             | DiscoveryProblemKind.AbstractTestClass ->
                 $"is declared in the abstract %s{declaringName}, and no concrete [<TestClass>] derives from it, "
                 + "so MSTest skips it without a word. Derive a concrete [<TestClass>] from it."
@@ -343,7 +378,8 @@ type TestDiscoveryGuard private () =
         |> List.sortWith (fun left right ->
             match String.CompareOrdinal (left.MemberName, right.MemberName) with
             | 0 -> compare left.Kind right.Kind
-            | order -> order)
+            | order -> order
+        )
 
     static let assertNoProblems (problems : DiscoveryProblem list) (scope : string) (message : string | null) =
         match problems with
@@ -385,7 +421,8 @@ type TestDiscoveryGuard private () =
                 elif type'.IsGenericTypeDefinition && not type'.IsAbstract then
                     Some (typeProblem type' DiscoveryProblemKind.GenericTestClass)
                 else
-                    None)
+                    None
+            )
 
         // MSTest checks a test method in the type it runs, where the type arguments of a generic base are filled in, so a method of
         // a generic type definition is checked in each closure of it that a test class derives from: a return type that is a type
@@ -431,6 +468,11 @@ type TestDiscoveryGuard private () =
                     )
                 then
                     ofDeclaration DiscoveryProblemKind.NonPublicTestMethod
+                if
+                    method.GetParameters ()
+                    |> Array.exists _.ParameterType.IsByRef
+                then
+                    ofDeclaration DiscoveryProblemKind.ByrefParameter
 
                 // What a test returns and whether a test class runs it depend on the closure
                 match
@@ -461,14 +503,22 @@ type TestDiscoveryGuard private () =
             |> Seq.distinct
             |> Seq.toArray
 
+        let overrideProblems =
+            runners
+            |> Seq.collect unmarkedOverridesIn
+            |> Seq.map (fun method ->
+                let definition = definitionOf (nonNull method.DeclaringType)
+                methodProblem definition (method |> inForm definition) [] DiscoveryProblemKind.MissingTestMethod
+            )
+
         let methodProblems =
             seq {
-                yield! types
-                yield! inheritedTypes
+                yield! types |> Seq.collect methodProblemsOf
+                yield! inheritedTypes |> Seq.collect methodProblemsOf
+                yield! overrideProblems
             }
-            |> Seq.collect methodProblemsOf
-            // Several forms of a generic type may be given or inherited, and each of them finds the problems of the definition. The
-            // token tells overloads apart
+            // Several forms of a generic type may be given or inherited, and each of them finds the problems of the definition;
+            // several test classes may have the same override. The token tells overloads apart
             |> Seq.distinctBy (fun problem -> struct (problem.Kind, problem.MemberName, problem.Member.MetadataToken))
 
         // MSTest checks the properties a test class declares itself, not those it inherits
@@ -478,7 +528,8 @@ type TestDiscoveryGuard private () =
             |> Seq.collect (fun declaring ->
                 declaring.GetProperties allDeclaredMembers
                 |> Seq.filter isInvalidTestContext
-                |> Seq.map (testContextProblem declaring))
+                |> Seq.map (testContextProblem declaring)
+            )
 
         seq {
             yield! classProblems

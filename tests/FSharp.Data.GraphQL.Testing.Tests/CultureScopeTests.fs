@@ -52,7 +52,8 @@ type CultureScopeTests () =
             Action (fun () ->
                 use _ = new CultureScope ()
                 assertCultures CultureInfo.InvariantCulture CultureInfo.InvariantCulture "before the body throws"
-                raise (InvalidOperationException "The body failed")),
+                raise (InvalidOperationException "The body failed")
+            ),
             "The exception of the body must propagate through the scope"
         )
         |> ignore

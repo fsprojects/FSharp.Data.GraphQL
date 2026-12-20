@@ -43,7 +43,8 @@ let details (lines : struct (string * string) list) : string =
         |> Seq.map (fun struct (label, text) ->
             let prefix = $"{label}:".PadRight(width + 2)
             prefix
-            + text.ReplaceLineEndings (Environment.NewLine + String (' ', prefix.Length)))
+            + text.ReplaceLineEndings (Environment.NewLine + String (' ', prefix.Length))
+        )
         |> String.concat Environment.NewLine
 
 /// <summary>

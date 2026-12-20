@@ -94,6 +94,7 @@ type TestDiscoveryGuardTests () =
             struct ("AbstractTests.test in an abstract class nothing derives from", DiscoveryProblemKind.AbstractTestClass)
             struct ("BrokenInheritedTestsBase.inherited internal test", DiscoveryProblemKind.NonPublicTestMethod)
             struct ("BrokenInheritedTestsBase.inherited static test", DiscoveryProblemKind.StaticTestMethod)
+            struct ("ByrefParameterTests.takes a byref", DiscoveryProblemKind.ByrefParameter)
             struct ("GenericInternalTestsBase`1.generic internal test", DiscoveryProblemKind.NonPublicTestMethod)
             struct ("GenericReturnTestsBase`1.returns the type argument", DiscoveryProblemKind.UnsupportedReturnType)
             struct ("GenericStaticTestsBase`1.generic static test", DiscoveryProblemKind.StaticTestMethod)
@@ -110,6 +111,7 @@ type TestDiscoveryGuardTests () =
             struct ("StaticTestContextTests.TestContext", DiscoveryProblemKind.InvalidTestContextProperty)
             struct ("StaticTestMethodTests.static test", DiscoveryProblemKind.StaticTestMethod)
             struct ("StructTests", DiscoveryProblemKind.ValueTypeTestClass)
+            struct ("UnmarkedOverrideTests.overridden test", DiscoveryProblemKind.MissingTestMethod)
             struct ("UnsupportedReturnTypeTests.returns Async", DiscoveryProblemKind.UnsupportedReturnType)
             struct ("UnsupportedReturnTypeTests.returns Task of unit", DiscoveryProblemKind.UnsupportedReturnType)
             struct ("UnsupportedReturnTypeTests.returns int", DiscoveryProblemKind.UnsupportedReturnType)
@@ -423,6 +425,50 @@ type TestDiscoveryGuardTests () =
         )
 
     [<TestMethod>]
+    member _.``A defect of a generic base is reported once when a closure is given and a test class derives from another one`` () =
+        let problems =
+            TestDiscoveryGuard.FindProblems [ typeof<GenericStaticTestsBase<string>>; typeof<ClosedGenericStaticTests> ]
+        Assert.HasCount (2, problems, "The test is static, and the given closure has no test class")
+        Assert.ContainsSingle (
+            (fun (problem : DiscoveryProblem) -> problem.Kind.IsStaticTestMethod),
+            problems,
+            "The test is static in the given closure and in the inherited one, which is one defect"
+        )
+        |> ignore
+
+    [<TestMethod>]
+    member _.``An override of a test that is not marked itself is reported once for all the test classes that have it`` () =
+        let problem =
+            Assert.ContainsSingle (
+                TestDiscoveryGuard.FindProblems [ typeof<OverriddenTestsBase>; typeof<UnmarkedOverrideTests> ],
+                "Only the override of the test whose attribute is not inherited must be reported"
+            )
+        Assert.AreEqual (DiscoveryProblemKind.MissingTestMethod, problem.Kind, "The override has no TestMethod attribute")
+        Assert.AreEqual (
+            $"%s{samplesNamespace}UnmarkedOverrideTests.overridden test",
+            problem.MemberName,
+            "The problem must point at the override, which is where the fix belongs"
+        )
+        Assert.EndsWith ("Mark the override with [<TestMethod>].", problem.Message, StringComparison.Ordinal, "The message must name the fix")
+
+        let inherited =
+            Assert.ContainsSingle (
+                TestDiscoveryGuard.FindProblems [ typeof<InheritedUnmarkedOverrideTests> ],
+                "A test class that inherits the override skips the test as well"
+            )
+        Assert.AreEqual (problem.MemberName, inherited.MemberName, "The problem must point at the override, not at the test class inheriting it")
+        Assert.ContainsSingle (
+            TestDiscoveryGuard.FindProblems [ typeof<UnmarkedOverrideTests>; typeof<InheritedUnmarkedOverrideTests> ],
+            "The override is one problem however many test classes have it"
+        )
+        |> ignore
+
+        Assert.IsEmpty (
+            TestDiscoveryGuard.FindProblems [ typeof<RepairedOverrideTests> ],
+            "A test class that overrides the override with a test runs the test"
+        )
+
+    [<TestMethod>]
     member _.``A test class is judged for the tests it inherits from a base class that is not given`` () =
         let expected = [
             struct ("BrokenInheritedTestsBase.inherited internal test", DiscoveryProblemKind.NonPublicTestMethod)
@@ -510,6 +556,8 @@ type TestDiscoveryGuardTests () =
                 typeof<ClosedGenericTests>
                 typedefof<GenericReturnTestsBase<_>>
                 typeof<TaskReturnTests>
+                typeof<OverriddenTestsBase>
+                typeof<MarkedOverrideTests>
                 typeof<NestedTests.Nested>
                 typeof<TestContextTests>
                 typeof<PrivateTestContextTests>
@@ -524,7 +572,7 @@ type TestDiscoveryGuardTests () =
         let message =
             failureOf (fun () -> TestDiscoveryGuard.AssertNoProblems (samplesAssembly, "The samples are broken on purpose"))
         Assert.Contains (
-            "TestDiscoveryGuard found 23 problem(s) in FSharp.Data.GraphQL.Testing.Tests.DiscoverySamples that make MSTest skip or reject tests.",
+            "TestDiscoveryGuard found 25 problem(s) in FSharp.Data.GraphQL.Testing.Tests.DiscoverySamples that make MSTest skip or reject tests.",
             message,
             StringComparison.Ordinal,
             "The failure must count the problems and name the assembly"
