@@ -121,6 +121,53 @@ let ``Optional values must be converted between options and value options`` () =
     Assert.Equal ("3", convert typeof<int> (ValueSome 3))
     Assert.Equal ("3", convert typeof<int> (Some 3))
 
+    // An option is a value of the type obj, but it is still converted into the option of the other kind, and not wrapped by it
+    Assert.Equal ("ValueSome 3", convert typeof<voption<obj>> (Some (box 3)))
+    Assert.Equal ("Some 3", convert typeof<option<obj>> (ValueSome (box 3)))
+    Assert.Equal ("ValueSome 3", convert typeof<voption<obj>> (box 3))
+    Assert.Equal ("Some 3", convert typeof<option<obj>> (box 3))
+
+/// A scalar whose values are objects, which an option is a value of as well
+let private anyType =
+    Define.Scalar<obj> (
+        "Any",
+        (fun input ->
+            match input with
+            | InputParameterValue.Variable element -> Ok (box (element.GetString ()))
+            | InputParameterValue.InlineConstant (Ast.StringValue value) -> Ok (box value)
+            | _ -> Error "Only strings are values of Any" : Result<obj, string>),
+        Some
+    )
+
+/// The items are written with the case that they hold and the type of their value, which tells a value from an option wrapped around it
+let private describeAnyItems (items : ResizeArray<voption<obj>>) =
+    let describeItem =
+        function
+        | ValueSome (value : obj) -> $"ValueSome(%s{value.GetType().Name})"
+        | ValueNone -> "ValueNone"
+    $"""%s{items.GetType().Name}: %s{String.Join (", ", items |> Seq.map describeItem)}"""
+
+let private anyItemSchema =
+    lazy
+        createSchema [
+            Define.Field (
+                "any",
+                StringType,
+                "",
+                [ Define.Input ("values", (ListOf (StructNullable anyType) : ListOfDef<voption<obj>, ResizeArray<voption<obj>>>)) ],
+                fun ctx _ -> describeAnyItems (ctx.Arg<ResizeArray<voption<obj>>> "values")
+            )
+        ]
+
+[<Fact>]
+let ``Nullable items of a variable list must be built as the value options of items that an option is a value of`` () =
+    let expected = NameValueLookup.ofList [ "any", upcast "List`1: ValueSome(String), ValueNone" ]
+
+    executeOn anyItemSchema.Value """{ any(values: ["a", null]) }""" "{}"
+    |> ensureData expected
+    executeOn anyItemSchema.Value "query Items($values: [Any]!) { any(values: $values) }" """{ "values": ["a", null] }"""
+    |> ensureData expected
+
 let private describeOptionalList<'Item, 'Collection when 'Collection :> seq<'Item>>
     (describeItems : seq<'Item> -> string)
     (items : option<'Collection>)

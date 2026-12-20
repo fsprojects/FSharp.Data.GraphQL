@@ -50,10 +50,12 @@ let normalizeOptional (outputType : Type) value =
         if inputType.Name <> outputType.Name then
             // The 'T of the output type, which only an option or a value option uses below
             let expectedOutputType = outputType.GenericTypeArguments.FirstOrDefault ()
-            // 'T -> option<'T>: 3 -> Some 3
+            // 'T -> option<'T>: 3 -> Some 3. An option of the other kind is not a plain value to put into one, though it is a value
+            // of the type obj as well: it is changed into the option of this kind by the conversions below
             if
                 ReflectionHelper.isOptionType outputType
                 && expectedOutputType.IsAssignableFrom inputType
+                && not (ReflectionHelper.isValueOptionType inputType)
             then
                 let some, _, _ = ReflectionHelper.optionOfType expectedOutputType
                 some value
@@ -61,6 +63,7 @@ let normalizeOptional (outputType : Type) value =
             elif
                 ReflectionHelper.isValueOptionType outputType
                 && expectedOutputType.IsAssignableFrom inputType
+                && not (ReflectionHelper.isOptionType inputType)
             then
                 let valueSome, _, _ = ReflectionHelper.valueOptionOfType expectedOutputType
                 valueSome value
