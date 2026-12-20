@@ -33,6 +33,17 @@ let private wrapOptionalNone (outputType : Type) (inputType : Type) =
         null
 
 /// <summary>
+/// Tells whether one of two different options of the same kind holds the other, such as <c>option&lt;option&lt;int&gt;&gt;</c>
+/// and <c>option&lt;int&gt;</c>. An option of a text does not hold an option of a number, and an option of objects does not hold
+/// an option of a number either: the value of one is not changed to be the value of the other.
+/// </summary>
+let private holdsOther (inputType : Type) (outputType : Type) =
+    not (Type.(=) (inputType, outputType))
+    && ((ReflectionHelper.isOptionType inputType && ReflectionHelper.isOptionType outputType)
+        || (ReflectionHelper.isValueOptionType inputType && ReflectionHelper.isValueOptionType outputType))
+    && (Type.(=) (outputType.GenericTypeArguments[0], inputType) || Type.(=) (inputType.GenericTypeArguments[0], outputType))
+
+/// <summary>
 /// Puts a value into the option that the output type has for it, takes it out of the option it is in, or changes one kind of
 /// option into the other, so that the value can be passed to what expects the output type.
 /// </summary>
@@ -46,12 +57,15 @@ let normalizeOptional (outputType : Type) value =
     | null -> wrapOptionalNone outputType typeof<obj>
     | value ->
         let inputType = value.GetType ()
-        // The name of a generic type does not have its arguments, so two options of any items have the same name
-        if inputType.Name <> outputType.Name then
+        // The name of a generic type does not have its arguments, so two options of any items have the same name, and there is
+        // nothing to add or to take off, unless one holds the other. The type of a scalar may be an option, so the option of its
+        // nullable definition is an option of an option: the value is put into it, or taken out of it when it is not nullable
+        if inputType.Name <> outputType.Name || holdsOther inputType outputType then
             // The 'T of the output type, which only an option or a value option uses below
             let expectedOutputType = outputType.GenericTypeArguments.FirstOrDefault ()
-            // 'T -> option<'T>: 3 -> Some 3. An option of the other kind is not a plain value to put into one, though it is a value
-            // of the type obj as well: it is changed into the option of this kind by the conversions below
+            // 'T -> option<'T>: 3 -> Some 3, and Some 3 -> Some (Some 3) for an option that a scalar gives. An option of the other
+            // kind is not a plain value to put into one, though it is a value of the type obj as well: it is changed into the
+            // option of this kind by the conversions below
             if
                 ReflectionHelper.isOptionType outputType
                 && expectedOutputType.IsAssignableFrom inputType
@@ -59,7 +73,7 @@ let normalizeOptional (outputType : Type) value =
             then
                 let some, _, _ = ReflectionHelper.optionOfType expectedOutputType
                 some value
-            // 'T -> voption<'T>: 3 -> ValueSome 3
+            // 'T -> voption<'T>: 3 -> ValueSome 3. An option is not wrapped into a value option, for the same reason
             elif
                 ReflectionHelper.isValueOptionType outputType
                 && expectedOutputType.IsAssignableFrom inputType
@@ -70,7 +84,7 @@ let normalizeOptional (outputType : Type) value =
             else
                 // The 'T of the type of the value, which only an option or a value option uses below
                 let actualInputType = inputType.GenericTypeArguments.FirstOrDefault ()
-                // option<'T> -> 'T: Some 3 -> 3
+                // option<'T> -> 'T: Some 3 -> 3, and Some (Some 3) -> Some 3 for an option that a scalar gives
                 if
                     ReflectionHelper.isOptionType inputType
                     && outputType.IsAssignableFrom actualInputType

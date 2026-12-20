@@ -103,11 +103,11 @@ let ``Nested nullable lists of nullable items of a variable must be built as the
     executeOn valueOptionSchema.Value query """{ "values": [[3, null], null, [2]] }"""
     |> ensureData expected
 
+// The results are compared as text, as it writes the case of a value option, which `string` of one leaves out
+let private convert (outputType : Type) (value : obj) = $"%A{Values.normalizeOptional outputType value}"
+
 [<Fact>]
 let ``Optional values must be converted between options and value options`` () =
-    // The results are compared as text, as it writes the case of a value option, which `string` of one leaves out
-    let convert (outputType : Type) (value : obj) = $"%A{Values.normalizeOptional outputType value}"
-
     Assert.Equal ("ValueSome 3", convert typeof<voption<int>> (Some 3))
     // An option none is null
     Assert.Equal ("ValueNone", convert typeof<voption<int>> null)
@@ -126,6 +126,25 @@ let ``Optional values must be converted between options and value options`` () =
     Assert.Equal ("Some 3", convert typeof<option<obj>> (ValueSome (box 3)))
     Assert.Equal ("ValueSome 3", convert typeof<voption<obj>> (box 3))
     Assert.Equal ("Some 3", convert typeof<option<obj>> (box 3))
+
+[<Fact>]
+let ``An option that a scalar gives must be put into the option that holds it and taken out of it`` () =
+    // The type of a scalar may be an option, so the option of its nullable definition is the option of an option
+    Assert.Equal ("Some (Some 3)", convert typeof<option<option<int>>> (Some 3))
+    Assert.Equal ("ValueSome (ValueSome 3)", convert typeof<voption<voption<int>>> (ValueSome 3))
+
+    // The option is taken out of the one that holds it when the definition is not nullable
+    Assert.Equal ("Some 3", convert typeof<option<int>> (Some (Some 3)))
+    Assert.Equal ("ValueSome 3", convert typeof<voption<int>> (ValueSome (ValueSome 3)))
+
+    // Nothing is none, however many options the output type has
+    Assert.Null (Values.normalizeOptional typeof<option<option<int>>> null)
+
+[<Fact>]
+let ``An option must stay as it is when the output option holds nothing of it`` () =
+    // An option of a text does not hold an option of a number
+    Assert.Equal ("Some 3", convert typeof<option<option<string>>> (Some 3))
+    Assert.Equal ("ValueSome 3", convert typeof<voption<voption<string>>> (ValueSome 3))
 
 /// A scalar whose values are objects, which an option is a value of as well
 let private anyType =
@@ -422,3 +441,47 @@ let ``Single literal must be normalized into the nullable items of its collectio
     | Ok (:? IEnumerable as collection) -> equals "List`1: Some(3)" (describe collection)
     | Ok value -> fail $"Expected a collection but got '%A{value}'"
     | Error errors -> fail $"Expected a collection but got\n%A{errors}"
+
+/// Its values are options themselves, such as a number that may be unknown, so the option of its nullable definition holds an
+/// option. Its values are written as texts, as the literal of a custom scalar is a text
+let private maybeNumberType : ScalarDefinition<option<int>> =
+    let coerceInput (value : InputParameterValue) : Result<option<int>, IGQLError list> =
+        match value with
+        | InputParameterValue.InlineConstant (Ast.StringValue text) -> Ok (Some (int text))
+        | InputParameterValue.Variable element -> Ok (Some (int (element.GetString ())))
+        | _ -> Error []
+    Define.Scalar ("MaybeNumber", coerceInput, tryUnbox<option<int>>)
+
+let private maybeNumberSchema =
+    lazy
+        createSchema [
+            Define.Field (
+                "numbers",
+                StringType,
+                "",
+                [
+                    Define.Input (
+                        "values",
+                        (ListOf (Nullable maybeNumberType) : ListOfDef<option<option<int>>, list<option<option<int>>>>)
+                    )
+                ],
+                fun ctx _ ->
+                    ctx.Arg<list<option<option<int>>>> "values"
+                    |> Seq.map (
+                        function
+                        | Some (Some number) -> $"Some(Some(%i{number}))"
+                        | Some None -> "Some(None)"
+                        | None -> "None"
+                    )
+                    |> String.concat ", "
+            )
+        ]
+
+[<Fact>]
+let ``Nullable items of a scalar that is an option itself must be wrapped into the options of their definition`` () =
+    let expected = NameValueLookup.ofList [ "numbers", upcast "Some(Some(3)), None, Some(Some(2))" ]
+
+    executeOn maybeNumberSchema.Value """{ numbers(values: ["3", null, "2"]) }""" "{}"
+    |> ensureData expected
+    executeOn maybeNumberSchema.Value "query Numbers($values: [MaybeNumber]!) { numbers(values: $values) }" """{ "values": ["3", null, "2"] }"""
+    |> ensureData expected
