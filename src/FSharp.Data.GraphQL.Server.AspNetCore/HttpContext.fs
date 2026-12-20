@@ -11,6 +11,7 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Microsoft.AspNetCore.Http
+open Microsoft.AspNetCore.Http.Features
 open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Options
 
@@ -108,6 +109,44 @@ module internal RequestBody =
         problem request ex.StatusCode title (quote ex.Message)
 
     /// <summary>
+    /// The message of the exception that <see cref="System.IO.Compression.BrotliStream"/> throws for damaged data. The streams
+    /// of the other compressions throw <see cref="InvalidDataException"/> for it.
+    /// </summary>
+    [<Literal>]
+    let private BrotliInvalidDataMessage = "Decoder ran into invalid data."
+
+    /// <summary>
+    /// Matches an exception with which the stream of a body reports a problem with what the client sent, and gives the response
+    /// to it. Any other exception of the stream is a failure of the server.
+    /// </summary>
+    /// <remarks>
+    /// The stream is the one of the server, which throws <see cref="BadHttpRequestException"/>, or the one with which the
+    /// request decompression middleware replaces it, which throws for a body that is damaged or not compressed the way its
+    /// <c>Content-Encoding</c> declares.
+    /// </remarks>
+    [<return: Struct>]
+    let (|UnreadableBody|_|) (request : HttpRequest) (ex : exn) : IResult voption =
+        match ex with
+        | :? BadHttpRequestException as ex -> ValueSome (ofBadHttpRequest request ex)
+        | :? InvalidDataException -> ValueSome (problem request StatusCodes.Status400BadRequest UnreadableBodyTitle (quote ex.Message))
+        | :? InvalidOperationException when String.Equals (ex.Message, BrotliInvalidDataMessage, StringComparison.Ordinal) ->
+            ValueSome (problem request StatusCodes.Status400BadRequest UnreadableBodyTitle ex.Message)
+        | _ -> ValueNone
+
+    /// <summary>
+    /// Tells whether other middleware, such as the one that checks antiforgery tokens, has read a form from the body already.
+    /// The body is at its end then and seems empty, but the form stays with the request, where
+    /// <see cref="readFormAsync"/> finds it.
+    /// </summary>
+    let hasReadForm (request : HttpRequest) =
+        match request.HttpContext.Features.Get<IFormFeature>() with
+        | null -> false
+        | feature ->
+            match feature.Form with
+            | null -> false
+            | form -> form.Count > 0 || form.Files.Count > 0
+
+    /// <summary>
     /// The message of the exception the multipart reader throws when the rest of a delimiter line is longer than the 100
     /// characters it allows there
     /// </summary>
@@ -188,6 +227,11 @@ module internal RequestBody =
     [<Literal>]
     let private MultipartReaderBufferSizeParameter = "bufferSize"
 
+    /// The beginning of the message of the exception that the platform throws for a form or a part of it whose content type
+    /// declares UTF-7, which is disabled as insecure. The form readers take a character set that is unknown for UTF-8.
+    [<Literal>]
+    let private Utf7DisabledMessagePrefix = "Support for UTF-7 is disabled"
+
     /// Reads the form of a multipart or URL-encoded request, answering a body the form reader cannot parse
     /// with 400 and a body over a server or form size limit with 413. A failure of the server while it reads the body,
     /// such as the file system failing under the temporary file that buffers an upload, is no problem with the request:
@@ -197,11 +241,11 @@ module internal RequestBody =
             let! form = request.ReadFormAsync cancellationToken
             return Ok form
         with
-        // BadHttpRequestException derives from IOException, so it must be matched first
-        | :? BadHttpRequestException as ex -> return Error (ofBadHttpRequest request ex)
         | :? InvalidDataException as ex when isFormSizeLimitExceeded ex ->
             return Error (problem request StatusCodes.Status413PayloadTooLarge BodyTooLargeTitle (quote ex.Message))
-        | :? InvalidDataException as ex -> return Error (problem request StatusCodes.Status400BadRequest UnreadableBodyTitle (quote ex.Message))
+        // The form reader reports a malformed body with InvalidDataException too. BadHttpRequestException derives from
+        // IOException, so this must come before the cases of that type
+        | UnreadableBody request problem -> return Error problem
         | :? IOException as ex when String.Equals (ex.Message, BufferLimitExceededMessage, StringComparison.Ordinal) ->
             return Error (problem request StatusCodes.Status413PayloadTooLarge BodyTooLargeTitle BufferLimitExceededMessage)
         | :? IOException as ex when ex.Message.StartsWith (UnexpectedEndOfStreamMessagePrefix, StringComparison.Ordinal) ->
@@ -223,6 +267,15 @@ module internal RequestBody =
                         UnreadableBodyTitle
                         "The multipart boundary its Content-Type declares is too long."
                 )
+        | :? NotSupportedException as ex when ex.Message.StartsWith (Utf7DisabledMessagePrefix, StringComparison.Ordinal) ->
+            return
+                Error (
+                    problem
+                        request
+                        StatusCodes.Status400BadRequest
+                        UnreadableBodyTitle
+                        "The form declares the character set UTF-7, which is not supported."
+                )
     }
 
     /// A map path names a variable of the single operation a request carries, such as variables.file or variables.files.0
@@ -242,7 +295,8 @@ module internal RequestBody =
                path.ValueKind = JsonValueKind.String
                && (match path.GetString () with
                    | null -> false
-                   | path -> isVariablePath path))
+                   | path -> isVariablePath path)
+           )
 
     /// <summary>
     /// Checks that the <c>map</c> field of a GraphQL multipart request is a JSON object whose values are
@@ -292,6 +346,16 @@ module internal RequestBody =
         else
             text
 
+    /// The text of a form field, nothing if the form does not have it, or what is wrong with it
+    let private tryGetField (field : string) (form : IFormCollection) : Result<string voption, string> =
+        match form.TryGetValue field with
+        | true, values when values.Count > 1 -> Error $"The '%s{field}' field must occur only once."
+        | true, values when values.Count = 1 ->
+            match values[0] with
+            | null -> Error $"The '%s{field}' field is empty."
+            | text -> Ok (ValueSome (withoutByteOrderMark text))
+        | _ -> Ok ValueNone
+
     /// Reads the GraphQL request JSON from the operations field of a form request, after checking its map field
     let readOperationsAsync (cancellationToken : CancellationToken) (request : HttpRequest) : Task<Result<string, IResult>> = taskResult {
         let! form = readFormAsync cancellationToken request
@@ -300,27 +364,23 @@ module internal RequestBody =
         let invalidMultipart detail = problem request StatusCodes.Status400BadRequest InvalidMultipartTitle detail
 
         let! operations =
-            match form.TryGetValue OperationsField with
-            | true, values when values.Count > 0 ->
-                match values[0] with
-                | null -> Error (invalidMultipart "The 'operations' field is empty.")
-                | operations -> Ok (withoutByteOrderMark operations)
-            | _ ->
+            match form |> tryGetField OperationsField with
+            | Ok (ValueSome operations) -> Ok operations
+            | Ok ValueNone ->
                 Error (
                     invalidMultipart (
-                        "A form request must carry the GraphQL request as JSON in its 'operations' field. "
+                        $"A form request must carry the GraphQL request as JSON in its '%s{OperationsField}' field. "
                         + $"A JSON body is sent with the Content-Type %s{MediaTypeNames.Application.Json}."
                     )
                 )
+            | Error detail -> Error (invalidMultipart detail)
 
         do!
-            match form.TryGetValue MapField with
-            | true, values when values.Count > 1 -> Error (invalidMultipart "The 'map' field must occur at most once.")
-            | true, values when values.Count > 0 ->
-                match values[0] with
-                | null -> Error (invalidMultipart "The 'map' field is empty.")
-                | map -> validateMap (withoutByteOrderMark map) |> Result.mapError invalidMultipart
-            | _ -> Ok ()
+            match form |> tryGetField MapField with
+            | Ok (ValueSome map) -> validateMap map
+            | Ok ValueNone -> Ok ()
+            | Error detail -> Error detail
+            |> Result.mapError invalidMultipart
 
         return operations
     }
@@ -336,8 +396,9 @@ type HttpContext with
     /// <remarks>
     /// <para>
     /// Recognized problems with the body are answered with a problem details result:
-    /// 400 for a body that is not JSON of the expected shape, for a form without an <c>operations</c> field or with
-    /// a <c>map</c> field that is not an object of variable paths, and for a body the form reader cannot parse;
+    /// 400 for a body that is not JSON of the expected shape, for a form without an <c>operations</c> field, with
+    /// a <c>map</c> field that is not an object of variable paths or with either of them repeated, for a body the form reader
+    /// cannot parse, and for a body that the request decompression middleware cannot decompress;
     /// 413 for a body over the server's request body size limit or over a
     /// <see cref="Microsoft.AspNetCore.Http.Features.FormOptions"/> limit. A header line that exceeds a remaining
     /// header budget of 100 may instead receive 400 because the form reader reports it identically to an oversized
@@ -380,5 +441,5 @@ type HttpContext with
                 return Ok value
         with
         | :? JsonException as ex -> return Error (RequestBody.invalidJson request expectedJson ex.Message)
-        | :? BadHttpRequestException as ex -> return Error (RequestBody.ofBadHttpRequest request ex)
+        | RequestBody.UnreadableBody request problem -> return Error problem
     }

@@ -145,18 +145,23 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
     /// Checks if the request contains a body. Reading the first byte is where the server first rejects a body
     /// over its size limit, so that rejection is answered here with the status code the server gives.
     let checkIfHasBody (request : HttpRequest) : Task<Result<bool, IResult>> = task {
-        if request.Body.CanSeek then
-            return Ok (request.Body.Length > 0L)
+        if
+            RequestBody.hasReadForm request
+            || (request.Body.CanSeek && request.Body.Length > 0L)
+        then
+            return Ok true
         else
             try
+                // Other middleware may have enabled buffering already, which leaves nothing to do here. The length of a buffered
+                // body is what was read of it so far, so a length of zero does not mean that it is empty
                 request.EnableBuffering ()
                 let body = request.Body
                 let buffer = Array.zeroCreate 1
                 let! bytesRead = body.ReadAsync (buffer, 0, 1, ctx.RequestAborted)
                 body.Seek (0, SeekOrigin.Begin) |> ignore
                 return Ok (bytesRead > 0)
-            with :? BadHttpRequestException as ex ->
-                return Error (RequestBody.ofBadHttpRequest request ex)
+            with RequestBody.UnreadableBody request problem ->
+                return Error problem
     }
 
     /// Execute default or custom introspection query

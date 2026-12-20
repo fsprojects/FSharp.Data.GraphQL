@@ -16,9 +16,11 @@ open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Server.AspNetCore
 open FSharp.Data.GraphQL.Shared
 
-/// A handler that records every call to the overridable execution steps, then defers to the base
-/// implementation. Asserting on the recorded calls proves `HandleAsync` reaches these members through
-/// virtual dispatch rather than through closed-over `let` functions, which no override could intercept.
+/// <summary>
+/// A handler that records every call to the overridable execution steps, then defers to the base implementation. Asserting on
+/// the recorded calls proves that <see cref="GraphQLRequestHandler{T}.HandleAsync"/> reaches these members through virtual
+/// dispatch rather than through closed-over functions, which no override could intercept.
+/// </summary>
 type private RecordingHandler
     (httpContextAccessor : IHttpContextAccessor, options : IOptionsMonitor<GraphQLOptions<Root>>, logger : ILogger<RecordingHandler>) =
     inherit GraphQLRequestHandler<Root> (httpContextAccessor, options, logger)
@@ -37,8 +39,10 @@ type private RecordingHandler
         operationCalls.Add content
         base.ExecuteOperation content
 
-/// A handler that overrides only `HandleAsync`, to check that `HandleAsync` itself is reached through a
-/// `GraphQLRequestHandler` reference rather than always running the base class's own implementation.
+/// <summary>
+/// A handler that overrides only <see cref="GraphQLRequestHandler{T}.HandleAsync"/>, to check that the override is reached
+/// through a reference to the base class rather than the base class always running its own implementation.
+/// </summary>
 type private SentinelHandler
     (httpContextAccessor : IHttpContextAccessor, options : IOptionsMonitor<GraphQLOptions<Root>>, logger : ILogger<SentinelHandler>) =
     inherit GraphQLRequestHandler<Root> (httpContextAccessor, options, logger)
@@ -47,14 +51,18 @@ type private SentinelHandler
 
 let private requestBody (query : string) = JsonSerializer.Serialize {| query = query |}
 
-/// Builds a handler of the given type wired through the real `AddGraphQL` DI registration (the same path
-/// a hosted app uses), backed by an `HttpContext` that `configureRequest` fills in. Returns it both as
-/// the base type (to prove `HandleAsync` dispatches virtually) and downcast to the concrete type (to
-/// assert on what it recorded), the `HttpContext` (to write the result into a response), plus the DI
-/// scope to dispose once the test is done with it.
+/// <summary>
+/// Builds a handler of the given type wired through the real registration of the services, the same path a hosted app uses.
+/// </summary>
+/// <param name="configureRequest">Fills in the <see cref="HttpContext"/> that the handler serves.</param>
+/// <returns>
+/// The handler as the base type, to prove that <see cref="GraphQLRequestHandler{T}.HandleAsync"/> dispatches virtually, and as
+/// its own type, to assert on what it recorded; the <see cref="HttpContext"/>, to write the result into its response; and the
+/// scope of the services to dispose once the test is done with the handler.
+/// </returns>
 let internal createHandlerFor<'Handler when 'Handler :> GraphQLRequestHandler<Root> and 'Handler : not struct>
     (configureRequest : HttpContext -> unit)
-    : GraphQLRequestHandler<Root> * 'Handler * HttpContext * IDisposable =
+    : struct (GraphQLRequestHandler<Root> * 'Handler * HttpContext * IDisposable) =
     let services = ServiceCollection ()
     services.AddLogging () |> ignore
     services.AddGraphQL<Root, 'Handler>(TestSchema.executor, (fun _ -> { RequestId = "test" }))
@@ -71,23 +79,24 @@ let internal createHandlerFor<'Handler when 'Handler :> GraphQLRequestHandler<Ro
     serviceProvider.GetRequiredService<IHttpContextAccessor>().HttpContext <- ctx
 
     let handler = serviceProvider.GetRequiredService<GraphQLRequestHandler<Root>>()
-    handler, (handler :?> 'Handler), (ctx :> HttpContext), (scope :> IDisposable)
+    struct (handler, (handler :?> 'Handler), (ctx :> HttpContext), (scope :> IDisposable))
 
-/// Builds a handler as `createHandlerFor` does, for a request with the given method and JSON body.
+let private setJsonBody (json : string) (request : HttpRequest) =
+    request.ContentType <- MediaTypeNames.Application.Json
+    let bytes = Encoding.UTF8.GetBytes json
+    request.Body <- new MemoryStream (bytes)
+    request.ContentLength <- int64 bytes.Length
+
+/// <summary>Builds a handler as <see cref="createHandlerFor"/> does, for a request with the given method and JSON body.</summary>
 let private createHandler<'Handler when 'Handler :> GraphQLRequestHandler<Root> and 'Handler : not struct>
     (method : string)
     (body : string voption)
     : GraphQLRequestHandler<Root> * 'Handler * IDisposable =
-    let handler, concreteHandler, _, scope =
+    let struct (handler, concreteHandler, _, scope) =
         createHandlerFor<'Handler> (fun ctx ->
             ctx.Request.Method <- method
-
-            body
-            |> ValueOption.iter (fun json ->
-                ctx.Request.ContentType <- MediaTypeNames.Application.Json
-                let bytes = Encoding.UTF8.GetBytes (json : string)
-                ctx.Request.Body <- new MemoryStream (bytes)
-                ctx.Request.ContentLength <- int64 bytes.Length))
+            body |> ValueOption.iter (fun json -> setJsonBody json ctx.Request)
+        )
     handler, concreteHandler, scope
 
 let private assertOkResponse (outcome : Result<IResult, IResult>) =
