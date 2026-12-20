@@ -118,6 +118,28 @@ type MarkedOverrideTests () =
     /// Runs, although the attribute is not repeated.
     override _.``overridden test with an inherited attribute`` () = ()
 
+/// An abstract base without the TestClass attribute whose test is async void, as a base class of a referenced library may declare
+/// one: only the attribute tells it from a test returning unit. F# has no such methods.
+[<AbstractClass>]
+type SupersededTestsBase () =
+
+    /// What the test class overrides.
+    abstract ``superseded async void test`` : unit -> unit
+
+    /// Replaced by the test class, so MSTest never judges this declaration. The attributes of a virtual member are emitted from its
+    /// default implementation, not from the abstract slot.
+    [<TestMethod; AsyncStateMachine(typeof<obj>)>]
+    default _.``superseded async void test`` () = ()
+
+/// The test class that replaces the async void test with one returning unit.
+[<TestClass>]
+type SupersedingTests () =
+    inherit SupersededTestsBase ()
+
+    /// Runs, and is what MSTest judges in the place of the declaration it overrides.
+    [<TestMethod>]
+    override _.``superseded async void test`` () = ()
+
 /// The TestContext property MSTest sets before each test.
 [<TestClass>]
 type TestContextTests () =
@@ -213,6 +235,31 @@ type UnmarkedDerivedTestsBase () =
 /// A class that has no TestClass attribute of its own, and gets none from its base class.
 type UnmarkedDerivedTests () =
     inherit UnmarkedDerivedTestsBase ()
+
+/// An abstract base without the TestClass attribute whose async void test only one of its test classes replaces.
+[<AbstractClass>]
+type PartlySupersededTestsBase () =
+
+    /// What one test class overrides.
+    abstract ``partly superseded async void test`` : unit -> unit
+
+    /// Runs as it is in KeepingTests, where MSTest rejects it (UTA007).
+    [<TestMethod; AsyncStateMachine(typeof<obj>)>]
+    default _.``partly superseded async void test`` () = ()
+
+/// A test class that replaces the async void test.
+[<TestClass>]
+type PartlySupersedingTests () =
+    inherit PartlySupersededTestsBase ()
+
+    /// Runs.
+    [<TestMethod>]
+    override _.``partly superseded async void test`` () = ()
+
+/// A test class that keeps the async void test of the base.
+[<TestClass>]
+type KeepingTests () =
+    inherit PartlySupersededTestsBase ()
 
 /// A test class overriding a test without the attribute.
 [<TestClass>]

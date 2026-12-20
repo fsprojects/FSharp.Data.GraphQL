@@ -52,6 +52,7 @@ type TestDiscoveryGuardTests () =
         struct ("NonPublicModuleMarkedTestClass", DiscoveryProblemKind.NonPublicTestClass)
         struct ("NonPublicTestMethodTests.internal test", DiscoveryProblemKind.NonPublicTestMethod)
         struct ("NonPublicTests", DiscoveryProblemKind.NonPublicTestClass)
+        struct ("PartlySupersededTestsBase.partly superseded async void test", DiscoveryProblemKind.UnsupportedReturnType)
         struct ("SetOnlyTestContextTests.TestContext", DiscoveryProblemKind.InvalidTestContextProperty)
         struct ("StaticTestContextTests.TestContext", DiscoveryProblemKind.InvalidTestContextProperty)
         struct ("StaticTestMethodTests.static test", DiscoveryProblemKind.StaticTestMethod)
@@ -227,6 +228,25 @@ type TestDiscoveryGuardTests () =
             "The test of an abstract base must be reported: the derived class has no mark of its own, and the built-in attribute is not inherited"
         )
         Assert.EndsWith (deriveTestClass, problem.Message, StringComparison.Ordinal, "The message must name the fix")
+
+    [<TestMethod>]
+    member _.``A test that every test class overrides is judged through the overrides`` () =
+        // MSTest judges the override in the test class, so the async void declaration it replaces is no problem
+        Assert.IsEmpty (
+            TestDiscoveryGuard.FindProblems [ typeof<SupersededTestsBase>; typeof<SupersedingTests> ],
+            "The declaration of a test that its only test class overrides must not be judged"
+        )
+
+    [<TestMethod>]
+    member _.``A test that a test class does not override is judged as declared`` () =
+        let problem =
+            problemOf (TestDiscoveryGuard.FindProblems samplesAssembly) "PartlySupersededTestsBase.partly superseded async void test"
+        Assert.AreEqual (
+            DiscoveryProblemKind.UnsupportedReturnType,
+            problem.Kind,
+            "KeepingTests runs the async void declaration as it is, so the guard must report it"
+        )
+        Assert.Contains ("is async void", problem.Message, StringComparison.Ordinal, "The message must name the cause")
 
     [<TestMethod>]
     member _.``A closed generic base runs its tests through the test class deriving from that closure`` () =
@@ -602,6 +622,8 @@ type TestDiscoveryGuardTests () =
                 typeof<TaskReturnTests>
                 typeof<OverriddenTestsBase>
                 typeof<MarkedOverrideTests>
+                typeof<SupersededTestsBase>
+                typeof<SupersedingTests>
                 typeof<NestedTests.Nested>
                 typeof<TestContextTests>
                 typeof<PrivateTestContextTests>

@@ -159,6 +159,12 @@ type TestDiscoveryGuard private () =
         ||| BindingFlags.Static
         ||| BindingFlags.DeclaredOnly
 
+    // The instance methods of a type with the ones it inherits, in the form MSTest enumerates them
+    static let allInstanceMethods =
+        BindingFlags.Public
+        ||| BindingFlags.NonPublic
+        ||| BindingFlags.Instance
+
     // F# puts several CompilationMapping attributes on some types, so all of them are looked at
     static let isModule (type' : Type) =
         type'.GetCustomAttributes<CompilationMappingAttribute>()
@@ -280,13 +286,26 @@ type TestDiscoveryGuard private () =
             |> Seq.filter (fun method -> method.IsVirtual && isTestMethod method)
             |> Seq.map _.GetBaseDefinition()
             |> Seq.toArray
-        runner.GetMethods (BindingFlags.Public ||| BindingFlags.NonPublic ||| BindingFlags.Instance)
+        runner.GetMethods allInstanceMethods
         |> Seq.filter (fun method ->
             let overridden = method.GetBaseDefinition ()
             not (isTestMethod method)
             && overridableTests
                |> Array.exists _.HasSameMetadataDefinitionAs(overridden)
         )
+
+    // Whether the test class `runner` overrides the virtual method `method`. Of the overrides of a method reflection returns the last
+    // one only, and MSTest judges that one, so what `method` declares is not what runs in `runner`
+    static let isOverriddenIn (runner : Type) (method : MethodInfo) =
+        if method.IsVirtual then
+            let slot = method.GetBaseDefinition ()
+            runner.GetMethods allInstanceMethods
+            |> Array.exists (fun candidate ->
+                not (candidate.HasSameMetadataDefinitionAs method)
+                && candidate.GetBaseDefinition().HasSameMetadataDefinitionAs(slot)
+            )
+        else
+            false
 
     static let nameOf (type' : Type) =
         // Reflection joins nested types and F# modules with '+'; dots read the way the source does
@@ -449,16 +468,29 @@ type TestDiscoveryGuard private () =
         // MSTest checks a test method in the type it runs, where the type arguments of a generic base are filled in, so a method of
         // a generic type definition is checked in each closure of it that a test class derives from: a return type that is a type
         // parameter is the type the closure gives it. A definition no test class derives from has no return type to check, and is
-        // reported for that. A closure that is given is judged as the type it is, so it is left out here, not to be reported twice
-        let methodsAsRun (declaring : Type) (method : MethodInfo) : MethodInfo seq =
+        // reported for that. A closure that is given is judged as the type it is, so it is left out here, not to be reported twice.
+        // A test class that overrides the method runs the override instead, which is judged as a test of its own, or reported as
+        // unmarked; so the declaration is judged as long as some test class runs it as it is, or no test class runs it at all
+        let methodsAsRun (declaring : Type) (runnersOfDeclaring : Type[]) (method : MethodInfo) : MethodInfo seq =
             if declaring.IsGenericTypeDefinition then
-                runners
-                |> Seq.collect (closuresOf declaring)
+                runnersOfDeclaring
+                |> Seq.collect (fun runner ->
+                    closuresOf declaring runner
+                    |> Seq.filter (fun closure -> not (given.Contains closure))
+                    |> Seq.map (fun closure -> method |> inForm closure)
+                    |> Seq.filter (fun asRun -> not (isOverriddenIn runner asRun))
+                )
+                // Several test classes may run the same closure, which has one counterpart of the method. The handle does not tell the
+                // closures apart: the ones over reference types, such as Task and String, share the code and the handle
                 |> Seq.distinct
-                |> Seq.filter (fun closure -> not (given.Contains closure))
-                |> Seq.map (fun closure -> method |> inForm closure)
-            else
+            elif
+                Array.isEmpty runnersOfDeclaring
+                || runnersOfDeclaring
+                   |> Array.exists (fun runner -> not (isOverriddenIn runner method))
+            then
                 Seq.singleton method
+            else
+                Seq.empty
 
         let methodProblemsOf (declaring : Type) =
             let inModule = isModule declaring
@@ -497,7 +529,7 @@ type TestDiscoveryGuard private () =
 
                 // What a test returns and whether a test class runs it depend on the closure
                 match
-                    methodsAsRun declaring method
+                    methodsAsRun declaring runnersOfDeclaring method
                     |> Seq.filter (hasSupportedReturnType >> not)
                     |> Seq.toList
                 with
