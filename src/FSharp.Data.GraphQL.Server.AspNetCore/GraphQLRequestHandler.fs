@@ -112,11 +112,22 @@ type internal PersistedQueryRequest
                 try
                     (JsonSerializer.Deserialize<PersistedQueryRequest> value).IsRequested
                 with :? JsonException ->
-                    false)
+                    false
+        )
 
 /// <summary>Reads a <see cref="PersistedQueryRequest"/> from the <c>extensions</c> of a request.</summary>
 and [<Sealed>] internal PersistedQueryRequestConverter () =
     inherit JsonConverter<PersistedQueryRequest> ()
+
+    /// <summary>Moves the reader to the end of the JSON value it is at.</summary>
+    /// <remarks>
+    /// <see cref="Utf8JsonReader.Skip"/> throws unless the reader knows that nothing follows what it has. The serializer gives a
+    /// converter the complete value, but a body that fills its buffer exactly, such as one of 16 KiB, hides from it that the
+    /// body ends there.
+    /// </remarks>
+    static member SkipValue (reader : byref<Utf8JsonReader>) =
+        if not (reader.TrySkip ()) then
+            raise (JsonException "The JSON value is incomplete.")
 
     /// <summary>
     /// Whether the JSON value the reader is at is truthy in JavaScript, leaving the reader at the end of the value
@@ -125,7 +136,7 @@ and [<Sealed>] internal PersistedQueryRequestConverter () =
         match reader.TokenType with
         | JsonTokenType.StartObject
         | JsonTokenType.StartArray ->
-            reader.Skip ()
+            PersistedQueryRequestConverter.SkipValue (&reader)
             true
         | JsonTokenType.True -> true
         // The raw text of a string is empty only when the string is
@@ -158,10 +169,10 @@ and [<Sealed>] internal PersistedQueryRequestConverter () =
                     if isNext then
                         isTruthy <- PersistedQueryRequestConverter.IsTruthyAt (&reader, rest)
                     else
-                        reader.Skip ()
+                        PersistedQueryRequestConverter.SkipValue (&reader)
             else
                 // A value that is not an object holds no member
-                reader.Skip ()
+                PersistedQueryRequestConverter.SkipValue (&reader)
             isTruthy
 
     override _.Read (reader, _, _) =
@@ -198,7 +209,7 @@ and [<Sealed>] internal GQLRequestEnvelopeConverter () =
         // A copy of the reader looks ahead for the persisted query hash, so that the request is deserialized only once
         let mutable lookahead = reader
         if PersistedQueryRequestConverter.IsTruthyAt (&lookahead, persistedQueryHashPath) then
-            reader.Skip ()
+            PersistedQueryRequestConverter.SkipValue (&reader)
             GQLRequestEnvelope ValueNone
         else
             GQLRequestEnvelope (ValueSome (JsonSerializer.Deserialize<GQLRequestContent> (&reader, options)))

@@ -18,9 +18,11 @@ open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Server.AspNetCore
 open FSharp.Data.GraphQL.Shared
 
-/// A handler that records every call to the overridable execution steps, then defers to the base
-/// implementation. Asserting on the recorded calls proves `HandleAsync` reaches these members through
-/// virtual dispatch rather than through closed-over `let` functions, which no override could intercept.
+/// <summary>
+/// A handler that records every call to the overridable execution steps, then defers to the base implementation. Asserting on
+/// the recorded calls proves that <see cref="GraphQLRequestHandler{T}.HandleAsync"/> reaches these members through virtual
+/// dispatch rather than through closed-over functions, which no override could intercept.
+/// </summary>
 type private RecordingHandler
     (httpContextAccessor : IHttpContextAccessor, options : IOptionsMonitor<GraphQLOptions<Root>>, logger : ILogger<RecordingHandler>) =
     inherit GraphQLRequestHandler<Root> (httpContextAccessor, options, logger)
@@ -39,8 +41,10 @@ type private RecordingHandler
         operationCalls.Add content
         base.ExecuteOperation content
 
-/// A handler that overrides only `HandleAsync`, to check that `HandleAsync` itself is reached through a
-/// `GraphQLRequestHandler` reference rather than always running the base class's own implementation.
+/// <summary>
+/// A handler that overrides only <see cref="GraphQLRequestHandler{T}.HandleAsync"/>, to check that the override is reached
+/// through a reference to the base class rather than the base class always running its own implementation.
+/// </summary>
 type private SentinelHandler
     (httpContextAccessor : IHttpContextAccessor, options : IOptionsMonitor<GraphQLOptions<Root>>, logger : ILogger<SentinelHandler>) =
     inherit GraphQLRequestHandler<Root> (httpContextAccessor, options, logger)
@@ -49,13 +53,17 @@ type private SentinelHandler
 
 let private requestBody (query : string) = JsonSerializer.Serialize {| query = query |}
 
-/// Builds a handler of the given type wired through the real `AddGraphQL` DI registration (the same path
-/// a hosted app uses), backed by an `HttpContext` whose request `configureRequest` sets up. Returns it both
-/// as the base type (to prove `HandleAsync` dispatches virtually) and downcast to the concrete type (to
-/// assert on what it recorded), the `HttpContext` (to execute the handler's result against), plus the DI
-/// scope to dispose once the test is done with it.
-let private createHandlerFor<'Handler when 'Handler :> GraphQLRequestHandler<Root> and 'Handler : not struct>
-    (configureRequest : HttpRequest -> unit)
+/// <summary>
+/// Builds a handler of the given type wired through the real registration of the services, the same path a hosted app uses.
+/// </summary>
+/// <param name="configureRequest">Fills in the <see cref="HttpContext"/> that the handler serves.</param>
+/// <returns>
+/// The handler as the base type, to prove that <see cref="GraphQLRequestHandler{T}.HandleAsync"/> dispatches virtually, and as
+/// its own type, to assert on what it recorded; the <see cref="HttpContext"/>, to write the result into its response; and the
+/// scope of the services to dispose once the test is done with the handler.
+/// </returns>
+let internal createHandlerFor<'Handler when 'Handler :> GraphQLRequestHandler<Root> and 'Handler : not struct>
+    (configureRequest : HttpContext -> unit)
     : struct (GraphQLRequestHandler<Root> * 'Handler * HttpContext * IDisposable) =
     let services = ServiceCollection ()
     services.AddLogging () |> ignore
@@ -66,7 +74,7 @@ let private createHandlerFor<'Handler when 'Handler :> GraphQLRequestHandler<Roo
 
     let ctx = DefaultHttpContext (RequestServices = serviceProvider)
     ctx.Request.Path <- PathString "/graphql"
-    configureRequest ctx.Request
+    configureRequest ctx
 
     // The handler captures `httpContextAccessor.HttpContext` in its own constructor, so the accessor
     // must carry the request's HttpContext before the handler is resolved from the container.
@@ -81,15 +89,16 @@ let private setJsonBody (json : string) (request : HttpRequest) =
     request.Body <- new MemoryStream (bytes)
     request.ContentLength <- int64 bytes.Length
 
-/// Builds a handler as `createHandlerFor` does, backed by an `HttpContext` with the given method and JSON body.
+/// <summary>Builds a handler as <see cref="createHandlerFor"/> does, for a request with the given method and JSON body.</summary>
 let private createHandler<'Handler when 'Handler :> GraphQLRequestHandler<Root> and 'Handler : not struct>
     (method : string)
     (body : string voption)
     : GraphQLRequestHandler<Root> * 'Handler * IDisposable =
     let struct (handler, concreteHandler, _, scope) =
-        createHandlerFor<'Handler> (fun request ->
-            request.Method <- method
-            body |> ValueOption.iter (fun json -> setJsonBody json request))
+        createHandlerFor<'Handler> (fun ctx ->
+            ctx.Request.Method <- method
+            body |> ValueOption.iter (fun json -> setJsonBody json ctx.Request)
+        )
     handler, concreteHandler, scope
 
 let private assertOkResponse (outcome : Result<IResult, IResult>) =
@@ -162,11 +171,11 @@ let ``Overridden HandleAsync is used when the handler is resolved as GraphQLRequ
 let private persistedQueryName = "HeroName"
 let private persistedQueryText = "query HeroName { hero(id: \"1000\") { name } }"
 
-/// The extension Apollo Client's persisted query link sends: the SHA-256 of `persistedQueryText`
+/// <summary>The extension Apollo Client's persisted query link sends: the SHA-256 of <see cref="persistedQueryText"/></summary>
 let private persistedQueryExtensions =
     """{"persistedQuery":{"version":1,"sha256Hash":"1cbc2ac2578b38723ede16940d5c898aac7cad1fd978cba363154afb07d130fc"}}"""
 
-/// Sets the request up as a multipart request, the way file uploads are sent, carrying the given `operations` JSON
+/// Sets the request up as a multipart request, the way file uploads are sent, carrying the given operations
 let private setMultipartOperations (operations : string) (request : HttpRequest) =
     use content = new MultipartFormDataContent ()
     content.Add (new StringContent (operations), "operations")
@@ -178,13 +187,15 @@ let private setMultipartOperations (operations : string) (request : HttpRequest)
     request.Body <- body
     request.ContentLength <- body.Length
 
-let private setQueryString (parameters : (string * string) list) (request : HttpRequest) =
+let private setQueryString (parameters : struct (string * string) array) (request : HttpRequest) =
     request.QueryString <-
         parameters
-        |> List.fold (fun (queryString : QueryString) (name, value) -> queryString.Add (name, value)) QueryString.Empty
+        |> Array.fold (fun (queryString : QueryString) struct (name, value) -> queryString.Add (name, value)) QueryString.Empty
 
-/// Executes the handler's result against its `HttpContext`, as the Giraffe and Oxpecker endpoints do, and returns the
-/// status code and the body written to the response.
+/// <summary>
+/// Executes the handler's result against its <see cref="HttpContext"/>, as the Giraffe and Oxpecker endpoints do, and returns
+/// the status code and the body written to the response.
+/// </summary>
 let private executeOutcome (ctx : HttpContext) (outcome : Result<IResult, IResult>) : Task<struct (int * string)> = task {
     let result =
         match outcome with
@@ -203,8 +214,10 @@ let private wantMember (name : string) (responseBody : string) (element : JsonEl
         fail $"Expected a '%s{name}' member in %A{element.ValueKind} %s{element.GetRawText ()} of the response:\n%s{responseBody}"
         Unchecked.defaultof<_>
 
+/// <summary>
 /// Asserts that the request was answered the way Apollo Server answers a persisted query when they are disabled: an HTTP 200
-/// response, uncacheable, with a single `PersistedQueryNotSupported` error and no data, and that nothing was executed.
+/// response, uncacheable, with a single <c>PersistedQueryNotSupported</c> error and no data, and that nothing was executed.
+/// </summary>
 let private assertPersistedQueryNotSupported (recorder : RecordingHandler) (ctx : HttpContext) (outcome : Result<IResult, IResult>) = task {
     // A persisted query request is neither answered with the introspection result nor executed
     Assert.Empty recorder.IntrospectionCalls
@@ -216,10 +229,12 @@ let private assertPersistedQueryNotSupported (recorder : RecordingHandler) (ctx 
     Assert.Equal (StatusCodes.Status200OK, statusCode)
     use document = JsonDocument.Parse responseBody
     let root = document.RootElement
+
     // Apollo Client 4 falls back to the full query only for a result without other top-level members than data, errors and
     // extensions, so the answer has the errors alone, as Apollo Server's
-    let members = root.EnumerateObject () |> Seq.map _.Name |> List.ofSeq
-    Assert.Equal<string list> ([ "errors" ], members)
+    let members = root.EnumerateObject () |> Seq.map _.Name
+    Assert.Equal<string> ([| "errors" |], members)
+
     let errors = root |> wantMember "errors" responseBody
     let error = Assert.Single (errors.EnumerateArray ())
     Assert.Equal (PersistedQueries.NotSupportedMessage, (error |> wantMember "message" responseBody).GetString ())
@@ -232,9 +247,10 @@ let private assertPersistedQueryNotSupported (recorder : RecordingHandler) (ctx 
 let ``POST with only a persisted query hash is answered with PersistedQueryNotSupported`` () : Task = task {
     let body = $"""{{"operationName":"%s{persistedQueryName}","variables":{{}},"extensions":%s{persistedQueryExtensions}}}"""
     let struct (handler, recorder, ctx, scope) =
-        createHandlerFor<RecordingHandler> (fun request ->
-            request.Method <- HttpMethods.Post
-            setJsonBody body request)
+        createHandlerFor<RecordingHandler> (fun ctx ->
+            ctx.Request.Method <- HttpMethods.Post
+            setJsonBody body ctx.Request
+        )
     use _ = scope
 
     let! outcome = handler.HandleAsync ()
@@ -245,14 +261,15 @@ let ``POST with only a persisted query hash is answered with PersistedQueryNotSu
 [<Fact>]
 let ``GET with only a persisted query hash is answered with PersistedQueryNotSupported instead of the introspection result`` () : Task = task {
     let struct (handler, recorder, ctx, scope) =
-        createHandlerFor<RecordingHandler> (fun request ->
-            request.Method <- HttpMethods.Get
-            request
-            |> setQueryString [
-                "operationName", persistedQueryName
-                "variables", "{}"
-                PersistedQueries.ExtensionsParameterName, persistedQueryExtensions
-            ])
+        createHandlerFor<RecordingHandler> (fun ctx ->
+            ctx.Request.Method <- HttpMethods.Get
+            ctx.Request
+            |> setQueryString [|
+                struct ("operationName", persistedQueryName)
+                struct ("variables", "{}")
+                struct (PersistedQueries.ExtensionsParameterName, persistedQueryExtensions)
+            |]
+        )
     use _ = scope
 
     let! outcome = handler.HandleAsync ()
@@ -265,9 +282,10 @@ let ``POST with both a query and a persisted query hash is answered with Persist
     let body =
         $"""{{"query":%s{JsonSerializer.Serialize persistedQueryText},"operationName":"%s{persistedQueryName}","extensions":%s{persistedQueryExtensions}}}"""
     let struct (handler, recorder, ctx, scope) =
-        createHandlerFor<RecordingHandler> (fun request ->
-            request.Method <- HttpMethods.Post
-            setJsonBody body request)
+        createHandlerFor<RecordingHandler> (fun ctx ->
+            ctx.Request.Method <- HttpMethods.Post
+            setJsonBody body ctx.Request
+        )
     use _ = scope
 
     let! outcome = handler.HandleAsync ()
@@ -279,9 +297,10 @@ let ``POST with both a query and a persisted query hash is answered with Persist
 let ``Multipart POST with a persisted query hash in its operations is answered with PersistedQueryNotSupported`` () : Task = task {
     let operations = $"""{{"operationName":"%s{persistedQueryName}","extensions":%s{persistedQueryExtensions}}}"""
     let struct (handler, recorder, ctx, scope) =
-        createHandlerFor<RecordingHandler> (fun request ->
-            request.Method <- HttpMethods.Post
-            setMultipartOperations operations request)
+        createHandlerFor<RecordingHandler> (fun ctx ->
+            ctx.Request.Method <- HttpMethods.Post
+            setMultipartOperations operations ctx.Request
+        )
     use _ = scope
 
     let! outcome = handler.HandleAsync ()
@@ -293,9 +312,10 @@ let ``Multipart POST with a persisted query hash in its operations is answered w
 let ``Multipart POST operation is executed as before`` () : Task = task {
     let query = "query { hero(id: \"1000\") { id name } }"
     let struct (handler, recorder, _, scope) =
-        createHandlerFor<RecordingHandler> (fun request ->
-            request.Method <- HttpMethods.Post
-            setMultipartOperations (requestBody query) request)
+        createHandlerFor<RecordingHandler> (fun ctx ->
+            ctx.Request.Method <- HttpMethods.Post
+            setMultipartOperations (requestBody query) ctx.Request
+        )
     use _ = scope
 
     let! outcome = handler.HandleAsync ()
@@ -309,14 +329,15 @@ let ``Multipart POST operation is executed as before`` () : Task = task {
 [<Fact>]
 let ``GET with both a query and a persisted query hash is answered with PersistedQueryNotSupported as Apollo Server does`` () : Task = task {
     let struct (handler, recorder, ctx, scope) =
-        createHandlerFor<RecordingHandler> (fun request ->
-            request.Method <- HttpMethods.Get
-            request
-            |> setQueryString [
-                "query", persistedQueryText
-                "operationName", persistedQueryName
-                PersistedQueries.ExtensionsParameterName, persistedQueryExtensions
-            ])
+        createHandlerFor<RecordingHandler> (fun ctx ->
+            ctx.Request.Method <- HttpMethods.Get
+            ctx.Request
+            |> setQueryString [|
+                struct ("query", persistedQueryText)
+                struct ("operationName", persistedQueryName)
+                struct (PersistedQueries.ExtensionsParameterName, persistedQueryExtensions)
+            |]
+        )
     use _ = scope
 
     let! outcome = handler.HandleAsync ()
@@ -367,9 +388,10 @@ let ``POST whose extensions ask for a persisted query in any JavaScript truthy w
     task {
         let body = $"""{{"query":%s{JsonSerializer.Serialize persistedQueryText},"extensions":%s{extensions}}}"""
         let struct (handler, recorder, ctx, scope) =
-            createHandlerFor<RecordingHandler> (fun request ->
-                request.Method <- HttpMethods.Post
-                setJsonBody body request)
+            createHandlerFor<RecordingHandler> (fun ctx ->
+                ctx.Request.Method <- HttpMethods.Post
+                setJsonBody body ctx.Request
+            )
         use _ = scope
 
         let! outcome = handler.HandleAsync ()
@@ -387,9 +409,11 @@ let ``POST whose extensions ask for a persisted query in any JavaScript truthy w
 [<InlineData("not JSON")>]
 let ``GET whose extensions do not ask for a persisted query is still answered with the introspection result`` (extensions : string) : Task = task {
     let struct (handler, recorder, _, scope) =
-        createHandlerFor<RecordingHandler> (fun request ->
-            request.Method <- HttpMethods.Get
-            request |> setQueryString [ PersistedQueries.ExtensionsParameterName, extensions ])
+        createHandlerFor<RecordingHandler> (fun ctx ->
+            ctx.Request.Method <- HttpMethods.Get
+            ctx.Request
+            |> setQueryString [| struct (PersistedQueries.ExtensionsParameterName, extensions) |]
+        )
     use _ = scope
 
     let! outcome = handler.HandleAsync ()
@@ -422,11 +446,12 @@ let ``POST operation is deserialized from a single read of its body`` () : Task 
         $"""{{"query":%s{JsonSerializer.Serialize persistedQueryText},"extensions":{{"tracing":"%s{padding}"}}}}"""
     use body = new CountingStream (Encoding.UTF8.GetBytes json)
     let struct (handler, recorder, _, scope) =
-        createHandlerFor<RecordingHandler> (fun request ->
-            request.Method <- HttpMethods.Post
-            request.ContentType <- MediaTypeNames.Application.Json
-            request.Body <- body
-            request.ContentLength <- body.Length)
+        createHandlerFor<RecordingHandler> (fun ctx ->
+            ctx.Request.Method <- HttpMethods.Post
+            ctx.Request.ContentType <- MediaTypeNames.Application.Json
+            ctx.Request.Body <- body
+            ctx.Request.ContentLength <- body.Length
+        )
     use _ = scope
 
     let! outcome = handler.HandleAsync ()
@@ -436,3 +461,47 @@ let ``POST operation is deserialized from a single read of its body`` () : Task 
     Assert.Equal (body.Length, body.BytesRead)
     assertOkResponse outcome
 }
+
+/// A request of exactly the given size that asks for a persisted query if the extension is not null
+let private requestOfSize (size : int) (persistedQuery : string) =
+    let request (padding : string) =
+        $"""{{"query":%s{JsonSerializer.Serialize persistedQueryText},"extensions":{{"tracing":"%s{padding}","persistedQuery":%s{persistedQuery}}}}}"""
+    request (String ('x', size - (request "").Length))
+
+// The serializer reads a body into a buffer of 16 KiB, which it doubles until the request fits. A body that fills the buffer
+// exactly hides from the serializer that the body ends there
+[<Theory>]
+[<InlineData(0x4000)>]
+[<InlineData(0x8000)>]
+[<InlineData(0x10000)>]
+[<InlineData(0x20000)>]
+let ``POST operation whose body fills the buffer of the deserializer is executed`` (size : int) : Task = task {
+    let handler, recorder, scope =
+        createHandler<RecordingHandler> HttpMethods.Post (ValueSome (requestOfSize size "null"))
+    use _ = scope
+
+    let! outcome = handler.HandleAsync ()
+
+    assertOkResponse outcome
+    let call = Assert.Single recorder.OperationCalls
+    Assert.Equal (persistedQueryText, call.Query)
+}
+
+[<Theory>]
+[<InlineData(0x4000)>]
+[<InlineData(0x8000)>]
+[<InlineData(0x10000)>]
+[<InlineData(0x20000)>]
+let ``POST with a persisted query hash whose body fills the buffer of the deserializer is answered with PersistedQueryNotSupported`` (size : int) : Task =
+    task {
+        let struct (handler, recorder, ctx, scope) =
+            createHandlerFor<RecordingHandler> (fun ctx ->
+                ctx.Request.Method <- HttpMethods.Post
+                setJsonBody (requestOfSize size """{"version":1}""") ctx.Request
+            )
+        use _ = scope
+
+        let! outcome = handler.HandleAsync ()
+
+        do! assertPersistedQueryNotSupported recorder ctx outcome
+    }
