@@ -81,24 +81,8 @@ let private clientStyleParts (map : string) = [|
     filePart "3f2b7a90-upload" "notes.txt" Marker
 |]
 
-/// What a result wrote into the HTTP response
-type private WrittenResponse = { StatusCode : int; ContentType : string; Body : string }
-
-/// Writes the result a request is answered with into the response of the request, so that the test can inspect it
-let private writeAsync (ctx : HttpContext) (result : IResult) : Task<WrittenResponse> = task {
-    let responseBody = new MemoryStream ()
-    ctx.Response.Body <- responseBody
-    do! result.ExecuteAsync ctx
-
-    return {
-        StatusCode = ctx.Response.StatusCode
-        ContentType =
-            match ctx.Response.ContentType with
-            | null -> ""
-            | contentType -> contentType
-        Body = Encoding.UTF8.GetString (responseBody.ToArray ())
-    }
-}
+/// <summary>What a client gets, as <see cref="executeOutcome"/> returns it</summary>
+type private WrittenResponse = (struct {| StatusCode : int; ContentType : string; Body : string |})
 
 let private setFormOptions (options : FormOptions) (ctx : HttpContext) = (ctx :?> DefaultHttpContext).FormOptions <- options
 
@@ -141,12 +125,7 @@ let private postAsync (contentType : string) (body : Stream) (configureRequest :
             return failwith $"Expected HandleAsync to answer with a response, but it threw %s{ex.GetType().FullName}: %s{ex.Message}"
     }
 
-    let result =
-        match outcome with
-        | Ok result
-        | Error result -> result
-
-    return! writeAsync ctx result
+    return! executeOutcome ctx outcome
 }
 
 /// <summary>
@@ -168,8 +147,8 @@ let private postForExceptionAsync (contentType : string) (body : Stream) : Task<
 
     match outcome with
     | Error ex -> return ex
-    | Ok (Ok result | Error result) ->
-        let! response = writeAsync ctx result
+    | Ok outcome ->
+        let! response = executeOutcome ctx outcome
         let answer = $"status %d{response.StatusCode} and body:\n%s{response.Body}"
 
         return failwith $"Expected HandleAsync to throw the exception of the server failure, but it answered with {answer}"
@@ -400,7 +379,7 @@ let ``Body that is not compressed the way it declares is answered with 400`` (co
     match! ctx.TryBindJsonAsync<JsonElement> "{}" with
     | Ok value -> fail $"Expected the body not to be bound, but got %A{value}"
     | Error result ->
-        let! response = writeAsync ctx result
+        let! response = executeOutcome ctx (Error result)
         response
         |> assertProblem StatusCodes.Status400BadRequest RequestBody.UnreadableBodyTitle
 }
@@ -727,7 +706,7 @@ let ``Multipart request over the form buffer limit is answered with 413 when bou
     match! ctx.TryBindJsonAsync<JsonElement> "{}" with
     | Ok _ -> fail "Expected the body over the buffer limit not to be bound, but it was"
     | Error result ->
-        let! response = writeAsync ctx result
+        let! response = executeOutcome ctx (Error result)
         response
         |> assertProblem StatusCodes.Status413PayloadTooLarge RequestBody.BodyTooLargeTitle
         response |> assertDoesNotEcho Marker

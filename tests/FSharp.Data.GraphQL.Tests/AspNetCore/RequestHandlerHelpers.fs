@@ -138,6 +138,28 @@ type CompletingResponseFeature () =
             for struct (callback, state) in Seq.rev callbacks do
                 callback.Invoke(state).GetAwaiter().GetResult()
 
+/// <summary>
+/// Executes the handler's result against its <see cref="HttpContext"/>, as the Giraffe and Oxpecker endpoints do, and returns
+/// what a client gets. The content type is empty when the response has none.
+/// </summary>
+let executeOutcome
+    (ctx : HttpContext)
+    (outcome : Result<IResult, IResult>)
+    : Task<struct {| StatusCode : int; ContentType : string; Body : string |}> = task {
+    let result =
+        match outcome with
+        | Ok result
+        | Error result -> result
+    use body = new MemoryStream ()
+    ctx.Response.Body <- body
+    do! result.ExecuteAsync ctx
+    return struct {|
+        StatusCode = ctx.Response.StatusCode
+        ContentType = string ctx.Response.ContentType
+        Body = Encoding.UTF8.GetString (body.GetBuffer (), 0, int body.Length)
+    |}
+}
+
 /// Asserts that the handler executed the request, whatever the GraphQL response says
 let assertOkResponse (outcome : Result<IResult, IResult>) =
     match outcome with
