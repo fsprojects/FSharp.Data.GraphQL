@@ -2,22 +2,28 @@
 module FSharp.Data.GraphQL.Tests.ValidationCacheTests.CachedResultTests
 
 open System
+open System.Text.Json.Serialization
 open System.Threading
 open Microsoft.Extensions.Caching.Memory
 open Microsoft.Extensions.Time.Testing
 open Xunit
 
 open FSharp.Data.GraphQL
+open FSharp.Data.GraphQL.Parser
 open FSharp.Data.GraphQL.Tests.MemoryCacheHelpers
 open FSharp.Data.GraphQL.Validation
 
-/// A validation without errors that counts its runs
-type private CountedValidation () =
+/// A validation that counts its runs, and finds the errors that it is given, or none
+type private CountedValidation (errors : GQLProblemDetails list) =
+    new () = CountedValidation []
+
     member val Runs = 0 with get, set
 
     member this.Run () : ValidationResult<GQLProblemDetails> =
         this.Runs <- this.Runs + 1
-        Success
+        match errors with
+        | [] -> Success
+        | errors -> ValidationError errors
 
 [<Fact>]
 let ``Cache hit refreshes the sliding expiration of a validation result`` () =
@@ -125,6 +131,64 @@ let ``Validation result declares the memory of its errors to the memory cache`` 
     let statistics = nonNull (memoryCache.GetCurrentStatistics ())
     let errorsSize = statistics.CurrentEstimatedSize.Value - key.DocumentSize
     Assert.InRange (errorsSize, 20_000L, 30_000L)
+
+/// An error as validation reports it, found by validating a document that does not pass
+let private reportedError () =
+    match Validation.Ast.validateDocument (introspected intArgumentSchema) (parse "{ f(x: true) }") with
+    | ValidationError (error :: _) -> error
+    | result -> failwith $"Expected the document to fail validation, but got %A{result}"
+
+/// <summary>
+/// Requests the validation result with the error twice from a cache that holds nothing yet, and returns how many times the
+/// validation ran: once if the first request cached the result, and twice if it did not.
+/// </summary>
+let private runsOfTwoRequestsFinding (error : GQLProblemDetails) =
+    let cache = MemoryValidationResultCache () :> IValidationResultCache
+    let key = keyOf "{ f(x: 1) }"
+    let validation = CountedValidation [ error ]
+
+    // Whether the result is cached or not, every request gets the error that was found
+    for _ in 1..2 do
+        match cache.GetOrAdd validation.Run key with
+        | ValidationError [ found ] -> Assert.Same (error, found)
+        | result -> fail $"Expected the error that was found, but got %A{result}"
+    validation.Runs
+
+[<Fact>]
+let ``Validation result with the errors that validation reports is cached`` () =
+    Assert.Equal (1, runsOfTwoRequestsFinding (reportedError ()))
+
+[<Fact>]
+let ``Validation result with an exception is returned but not cached`` () =
+    // The memory of an exception, with its stack trace and the exceptions inside it, is not estimated
+    let reported = reportedError ()
+    let error = { reported with Exception = ValueSome (InvalidOperationException "Validation failed") }
+
+    Assert.Equal (2, runsOfTwoRequestsFinding error)
+
+[<Fact>]
+let ``Validation result with locations is returned but not cached`` () =
+    let reported = reportedError ()
+    let error = { reported with Locations = Include [ { Line = 1; Column = 1 } ] }
+
+    Assert.Equal (2, runsOfTwoRequestsFinding error)
+
+[<Fact>]
+let ``Validation result with extensions other than the kind is returned but not cached`` () =
+    // The values of extensions are of any type and size
+    let extensions = readOnlyDict [ CustomErrorFields.Kind, box ErrorKind.Validation; "detail", box (String ('d', 100_000)) ]
+    let reported = reportedError ()
+    let error = { reported with Extensions = Include extensions }
+
+    Assert.Equal (2, runsOfTwoRequestsFinding error)
+
+[<Fact>]
+let ``Validation result with a kind that is not an error kind is returned but not cached`` () =
+    let extensions = readOnlyDict [ CustomErrorFields.Kind, box (String ('k', 100_000)) ]
+    let reported = reportedError ()
+    let error = { reported with Extensions = Include extensions }
+
+    Assert.Equal (2, runsOfTwoRequestsFinding error)
 
 [<Fact>]
 let ``Document over the largest share of a supplied memory cache is not offered to it`` () =

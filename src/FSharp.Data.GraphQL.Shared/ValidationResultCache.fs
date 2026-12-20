@@ -316,18 +316,30 @@ module private ValidationResultSize =
     [<Literal>]
     let private PathSegmentBytes = 32L
 
-    /// Returns the estimated memory of the errors of the result, in bytes
+    /// Indicates whether the extensions of an error hold nothing but its kind, which the memory of an error counts
+    let private isKindOnly (extensions : IReadOnlyDictionary<string, obj> Skippable) =
+        match extensions with
+        | Skip -> true
+        | Include extensions ->
+            match extensions.TryGetValue CustomErrorFields.Kind with
+            | true, (:? ErrorKind) -> extensions.Count = 1
+            | _ -> false
+
+    /// Returns the estimated memory of the errors of the result, in bytes. It returns nothing if an error holds more than
+    /// validation reports, which is a message, a path and the kind of the error: an exception, locations or other extensions
+    /// have no size that can be estimated, as they are of any type and number
     let measure (result : ValidationResult<GQLProblemDetails>) =
-        match result with
-        | Success -> 0L
-        | ValidationError errors ->
-            errors
-            |> List.sumBy (fun error ->
+        let rec sum total (errors : GQLProblemDetails list) =
+            match errors with
+            | [] -> ValueSome total
+            | error :: others when error.Exception.IsNone && error.Locations.IsSkip && isKindOnly error.Extensions ->
                 let path = error.Path |> Skippable.defaultValue []
-                ErrorBytes
-                + 2L * int64 error.Message.Length
-                + PathSegmentBytes * int64 path.Length
-            )
+                sum (total + ErrorBytes + 2L * int64 error.Message.Length + PathSegmentBytes * int64 path.Length) others
+            | _ -> ValueNone
+
+        match result with
+        | Success -> ValueSome 0L
+        | ValidationError errors -> sum 0L errors
 
 /// Produces the result of a validation for a cache that holds no result for its key.
 type ValidationResultProducer = unit -> ValidationResult<GQLProblemDetails>
@@ -365,6 +377,11 @@ type IValidationResultCache =
 /// An entry larger than <see cref="MemoryValidationResultCache.MaximumEntryShare"/> of the size limit is never cached, and
 /// its document is validated on every request. Otherwise a few large documents could push out all the others. A full cache
 /// evicts that share of its limit at a time too, so an entry that is allowed has room after one eviction.
+/// </para>
+/// <para>
+/// The size of the errors covers what validation reports in them: a message, a path and the kind of the error. A result
+/// that a producer fills with more, such as an exception, locations or other extensions, is returned to the requests for it
+/// but never cached, as its memory is not known, and the size limit would not bound it.
 /// </para>
 /// <para>
 /// An <see cref="IMemoryCache"/> passed in is used as it is configured, so give it a
@@ -414,15 +431,19 @@ type MemoryValidationResultCache private (cache : IMemoryCache, slidingExpiratio
         |> ValueOption.map (fun limit -> int64 (float limit * maximumEntryShare))
 
     let store (key : ValidationResultKey) (result : ValidationResult<GQLProblemDetails>) =
-        let size = key.DocumentSize + ValidationResultSize.measure result
-        // A memory cache compacts itself whenever an entry does not fit, so an entry that is too large is not offered at
-        // all: it would evict other entries on every request
-        if maximumEntrySize |> ValueOption.forall (fun maximum -> size <= maximum) then
-            // The entry is added when it is disposed
-            use entry = cache.CreateEntry key
-            entry.SlidingExpiration <- Nullable slidingExpiration
-            entry.Size <- Nullable size
-            entry.Value <- result
+        match ValidationResultSize.measure result with
+        // The size limit would not bound the memory that such a result takes, so it is not cached
+        | ValueNone -> ()
+        | ValueSome errorsSize ->
+            let size = key.DocumentSize + errorsSize
+            // A memory cache compacts itself whenever an entry does not fit, so an entry that is too large is not offered at
+            // all: it would evict other entries on every request
+            if maximumEntrySize |> ValueOption.forall (fun maximum -> size <= maximum) then
+                // The entry is added when it is disposed
+                use entry = cache.CreateEntry key
+                entry.SlidingExpiration <- Nullable slidingExpiration
+                entry.Size <- Nullable size
+                entry.Value <- result
 
     let validate (producer : ValidationResultProducer) (key : ValidationResultKey) =
         let flight =
