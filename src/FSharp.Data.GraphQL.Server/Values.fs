@@ -1199,17 +1199,17 @@ and private coerceVariableInputObject (ctx : CoerceVariableInputContext, getInpu
             :> IGQLError
         ]
 
-/// The path of the first text in the JSON value that cannot be read as a string. JSON allows text that is not valid Unicode, such as
-/// the lone surrogate "\uD800", and only reading it fails
-let rec private tryFindUnreadableText (path : FieldPath) (element : JsonElement) : FieldPath voption =
-    let isReadable (read : unit -> string | null) =
+/// The path of the first text in the JSON value that cannot be read as a string, and the exception that reading it throws. JSON allows
+/// text that is not valid Unicode, such as the lone surrogate "\uD800", and only reading it fails
+let rec private tryFindUnreadableText (path : FieldPath) (element : JsonElement) : struct (FieldPath * InvalidOperationException) voption =
+    let tryGetReadFailure (read : unit -> string | null) =
         try
             read () |> ignore
-            true
-        with :? InvalidOperationException ->
-            false
+            ValueNone
+        with :? InvalidOperationException as failure ->
+            ValueSome failure
     match element.ValueKind with
-    | JsonValueKind.String -> if isReadable element.GetString then ValueNone else ValueSome path
+    | JsonValueKind.String -> element.GetString |> tryGetReadFailure |> ValueOption.map (fun failure -> struct (path, failure))
     | JsonValueKind.Array ->
         element.EnumerateArray ()
         |> Seq.mapi (fun i item -> tryFindUnreadableText (box i :: path) item)
@@ -1218,10 +1218,9 @@ let rec private tryFindUnreadableText (path : FieldPath) (element : JsonElement)
     | JsonValueKind.Object ->
         element.EnumerateObject ()
         |> Seq.vchoose (fun property ->
-            if isReadable (fun () -> property.Name) then
-                tryFindUnreadableText (box property.Name :: path) property.Value
-            else
-                ValueSome path
+            match tryGetReadFailure (fun () -> property.Name) with
+            | ValueSome failure -> ValueSome (struct (path, failure))
+            | ValueNone -> tryFindUnreadableText (box property.Name :: path) property.Value
         )
         |> Seq.vtryHead
     | _ -> ValueNone
@@ -1232,9 +1231,11 @@ let internal coerceVariable (ctx : CoerceVariableContext, inputContext : InputEx
         coerceVariableValue (ctx, inputContext)
     // Scalars, custom ones included, read the text themselves, so it is searched only once something failed to read it. The first
     // such text rejects the whole variable: catching an exception for every item would make a long list of them expensive
-    with :? InvalidOperationException ->
+    with :? InvalidOperationException as failure ->
         match tryFindUnreadableText ctx.InputObjectPath ctx.Input with
-        | ValueSome path ->
+        // Only the failure that reading that text causes is blamed on it: any other exception, such as the one that a custom scalar
+        // throws for a value that is fine, must not be hidden by a text that happens to be in another place of the variable
+        | ValueSome struct (path, readFailure) when String.Equals (failure.Message, readFailure.Message, StringComparison.Ordinal) ->
             Error [
                 {
                     InputSource = InputSource.Variable ctx.VarDef
@@ -1245,4 +1246,4 @@ let internal coerceVariable (ctx : CoerceVariableContext, inputContext : InputEx
                 }
                 :> IGQLError
             ]
-        | ValueNone -> reraise ()
+        | _ -> reraise ()

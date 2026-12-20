@@ -214,6 +214,51 @@ let ``Execute handles variables and errors on text that is not valid UTF-8`` () 
     ImmutableDictionary.Empty.Add ("input", JsonDocument.Parse(ReadOnlyMemory testInputObject).RootElement)
     |> ensureTextCoercionError "mand"
 
+/// The exception that a scalar throws for a value that is fine, as the failure of a backend that the scalar relies on would be
+let private unrelatedFailure = InvalidOperationException "The backend of the scalar has failed"
+
+/// A scalar that throws an exception for the text "boom", whatever the rest of the variable is
+let private ThrowingScalar =
+    Define.Scalar<string> (
+        name = "Throwing",
+        coerceInput =
+            (fun input ->
+                let value =
+                    match input with
+                    | InputParameterValue.Variable element -> element.GetString ()
+                    | InputParameterValue.InlineConstant (StringValue value) -> value
+
+                if value = "boom" then
+                    raise unrelatedFailure
+                else
+                    (Ok value : Result<string, string>)),
+        coerceOutput = (fun _ -> None)
+    )
+
+let private throwingExecutor =
+    lazy
+        Executor (
+            Schema<unit> (
+                query =
+                    Define.Object (
+                        "Query",
+                        [ Define.Field ("echo", StringType, [ Define.Input ("values", ListOf ThrowingScalar) ], stringifyArg "values") ]
+                    )
+            )
+        )
+
+// A text that is not valid Unicode explains only the failure of reading it, so the exception that a scalar throws for another value
+// stays the error of that exception, as masking and logging need it
+[<Fact>]
+let ``Execute handles variables and does not blame an exception of a scalar on text that is not valid Unicode in another place`` () =
+    let ast = parse """query q($input: [Throwing!]!) { echo(values: $input) }"""
+    let variables = paramsWithValueInput "[\"boom\",\"\\uD800\"]"
+    let result = sync <| throwingExecutor.Value.AsyncExecute (ast, getMockInputContext, variables = variables)
+    ensureRequestError result <| fun errors ->
+        let error = Assert.Single errors
+        Assert.Equal (unrelatedFailure.Message, error.Message)
+        Assert.Equal<exn voption> (ValueSome (unrelatedFailure :> exn), error.Exception)
+
 [<Fact>]
 let ``Execute handles variables and errors on omission of nested non-nulls`` () =
     let ast =
