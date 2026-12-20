@@ -111,7 +111,7 @@ let ``Input object with a rectangular array must be rejected when the schema is 
 
     let error = getSchemaError (Define.Input ("input", gridType))
 
-    Assert.Contains ("Parameter 'cells'", error.Message)
+    Assert.Contains ("Parameter 'cells'", error.Message, StringComparison.Ordinal)
 
 [<Fact>]
 let ``Lists of a collection type that cannot be built must be rejected when the schema is created`` () =
@@ -127,7 +127,7 @@ let ``Lists of a collection type that cannot be built must be rejected when the 
             Define.Input ("lists", nestedType)
         |] do
         let error = getSchemaError argument
-        Assert.StartsWith ($"List '[Int!]!' refers to type '%O{typeof<ReadOnlyCollection<int>>}'", error.Message)
+        Assert.StartsWith ($"List '[Int!]!' refers to type '%O{typeof<ReadOnlyCollection<int>>}'", error.Message, StringComparison.Ordinal)
 
 [<Fact>]
 let ``Nullable list with a default must be rejected for an immutable array that has no value for a null`` () =
@@ -141,4 +141,4 @@ let ``Nullable list with a default must be rejected for an immutable array that 
 
     let error = getSchemaError (Define.Input ("input", inputType))
 
-    Assert.Contains ("constructor parameters for optional GraphQL fields 'values' are not optional", error.Message)
+    Assert.Contains ("constructor parameters for optional GraphQL fields 'values' are not optional", error.Message, StringComparison.Ordinal)

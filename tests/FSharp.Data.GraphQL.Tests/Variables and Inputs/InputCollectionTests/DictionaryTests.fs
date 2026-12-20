@@ -205,7 +205,7 @@ let ``Entry repeated with the same value must be accepted by the immutable dicti
             ensureDirect result
             <| fun data errors ->
                 empty errors
-                Assert.EndsWith ("Dictionary`2: [1, a]", string data[field])
+                Assert.EndsWith ("Dictionary`2: [1, a]", string data[field], StringComparison.Ordinal)
         else
             ensureRequestError result
             <| fun errors ->
