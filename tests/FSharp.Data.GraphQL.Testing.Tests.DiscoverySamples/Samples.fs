@@ -2,6 +2,7 @@
 // them: this assembly is not a test application.
 namespace FSharp.Data.GraphQL.Testing.Tests.DiscoverySamples
 
+open System.Runtime.CompilerServices
 open System.Threading.Tasks
 open Microsoft.VisualStudio.TestTools.UnitTesting
 
@@ -238,6 +239,11 @@ type UnsupportedReturnTypeTests () =
     /// Returns int.
     [<TestMethod>]
     member _.``returns int`` () = 42
+
+    /// What C# compiles an async void method to, as a base class of a referenced library may declare one: only the attribute tells
+    /// it from a test returning unit. F# has no such methods.
+    [<TestMethod; AsyncStateMachine(typeof<obj>)>]
+    member _.``is async void`` () = ()
 
 /// The test class closing the generic base with int: its inherited test returns int (UTA007).
 [<TestClass>]

@@ -112,6 +112,7 @@ type TestDiscoveryGuardTests () =
             struct ("StaticTestMethodTests.static test", DiscoveryProblemKind.StaticTestMethod)
             struct ("StructTests", DiscoveryProblemKind.ValueTypeTestClass)
             struct ("UnmarkedOverrideTests.overridden test", DiscoveryProblemKind.MissingTestMethod)
+            struct ("UnsupportedReturnTypeTests.is async void", DiscoveryProblemKind.UnsupportedReturnType)
             struct ("UnsupportedReturnTypeTests.returns Async", DiscoveryProblemKind.UnsupportedReturnType)
             struct ("UnsupportedReturnTypeTests.returns Task of unit", DiscoveryProblemKind.UnsupportedReturnType)
             struct ("UnsupportedReturnTypeTests.returns int", DiscoveryProblemKind.UnsupportedReturnType)
@@ -148,6 +149,13 @@ type TestDiscoveryGuardTests () =
         Assert.Contains ("returns Int32", problem.Message, StringComparison.Ordinal, "The message must name the return type")
         Assert.Contains ("Make it return unit", problem.Message, StringComparison.Ordinal, "The message must suggest returning unit")
         Assert.DoesNotContain (": Task = task {", problem.Message, StringComparison.Ordinal, "A synchronous test needs no Task annotation")
+
+    [<TestMethod>]
+    member _.``An async void test method is told to return Task`` () =
+        let problem =
+            problemOf (TestDiscoveryGuard.FindProblems samplesAssembly) "UnsupportedReturnTypeTests.is async void"
+        Assert.Contains ("is async void", problem.Message, StringComparison.Ordinal, "The return type alone would not name the cause")
+        Assert.EndsWith ("Make it return Task.", problem.Message, StringComparison.Ordinal, "The message must name the fix")
 
     [<TestMethod>]
     member _.``A TestContext property MSTest rejects is reported with the property and the fix`` () =
@@ -546,6 +554,17 @@ type TestDiscoveryGuardTests () =
         )
 
     [<TestMethod>]
+    member _.``The tests of classes with the same name in different assemblies are reported separately`` () =
+        // Built the same way, so their classes and tests share not only the names, but the metadata tokens as well
+        let assemblies = [| assemblyWithTestsOfEveryVisibility false; assemblyWithTestsOfEveryVisibility false |]
+        Assert.StructurallyEquals (
+            namesAndKinds (TestDiscoveryGuard.FindProblems assemblies[0])
+            |> List.collect (List.replicate assemblies.Length),
+            namesAndKinds (TestDiscoveryGuard.FindProblems (assemblies |> Seq.collect _.GetTypes())),
+            "Each problem must be reported once for each of the two assemblies"
+        )
+
+    [<TestMethod>]
     member _.``Valid tests produce no problems`` () =
         Assert.IsEmpty (
             TestDiscoveryGuard.FindProblems [
@@ -572,7 +591,7 @@ type TestDiscoveryGuardTests () =
         let message =
             failureOf (fun () -> TestDiscoveryGuard.AssertNoProblems (samplesAssembly, "The samples are broken on purpose"))
         Assert.Contains (
-            "TestDiscoveryGuard found 25 problem(s) in FSharp.Data.GraphQL.Testing.Tests.DiscoverySamples that make MSTest skip or reject tests.",
+            "TestDiscoveryGuard found 26 problem(s) in FSharp.Data.GraphQL.Testing.Tests.DiscoverySamples that make MSTest skip or reject tests.",
             message,
             StringComparison.Ordinal,
             "The failure must count the problems and name the assembly"
