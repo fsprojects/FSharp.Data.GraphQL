@@ -256,6 +256,13 @@ type AssertTests () =
     member _.``IsDefaultOf names generic types the way they read in source`` () =
         assertFailureContains [ "the default value of FSharpOption<Int32>."; "actual:   Some 1" ] (fun () -> Assert.IsDefaultOf (Some 1))
 
+    [<TestMethod>]
+    member _.``IsDefaultOf names arrays with their rank`` () =
+        assertFailureContains [ "the default value of Int32[]." ] (fun () -> Assert.IsDefaultOf [| 1 |])
+        assertFailureContains [ "the default value of Int32[,]." ] (fun () -> Assert.IsDefaultOf (Array2D.zeroCreate<int> 1 1))
+        // An array of two dimensions whose items are arrays of one, written in F# the same way
+        assertFailureContains [ "the default value of Int32[][,]." ] (fun () -> Assert.IsDefaultOf (Array2D.create 1 1 [| 1 |]))
+
     // Failing where a value is expected
 
     [<TestMethod>]
