@@ -54,13 +54,21 @@ module GraphQLClient =
         return! invoker.SendAsync (requestMessage, ct) |> ensureSuccessCode
     }
 
+    /// The variables under the names that the operation declares. The last value of a repeated name counts.
+    let private variablesToJsonValue (variables : (string * obj)[]) =
+        match variables with
+        | null
+        | [||] -> JsonValue.Null
+        | _ ->
+            Map.ofArray variables
+            |> Seq.map (fun variable -> variable.Key, Serialization.toJsonValue variable.Value)
+            |> Seq.toArray
+            |> JsonValue.Record
+
     /// Sends a request to a GraphQL server asynchronously.
     let sendRequestAsync ct (connection : GraphQLClientConnection) (request : GraphQLRequest) = task {
         let invoker = connection.Invoker
-        let variables =
-            match request.Variables with
-            | null | [||] -> JsonValue.Null
-            | _ -> Map.ofArray request.Variables |> Serialization.toJsonValue
+        let variables = variablesToJsonValue request.Variables
         let operationName =
             match request.OperationName with
             | Some x -> JsonValue.String x
@@ -130,7 +138,7 @@ module GraphQLClient =
                 | OptionValue x -> x |> ValueOption.map (fun x -> tryMapFileVariable (name, x)) |> ValueOption.defaultValue [||]
                 | :? IDictionary<string, obj> as x ->
                     x
-                    |> Seq.collect (fun kvp -> tryMapFileVariable (name + "." + (kvp.Key.FirstCharLower ()), kvp.Value))
+                    |> Seq.collect (fun kvp -> tryMapFileVariable (name + "." + Serialization.getFieldName x kvp.Key, kvp.Value))
                     |> Seq.toArray
                 | EnumerableValue x ->
                     x
@@ -142,14 +150,7 @@ module GraphQLClient =
             |> Array.collect tryMapFileVariable
 
         let operationContent =
-            let variables =
-                match request.Variables with
-                | null
-                | [||] -> JsonValue.Null
-                | _ ->
-                    request.Variables
-                    |> Map.ofArray
-                    |> Serialization.toJsonValue
+            let variables = variablesToJsonValue request.Variables
             let operationName =
                 match request.OperationName with
                 | Some x -> JsonValue.String x

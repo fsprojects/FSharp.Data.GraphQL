@@ -4,6 +4,7 @@
 namespace FSharp.Data.GraphQL
 
 open System
+open System.Collections.Generic
 open System.ComponentModel
 open System.Globalization
 open System.Net.Http
@@ -116,7 +117,14 @@ type RecordProperty = {
 }
 
 /// The base type for all GraphQLProvider provided record types.
-type RecordBase (name : string, properties : RecordProperty seq) =
+type RecordBase
+    /// <summary>Creates a record which knows how the schema spells the names of its properties.</summary>
+    /// <param name="name">The name of the provided record type.</param>
+    /// <param name="properties">The properties of the record.</param>
+    /// <param name="schemaNames">The names of the properties in the schema, empty when they are unknown.</param>
+    [<EditorBrowsable(EditorBrowsableState.Never)>]
+    (name : string, properties : RecordProperty seq, schemaNames : string[])
+    =
     do
         if not (isNull properties) then
             let distinctCount =
@@ -133,14 +141,18 @@ type RecordBase (name : string, properties : RecordProperty seq) =
         else
             []
 
+    /// Creates a record whose names in the schema are unknown, as those of the records of a response are.
+    new (name : string, properties : RecordProperty seq) = RecordBase (name, properties, [||])
+
     /// Gets the name of this provided record type.
     member _.GetName () = name
 
     /// Gets a list of this provided record properties.
     member _.GetProperties () = properties
 
-    /// Produces a dictionary containing all the properties of this provided record type.
-    member x.ToDictionary () =
+    /// Produces a read-only dictionary containing all the properties of this provided record type. Its keys are the names of the
+    /// properties, but the client sends the values of an input object under the names the schema declares.
+    member x.ToDictionary () : IDictionary<string, obj> =
         let rec mapDictionaryValue (v : obj) =
             match v with
             | null -> null
@@ -150,13 +162,11 @@ type RecordBase (name : string, properties : RecordProperty seq) =
             | OptionValue v -> v |> ValueOption.map mapDictionaryValue |> ValueOption.toObj
             | EnumerableValue v -> v |> Array.map mapDictionaryValue |> box
             | _ -> v
-        x.GetProperties ()
-        |> Seq.vchoose (fun p ->
-            if not (isNull p.Value) then
-                ValueSome (p.Name, mapDictionaryValue p.Value)
-            else
-                ValueNone)
-        |> dict
+        let values =
+            x.GetProperties ()
+            |> Seq.filter (fun property -> not (isNull property.Value))
+            |> Seq.map (fun property -> struct (property.Name, mapDictionaryValue property.Value))
+        DeclaredNameValues (values, schemaNames)
 
     override x.ToString () =
         let getPropValue (prop : RecordProperty) = sprintf "%A" prop.Value
