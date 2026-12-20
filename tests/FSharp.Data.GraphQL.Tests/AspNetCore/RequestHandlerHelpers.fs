@@ -1,0 +1,147 @@
+/// Helpers of the tests that hand HTTP requests to the request handlers
+module internal FSharp.Data.GraphQL.Tests.AspNetCore.RequestHandlerHelpers
+
+open System
+open System.IO
+open System.Net.Mime
+open System.Text
+open System.Text.Json
+open System.Threading.Tasks
+open Microsoft.AspNetCore.Http
+open Microsoft.AspNetCore.Http.Features
+open Microsoft.Extensions.DependencyInjection
+open Xunit
+
+open FSharp.Data.GraphQL
+open FSharp.Data.GraphQL.Server.AspNetCore
+
+// Requests
+
+/// The JSON body of a request for the query
+let requestBody (query : string) = JsonSerializer.Serialize (struct {| query = query |})
+
+/// Sets the request up as one with the JSON body
+let setJsonBody (json : string) (request : HttpRequest) =
+    request.ContentType <- MediaTypeNames.Application.Json
+    let bytes = Encoding.UTF8.GetBytes json
+    request.Body <- new MemoryStream (bytes)
+    request.ContentLength <- int64 bytes.Length
+
+/// A request body that reads from the given stream, or from the given content, but can only be read forward, as the body stream
+/// of Kestrel, so that the form reader buffers it
+type ForwardOnlyRequestBody (inner : Stream) =
+    inherit Stream ()
+
+    new (content : byte array) = new ForwardOnlyRequestBody (new MemoryStream (content))
+
+    override _.CanRead = true
+    override _.CanSeek = false
+    override _.CanWrite = false
+    override _.Length = raise (NotSupportedException ())
+
+    override _.Position
+        with get () = raise (NotSupportedException ())
+        and set _ = raise (NotSupportedException ())
+
+    override _.Flush () = ()
+    override _.Read (buffer : byte[], offset : int, count : int) : int = inner.Read (buffer, offset, count)
+    override _.Seek (_ : int64, _ : SeekOrigin) : int64 = raise (NotSupportedException ())
+    override _.SetLength (_ : int64) = raise (NotSupportedException ())
+    override _.Write (_ : byte[], _ : int, _ : int) = raise (NotSupportedException ())
+
+/// <summary>
+/// A stream over the given content that fails with the given error once it was read up to the given offset, as the body of a
+/// request does when the server breaks halfway through reading it
+/// </summary>
+type FailingMemoryStream (content : byte array, failAfter : int, error : exn) =
+    inherit MemoryStream (content)
+
+    override stream.Read (buffer : byte[], offset : int, count : int) : int =
+        let position = int stream.Position
+
+        if position >= failAfter then
+            raise error
+
+        base.Read (buffer, offset, min count (failAfter - position))
+
+/// <summary>
+/// A request body that the server refuses to read, as Kestrel's body stream does once a read breaks a server limit such as
+/// <see cref="Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerLimits.MaxRequestBodySize"/> or the connection ends too early
+/// </summary>
+let rejectedBody (error : exn) : Stream = new ForwardOnlyRequestBody (new FailingMemoryStream ([||], 0, error))
+
+/// A request body of the text that can be read again
+let bodyStream (body : string) : Stream = new MemoryStream (Encoding.UTF8.GetBytes body)
+
+/// A request body of the text that can only be read forward
+let forwardOnlyBodyStream (body : string) : Stream = new ForwardOnlyRequestBody (Encoding.UTF8.GetBytes body)
+
+// Handlers
+
+/// <summary>
+/// Builds a handler of the given type wired through the real registration of the services, the same path a hosted app uses.
+/// </summary>
+/// <param name="configureRequest">Fills in the <see cref="HttpContext"/> that the handler serves.</param>
+/// <returns>
+/// The handler as the base type, to prove that <see cref="GraphQLRequestHandler{T}.HandleAsync"/> dispatches virtually, and as
+/// its own type, to assert on what it recorded; the <see cref="HttpContext"/>, to write the result into its response; and the
+/// scope of the services to dispose once the test is done with the handler.
+/// </returns>
+let createHandlerFor<'Handler when 'Handler :> GraphQLRequestHandler<Root> and 'Handler : not struct>
+    (configureRequest : HttpContext -> unit)
+    : struct (GraphQLRequestHandler<Root> * 'Handler * HttpContext * IDisposable) =
+    let services = ServiceCollection ()
+    services.AddLogging () |> ignore
+    services.AddGraphQL<Root, 'Handler>(TestSchema.executor, (fun _ -> { RequestId = "test" }))
+    |> ignore
+    let scope = services.BuildServiceProvider().CreateScope()
+    let serviceProvider = scope.ServiceProvider
+
+    let ctx = DefaultHttpContext (RequestServices = serviceProvider)
+    ctx.Request.Path <- PathString "/graphql"
+    configureRequest ctx
+
+    // The handler captures `httpContextAccessor.HttpContext` in its own constructor, so the accessor
+    // must carry the request's HttpContext before the handler is resolved from the container.
+    serviceProvider.GetRequiredService<IHttpContextAccessor>().HttpContext <- ctx
+
+    let handler = serviceProvider.GetRequiredService<GraphQLRequestHandler<Root>>()
+    struct (handler, (handler :?> 'Handler), (ctx :> HttpContext), (scope :> IDisposable))
+
+/// <summary>Builds a handler as <see cref="createHandlerFor"/> does, for a request with the given method and JSON body.</summary>
+let createHandler<'Handler when 'Handler :> GraphQLRequestHandler<Root> and 'Handler : not struct>
+    (method : string)
+    (body : string voption)
+    : struct (GraphQLRequestHandler<Root> * 'Handler * IDisposable) =
+    let struct (handler, concreteHandler, _, scope) =
+        createHandlerFor<'Handler> (fun ctx ->
+            ctx.Request.Method <- method
+            body |> ValueOption.iter (fun json -> setJsonBody json ctx.Request)
+        )
+    struct (handler, concreteHandler, scope)
+
+// Responses
+
+/// <summary>
+/// The response of a request without a server. The server runs the callbacks of a completed response, with which ASP.NET Core
+/// deletes the temporary files of the body, and here <see cref="IDisposable.Dispose"/> does.
+/// </summary>
+type CompletingResponseFeature () =
+    inherit HttpResponseFeature ()
+
+    let callbacks = ResizeArray<struct (Func<obj, Task> * obj)> ()
+
+    override _.OnCompleted (callback, state) = callbacks.Add (struct (callback, state))
+
+    interface IDisposable with
+        member _.Dispose () =
+            for struct (callback, state) in Seq.rev callbacks do
+                callback.Invoke(state).GetAwaiter().GetResult()
+
+/// Asserts that the handler executed the request, whatever the GraphQL response says
+let assertOkResponse (outcome : Result<IResult, IResult>) =
+    match outcome with
+    | Ok iresult ->
+        Assert.IsType<HttpResults.Ok<GQLResponse>> iresult
+        |> ignore
+    | Error iresult -> fail $"Expected HandleAsync to succeed, but it returned an error result: %A{iresult}"

@@ -16,7 +16,7 @@ open Microsoft.Net.Http.Headers
 open Xunit
 
 open FSharp.Data.GraphQL.Server.AspNetCore
-open FSharp.Data.GraphQL.Tests.AspNetCore.RequestHandlerExtensibilityTests
+open FSharp.Data.GraphQL.Tests.AspNetCore.RequestHandlerHelpers
 
 /// Text placed into request bodies that no response may repeat back
 [<Literal>]
@@ -83,69 +83,6 @@ let private clientStyleParts (map : string) = [|
 
 /// What a result wrote into the HTTP response
 type private WrittenResponse = { StatusCode : int; ContentType : string; Body : string }
-
-/// <summary>
-/// The response of a request without a server. The server runs the callbacks of a completed response, with which ASP.NET Core
-/// deletes the temporary files of the body, and here <see cref="IDisposable.Dispose"/> does.
-/// </summary>
-type private CompletingResponseFeature () =
-    inherit HttpResponseFeature ()
-
-    let callbacks = ResizeArray<struct (Func<obj, Task> * obj)> ()
-
-    override _.OnCompleted (callback, state) = callbacks.Add (struct (callback, state))
-
-    interface IDisposable with
-        member _.Dispose () =
-            for struct (callback, state) in Seq.rev callbacks do
-                callback.Invoke(state).GetAwaiter().GetResult()
-
-/// A request body that reads from the given stream, or from the given content, but can only be read forward, as the body stream
-/// of Kestrel, so that the form reader buffers it
-type private ForwardOnlyRequestBody (inner : Stream) =
-    inherit Stream ()
-
-    new (content : byte array) = new ForwardOnlyRequestBody (new MemoryStream (content))
-
-    override _.CanRead = true
-    override _.CanSeek = false
-    override _.CanWrite = false
-    override _.Length = raise (NotSupportedException ())
-
-    override _.Position
-        with get () = raise (NotSupportedException ())
-        and set _ = raise (NotSupportedException ())
-
-    override _.Flush () = ()
-    override _.Read (buffer : byte[], offset : int, count : int) : int = inner.Read (buffer, offset, count)
-    override _.Seek (_ : int64, _ : SeekOrigin) : int64 = raise (NotSupportedException ())
-    override _.SetLength (_ : int64) = raise (NotSupportedException ())
-    override _.Write (_ : byte[], _ : int, _ : int) = raise (NotSupportedException ())
-
-/// <summary>
-/// A stream over the given content that fails with the given error once it was read up to the given offset, as the body of a
-/// request does when the server breaks halfway through reading it
-/// </summary>
-type private FailingMemoryStream (content : byte array, failAfter : int, error : exn) =
-    inherit MemoryStream (content)
-
-    override stream.Read (buffer : byte[], offset : int, count : int) : int =
-        let position = int stream.Position
-
-        if position >= failAfter then
-            raise error
-
-        base.Read (buffer, offset, min count (failAfter - position))
-
-/// <summary>
-/// A request body that the server refuses to read, as Kestrel's body stream does once a read breaks a server limit such as
-/// <see cref="Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerLimits.MaxRequestBodySize"/> or the connection ends too early
-/// </summary>
-let private rejectedBody (error : exn) : Stream = new ForwardOnlyRequestBody (new FailingMemoryStream ([||], 0, error))
-
-let private bodyStream (body : string) : Stream = new MemoryStream (Encoding.UTF8.GetBytes body)
-
-let private forwardOnlyBodyStream (body : string) : Stream = new ForwardOnlyRequestBody (Encoding.UTF8.GetBytes body)
 
 /// Writes the result a request is answered with into the response of the request, so that the test can inspect it
 let private writeAsync (ctx : HttpContext) (result : IResult) : Task<WrittenResponse> = task {
@@ -949,7 +886,7 @@ let ``JSON body that is null or has a null query is answered with 400`` (body : 
 let ``GraphQL syntax error is answered with 400 quoting at most a short excerpt of the query`` () : Task = task {
     // The parser error quotes the line around the error position, which here is a single very long line
     let longTail = String.replicate 100 Marker
-    let body = JsonSerializer.Serialize {| query = "{ hero(id: \"1000\") { id ! " + longTail + " } }" |}
+    let body = requestBody ("{ hero(id: \"1000\") { id ! " + longTail + " } }")
 
     let! response = postTextAsync MediaTypeNames.Application.Json body
 
