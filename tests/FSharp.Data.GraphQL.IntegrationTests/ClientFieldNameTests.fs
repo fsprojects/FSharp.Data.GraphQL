@@ -3,6 +3,7 @@
 /// the requests are recorded before they are sent.
 module FSharp.Data.GraphQL.IntegrationTests.ClientFieldNameTests
 
+open System
 open System.Net.Http
 open System.Net.Mime
 open System.Text
@@ -22,6 +23,23 @@ type OptionalParametersProvider =
     GraphQLProvider<IntrospectionPath, uploadInputTypeName = "Upload", explicitOptionalParameters = true>
 
 let private compact (json : string) = (JsonNode.Parse json).ToJsonString ()
+
+/// A request that passes the value as the input object
+let private requestWith (input : obj) = {
+    ServerUrl = ServerUrl
+    HttpHeaders = [||]
+    OperationName = None
+    Query = "query Q($input: Input) { echo(input: $input) }"
+    Variables = [| "input", input |]
+}
+
+type BaseInput () =
+    member _.Name = "base"
+
+/// Its property has another type than the one of the base class that it hides, so reflection gives both
+type DerivedInput () =
+    inherit BaseInput ()
+    member _.Name = 1
 
 /// The variables of the only request that the handler has recorded
 let private variablesOf (handler : RecordingMessageHandler) =
@@ -87,17 +105,47 @@ let ``Should send the dictionary of a record under the names the schema declares
     use connection = new GraphQLClientConnection (invoker)
     let input =
         Provider.Types.Input (uRL = "u", ID = "3", name = "n", nested = Provider.Types.NestedInput (aPI = "a"))
-    let request = {
-        ServerUrl = ServerUrl
-        HttpHeaders = [||]
-        OperationName = None
-        Query = "query Q($input: Input) { echo(input: $input) }"
-        Variables = [| "input", box (input.ToDictionary ()) |]
-    }
 
-    use _ = GraphQLClient.sendRequest connection request
+    use _ = GraphQLClient.sendRequest connection (requestWith (input.ToDictionary ()))
 
     variablesOf handler |> equals """{"input":{"ID":"3","name":"n","nested":{"aPI":"a"},"uRL":"u"}}"""
+
+[<Fact>]
+let ``Should send the dictionary of a record without schema names under names that start with a lower case letter`` () =
+    use handler = new RecordingMessageHandler (EchoResponse)
+    use invoker = new HttpMessageInvoker (handler)
+    use connection = new GraphQLClientConnection (invoker)
+    // The records of a response are created like this, as are those of a program compiled with an earlier type provider
+    let input = RecordBase ("Input", [| { Name = "URL"; Value = "u" }; { Name = "Name"; Value = "n" } |])
+
+    use _ = GraphQLClient.sendRequest connection (requestWith (input.ToDictionary ()))
+
+    variablesOf handler |> equals """{"input":{"name":"n","uRL":"u"}}"""
+
+[<Fact>]
+let ``Should not send members whose names become the same`` () =
+    use handler = new RecordingMessageHandler (EchoResponse)
+    use invoker = new HttpMessageInvoker (handler)
+    use connection = new GraphQLClientConnection (invoker)
+    let ensureRejected (input : obj) =
+        let error =
+            Assert.Throws<ArgumentException> (fun () -> GraphQLClient.sendRequest connection (requestWith input) |> ignore)
+        Assert.Contains ("'url'", error.Message, StringComparison.Ordinal)
+
+    ensureRejected (dict [ "URL", box "u"; "Url", box "v" ])
+    ensureRejected {| URL = "u"; Url = "v" |}
+
+    Assert.Empty handler.Requests
+
+[<Fact>]
+let ``Should send a property that hides one of the base class once`` () =
+    use handler = new RecordingMessageHandler (EchoResponse)
+    use invoker = new HttpMessageInvoker (handler)
+    use connection = new GraphQLClientConnection (invoker)
+
+    use _ = GraphQLClient.sendRequest connection (requestWith (DerivedInput ()))
+
+    variablesOf handler |> equals """{"input":{"name":1}}"""
 
 [<Fact>]
 let ``Should map uploads to paths built from the names the schema declares`` () =

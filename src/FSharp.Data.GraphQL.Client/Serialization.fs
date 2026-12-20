@@ -4,6 +4,7 @@
 namespace FSharp.Data.GraphQL.Client
 
 open System
+open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Diagnostics
 open System.Globalization
@@ -14,27 +15,33 @@ open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Client.ReflectionPatterns
 
 /// <summary>
-/// Values which are sent under the names the schema or the operation declares. GraphQL names are case-sensitive, so a name
-/// like <c>uRL</c> cannot be rebuilt from the name of a provided property.
+/// The values of the properties of a provided record, which are sent under the names the schema declares. GraphQL names are
+/// case-sensitive, and the name of a property starts with an upper case letter whatever the schema declares, so a name like
+/// <c>ID</c> cannot be rebuilt from it.
 /// </summary>
 type internal DeclaredNameValues
-    /// <param name="values">The values by their keys.</param>
-    /// <param name="declaredNames">The declared names by the keys. A key without one is a declared name itself.</param>
-    (values : (string * obj) seq, declaredNames : IDictionary<string, string>) =
-    inherit Dictionary<string, obj> (StringComparer.Ordinal)
+    /// <param name="values">The values by the names of the properties.</param>
+    /// <param name="schemaNames">The names of the properties in the schema, empty when they are unknown.</param>
+    (values : struct (string * obj) seq, schemaNames : string[]) =
+    inherit Dictionary<string, obj> (schemaNames.Length, StringComparer.Ordinal)
+
+    // The property of a field has the name of the field with the first letter in upper case. The names are compared, as an input
+    // object has few fields and a dictionary of them would be made for every object
+    let isPropertyOf (propertyName : string) (schemaName : string) =
+        schemaName.Length = propertyName.Length
+        && Char.ToUpperInvariant schemaName[0] = propertyName[0]
+        && String.CompareOrdinal (schemaName, 1, propertyName, 1, schemaName.Length) = 0
 
     do
-        for key, value in values do
-            base.Item key <- value
+        for struct (propertyName, value) in values do
+            base.Item propertyName <- value
 
-    /// Creates values whose keys are the declared names.
-    new (values : (string * obj) seq) = DeclaredNameValues (values, dict [])
-
-    /// Gets the declared name of a key.
-    member _.GetDeclaredName (key : string) =
-        match declaredNames.TryGetValue key with
-        | true, declaredName -> declaredName
-        | false, _ -> key
+    /// Gets the name of a property in the schema. An unknown one most likely starts with a lower case letter, as names such as
+    /// name and uRL do, and is the same otherwise.
+    member _.GetDeclaredName (propertyName : string) =
+        schemaNames
+        |> Array.vtryFind (isPropertyOf propertyName)
+        |> ValueOption.defaultWith propertyName.FirstCharLower
 
 // TODO: Remove and use FSharp.SystemTextJson
 module Serialization =
@@ -191,6 +198,33 @@ module Serialization =
         | :? DeclaredNameValues as values -> values.GetDeclaredName key
         | _ -> JsonNamingPolicy.CamelCase.ConvertName key
 
+    /// Whether the naming policy gives another name to a member. Only such a member can get the name of another one.
+    let private isRenamed (name : string) =
+        not (String.Equals (name, JsonNamingPolicy.CamelCase.ConvertName name, StringComparison.Ordinal))
+
+    /// Ensures that the naming policy has given different names to the members of an input object. Members that differ in case only,
+    /// such as URL and Url, get the same one, and the server would take the last of them without a word about the others.
+    let private ensureDistinct (names : string seq) =
+        let distinctNames = HashSet<string> (StringComparer.Ordinal)
+        for name in names do
+            if not (distinctNames.Add name) then
+                raise (ArgumentException $"Several members of an input object would be sent as '%s{name}', because their names differ in case only.")
+
+    /// The properties of the types that are sent as input objects, with the names that they are sent under
+    let private namedProperties = ConcurrentDictionary<Type, struct (string * PropertyInfo)[]> ()
+
+    let private nameProperties =
+        Func<Type, struct (string * PropertyInfo)[]> (fun t ->
+            let properties =
+                t.GetProperties (BindingFlags.Public ||| BindingFlags.Instance)
+                // A property that the type hides in its base class comes after the one that hides it
+                |> Seq.distinctBy _.Name
+                |> Seq.map (fun property -> struct (JsonNamingPolicy.CamelCase.ConvertName property.Name, property))
+                |> Seq.toArray
+            properties |> Seq.map (fun struct (name, _) -> name) |> ensureDistinct
+            properties
+        )
+
     let rec toJsonValue (x : obj) : JsonValue =
         if isNull x
         then JsonValue.Null
@@ -211,10 +245,13 @@ module Serialization =
                 | :? Uri as x -> JsonValue.String (x.ToString())
                 | :? Upload as u -> JsonValue.String u.Name
                 | :? IDictionary<string, obj> as items ->
-                    items
-                    |> Seq.map (fun (KeyValue (k, v)) -> getFieldName items k, toJsonValue v)
-                    |> Seq.toArray
-                    |> JsonValue.Record
+                    let fields =
+                        items
+                        |> Seq.map (fun (KeyValue (k, v)) -> getFieldName items k, toJsonValue v)
+                        |> Seq.toArray
+                    if not (items :? DeclaredNameValues) && items.Keys |> Seq.exists isRenamed then
+                        fields |> Seq.map fst |> ensureDistinct
+                    JsonValue.Record fields
                 | EnumerableValue items ->
                     items
                     |> Array.map toJsonValue
@@ -222,9 +259,9 @@ module Serialization =
                 | OptionValue (ValueSome x) -> toJsonValue x
                 | EnumValue x -> JsonValue.String x
                 | _ ->
-                    let props = t.GetProperties(BindingFlags.Public ||| BindingFlags.Instance)
-                    let items = props |> Array.map (fun p -> (JsonNamingPolicy.CamelCase.ConvertName p.Name, p.GetValue(x) |> toJsonValue))
-                    JsonValue.Record items)
+                    namedProperties.GetOrAdd (t, nameProperties)
+                    |> Array.map (fun struct (name, property) -> name, toJsonValue (property.GetValue x))
+                    |> JsonValue.Record)
 
     let serializeRecord (x : obj) =
         Tracer.runAndMeasureExecutionTime $"Serialized object type %O{x.GetType()} to a JSON string" (fun _ ->

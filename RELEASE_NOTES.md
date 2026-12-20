@@ -334,4 +334,4 @@
 * Fixed `Helpers.unwrap` and `Helpers.objectOptionCast` throwing `NullReferenceException` for an array of options, which they took for an option
 * Removed the internal `Observable.withCompletionMarker`
 * Fixed the GraphQL client sending variables and input object fields under other names than the operation and the schema declare, such as `iD` instead of `ID`, including in the paths of the multipart upload map
-* Changed the GraphQL client to name the members of dictionaries and objects supplied as variable values with `JsonNamingPolicy.CamelCase`, so `URL` is sent as `url`
+* Changed the GraphQL client to name the members of dictionaries and objects supplied as variable values with `JsonNamingPolicy.CamelCase`, so `URL` is sent as `url`. Members whose names become the same, such as `URL` and `Url`, are rejected with an `ArgumentException`

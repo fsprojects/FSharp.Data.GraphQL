@@ -141,16 +141,6 @@ type RecordBase
         else
             []
 
-    // Property names start with an upper case letter, which loses how the schema spells names such as uRL or ID
-    let schemaNamesByPropertyName =
-        if Array.isEmpty schemaNames then
-            ValueNone
-        else
-            schemaNames
-            |> Seq.map (fun schemaName -> schemaName.FirstCharUpper (), schemaName)
-            |> dict
-            |> ValueSome
-
     /// Creates a record whose names in the schema are unknown, as those of the records of a response are.
     new (name : string, properties : RecordProperty seq) = RecordBase (name, properties, [||])
 
@@ -174,14 +164,9 @@ type RecordBase
             | _ -> v
         let values =
             x.GetProperties ()
-            |> Seq.vchoose (fun p ->
-                if not (isNull p.Value) then
-                    ValueSome (p.Name, mapDictionaryValue p.Value)
-                else
-                    ValueNone)
-        match schemaNamesByPropertyName with
-        | ValueNone -> dict values
-        | ValueSome schemaNames -> DeclaredNameValues (values, schemaNames)
+            |> Seq.filter (fun property -> not (isNull property.Value))
+            |> Seq.map (fun property -> struct (property.Name, mapDictionaryValue property.Value))
+        DeclaredNameValues (values, schemaNames)
 
     override x.ToString () =
         let getPropValue (prop : RecordProperty) = sprintf "%A" prop.Value
