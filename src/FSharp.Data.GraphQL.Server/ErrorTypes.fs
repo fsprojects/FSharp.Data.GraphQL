@@ -143,6 +143,8 @@ type internal CoercionErrorWrapper = {
                     | ValueNone -> ()
                 | _ -> ()
             ]
+            // The inner error can have an extension of the same name, such as a kind, but it does not know where the value is
+            |> Seq.distinctBy _.Key
             |> Dictionary<_, _>
             :> IReadOnlyDictionary<string, obj>
             |> ValueSome

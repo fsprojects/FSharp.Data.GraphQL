@@ -111,12 +111,16 @@ let getSeqValuesList (items: Result<'t, IGQLError list> seq) =
 let internal collectSeqValues (items: Result<'t, IGQLError list> seq) : Result<ResizeArray<'t>, IGQLError list> =
     let values = ResizeArray<'t> ()
     let errors = ResizeArray<IGQLError> ()
+    // Not told by the number of errors: an item that fails without any would disappear from the values
+    let mutable failed = false
     for item in items do
         match item with
         | Ok value -> values.Add value
-        | Error itemErrors -> errors.AddRange itemErrors
+        | Error itemErrors ->
+            failed <- true
+            errors.AddRange itemErrors
 
-    if errors.Count > 0 then
+    if failed then
         Error (List.ofSeq errors)
     else
         Ok values

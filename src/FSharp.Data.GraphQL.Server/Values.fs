@@ -150,6 +150,13 @@ let private createCoercionError (message : string) : IGQLError list = [
     }
 ]
 
+/// Gives an error to the result of a scalar that refuses a value without saying why. A request fails only when there are errors
+/// to report, so without one the resolver would run as if the value had not been given
+let private explainRefusal (scalarDef : ScalarDef) (result : Result<obj, IGQLError list>) =
+    match result with
+    | Error [] -> Error (createCoercionError $"Value cannot be coerced to scalar type '%s{scalarDef.Name}'.")
+    | result -> result
+
 /// <summary>
 /// Adds the path to what holds a value, such as the index of an item of a list, to the errors of that value.
 /// </summary>
@@ -362,7 +369,7 @@ let rec internal compileByType
     : ExecuteInput =
     match inputDef with
 
-    | Scalar scalarDef -> variableOrElse (InlineConstant >> scalarDef.CoerceInput)
+    | Scalar scalarDef -> variableOrElse (InlineConstant >> scalarDef.CoerceInput >> explainRefusal scalarDef)
     | InputCustom customDef -> fun inputContext value variables -> customDef.CoerceInput inputContext (InlineConstant value) variables
     | InputObject objDef ->
         let objType = objDef.Type
@@ -730,7 +737,10 @@ let rec internal coerceVariableValue (ctx : CoerceVariableContext, inputContext 
         if ctx.Input.ValueKind = JsonValueKind.Null then
             createNullError ctx.OriginalTypeDef
         else
-            match scalarDef.CoerceInput (InputParameterValue.Variable ctx.Input) with
+            let result =
+                scalarDef.CoerceInput (InputParameterValue.Variable ctx.Input)
+                |> explainRefusal scalarDef
+            match result with
             | Ok null when ctx.IsNullable -> Ok null
             // TODO: Capture position in the JSON document
             | Ok null -> createNullError ctx.OriginalTypeDef

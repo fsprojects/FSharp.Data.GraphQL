@@ -3,9 +3,11 @@ module FSharp.Data.GraphQL.Tests.InputCollectionTests.ErrorPlaceTests
 
 open System
 open System.Collections.Generic
+open System.Text.Json.Serialization
 open Xunit
 
 open FSharp.Data.GraphQL
+open FSharp.Data.GraphQL.Ast
 open FSharp.Data.GraphQL.Types
 open FSharp.Data.GraphQL.Validation
 open ErrorHelpers
@@ -46,6 +48,27 @@ let private linksType =
             Define.Input ("related", (ListOf (Nullable GuidType) : ListOfDef<option<Guid>, list<option<Guid>>>))
         ]
     )
+
+/// Refuses an empty text without saying why
+let private silentType =
+    let coerceInput (input : InputParameterValue) : Result<string, IGQLError list> =
+        match input with
+        | InlineConstant (StringValue text) when text <> "" -> Ok text
+        | InputParameterValue.Variable element when element.GetString () <> "" -> Ok (element.GetString ())
+        | _ -> Error []
+    Define.Scalar ("Silent", coerceInput, tryUnbox<string>)
+
+/// Refuses every value with an error that has extensions of its own, one of them with a name that the errors of input values use
+let private explainingType =
+    let error =
+        { new IGQLError with
+            member _.Message = "Refused"
+          interface IGQLErrorExtensions with
+              member _.Extensions =
+                  readOnlyDict [ CustomErrorFields.Kind, box "Refusal"; "hint", box "Nothing is valid" ]
+                  |> ValueSome
+        }
+    Define.Scalar ("Explaining", (fun (_ : InputParameterValue) -> Error [ error ]), tryUnbox<string>)
 
 let private describeEntries (input : Entries) = describe input.Entries
 
@@ -89,6 +112,21 @@ let private createExecutor () =
                 fun ctx _ -> (ctx.Arg<list<Guid>> "values").Length
             )
             Define.Field ("links", IntType, "", [ Define.Input ("input", linksType) ], (fun ctx _ -> (ctx.Arg<Links> "input").Related.Length))
+            Define.Field ("text", StringType, "", [ Define.Input ("value", silentType) ], (fun ctx _ -> ctx.Arg<string> "value"))
+            Define.Field (
+                "texts",
+                IntType,
+                "",
+                [ Define.Input ("values", (ListOf silentType : ListOfDef<string, list<string>>)) ],
+                fun ctx _ -> (ctx.Arg<list<string>> "values").Length
+            )
+            Define.Field (
+                "refused",
+                IntType,
+                "",
+                [ Define.Input ("values", (ListOf explainingType : ListOfDef<string, list<string>>)) ],
+                fun ctx _ -> (ctx.Arg<list<string>> "values").Length
+            )
         ]
     )
 
@@ -177,6 +215,41 @@ let ``Error of a scalar literal must have the path through the lists and the nul
     """query Links($input: Links! = { related: ["x"] }) { links(input: $input) }"""
     |> ensureGuidError (Variable "input") [ "related"; 0 ]
     |> ignore
+
+[<Fact>]
+let ``Value that a scalar refuses without an error must be reported with its place`` () =
+    let executor = createExecutor ()
+    let ensureRefused (source : ErrorSource) (path : FieldPath) (query : string) (variables : string) =
+        ensureRequestError (executeWith executor query variables)
+        <| fun errors ->
+            Assert.Single errors
+            |> ensureCoercionErrorAt source path "Value cannot be coerced to scalar type 'Silent'."
+
+    ensureRefused (Argument "value") [] """{ text(value: "") }""" "{}"
+    ensureRefused (Argument "values") [ 1 ] """{ texts(values: ["a", "", "b"]) }""" "{}"
+    ensureRefused (Variable "value") [] "query Refused($value: Silent!) { text(value: $value) }" """{ "value": "" }"""
+    ensureRefused (Variable "values") [ 1 ] "query Refused($values: [Silent!]!) { texts(values: $values) }" """{ "values": ["a", "", "b"] }"""
+
+[<Fact>]
+let ``Extensions of the error of a scalar must be kept next to those that tell the place of the value`` () =
+    let executor = createExecutor ()
+    let ensureRefused (source : ErrorSource) (query : string) (variables : string) =
+        ensureRequestError (executeWith executor query variables)
+        <| fun errors ->
+            let error = Assert.Single errors
+            ensureCoercionErrorAt source [ 0 ] "Refused" error
+            match error.Extensions with
+            | Skip -> fail "Expected extensions to be present"
+            | Include extensions -> equals "Nothing is valid" (unbox extensions["hint"])
+
+    ensureRefused (Argument "values") """{ refused(values: ["a"]) }""" "{}"
+    ensureRefused (Variable "values") "query Refused($values: [Explaining!]!) { refused(values: $values) }" """{ "values": ["a"] }"""
+
+[<Fact>]
+let ``Result that fails without an error must fail the results that it is among`` () =
+    let results : Result<int, IGQLError list>[] = [| Ok 1; Error []; Ok 2 |]
+
+    Assert.Equal (Error [], splitSeqErrorsList results)
 
 [<Fact>]
 let ``Null must be rejected as a mandatory input object of a variable`` () =
