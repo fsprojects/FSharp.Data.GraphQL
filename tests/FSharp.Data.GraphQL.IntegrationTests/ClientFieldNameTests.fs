@@ -3,56 +3,30 @@
 /// the requests are recorded before they are sent.
 module FSharp.Data.GraphQL.IntegrationTests.ClientFieldNameTests
 
-open System
-open System.Collections.Generic
-open System.Net
 open System.Net.Http
 open System.Net.Mime
 open System.Text
 open System.Text.Json.Nodes
-open System.Threading.Tasks
 open Xunit
 open FSharp.Data.GraphQL
 open Helpers
 
 let [<Literal>] IntrospectionPath = "client_field_names_introspection.json"
 let [<Literal>] private ServerUrl = "http://localhost/graphql"
-let [<Literal>] private OperationsPart = "operations"
-let [<Literal>] private MapPart = "map"
+let [<Literal>] private EchoResponse = """{"data":{"echo":"ok"}}"""
+let [<Literal>] private UploadResponse = """{"data":{"upload":"ok"}}"""
 
 type Provider = GraphQLProvider<IntrospectionPath, uploadInputTypeName = "Upload">
 
 type OptionalParametersProvider =
     GraphQLProvider<IntrospectionPath, uploadInputTypeName = "Upload", explicitOptionalParameters = true>
 
-/// Records the parts of a request and answers it with a response of one string field
-type private RecordingHandler (responseField : string) =
-    inherit HttpMessageHandler ()
-
-    /// The parts of a multipart request by their form names. The body of any other request is the operations part
-    member val Parts = Dictionary<string, string> (StringComparer.Ordinal)
-
-    override this.SendAsync (request, cancellationToken) = task {
-        match request.Content with
-        | :? MultipartContent as multipart ->
-            for part in multipart do
-                let! value = part.ReadAsStringAsync cancellationToken
-                this.Parts.Add (part.Headers.ContentDisposition.Name.Trim '"', value)
-        | content ->
-            let! value = content.ReadAsStringAsync cancellationToken
-            this.Parts.Add (OperationsPart, value)
-        let body = $"""{{"data":{{"%s{responseField}":"ok"}}}}"""
-        return
-            new HttpResponseMessage (
-                HttpStatusCode.OK,
-                Content = new StringContent (body, Encoding.UTF8, MediaTypeNames.Application.Json)
-            )
-    }
-
 let private compact (json : string) = (JsonNode.Parse json).ToJsonString ()
 
-let private variablesOf (handler : RecordingHandler) =
-    (JsonNode.Parse handler.Parts[OperationsPart]).["variables"].ToJsonString ()
+/// The variables of the only request that the handler has recorded
+let private variablesOf (handler : RecordingMessageHandler) =
+    let request = Assert.Single handler.Requests
+    (JsonNode.Parse request.Parts[MultipartRequestParts.Operations]).["variables"].ToJsonString ()
 
 let private operation =
     Provider.Operation<"""query Q($ID: String, $iD: String, $input: Input) {
@@ -74,7 +48,7 @@ let [<Literal>] private ExpectedVariables =
 
 [<Fact>]
 let ``Should send variables and input object fields under the names the schema declares`` () =
-    use handler = new RecordingHandler ("echo")
+    use handler = new RecordingMessageHandler (EchoResponse)
     use invoker = new HttpMessageInvoker (handler)
     let context =
         Provider.GetContext (serverUrl = ServerUrl, connectionFactory = (fun () -> new GraphQLClientConnection (invoker)))
@@ -87,7 +61,7 @@ let ``Should send variables and input object fields under the names the schema d
 
 [<Fact>]
 let ``Should send the schema names from a provider with explicit optional parameters`` () =
-    use handler = new RecordingHandler ("echo")
+    use handler = new RecordingMessageHandler (EchoResponse)
     use invoker = new HttpMessageInvoker (handler)
     let context =
         OptionalParametersProvider.GetContext (
@@ -108,7 +82,7 @@ let ``Should send the schema names from a provider with explicit optional parame
 
 [<Fact>]
 let ``Should send the dictionary of a record under the names the schema declares`` () =
-    use handler = new RecordingHandler ("echo")
+    use handler = new RecordingMessageHandler (EchoResponse)
     use invoker = new HttpMessageInvoker (handler)
     use connection = new GraphQLClientConnection (invoker)
     let input =
@@ -127,7 +101,7 @@ let ``Should send the dictionary of a record under the names the schema declares
 
 [<Fact>]
 let ``Should map uploads to paths built from the names the schema declares`` () =
-    use handler = new RecordingHandler ("upload")
+    use handler = new RecordingMessageHandler (UploadResponse)
     use invoker = new HttpMessageInvoker (handler)
     let context =
         Provider.GetContext (serverUrl = ServerUrl, connectionFactory = (fun () -> new GraphQLClientConnection (invoker)))
@@ -139,5 +113,6 @@ let ``Should map uploads to paths built from the names the schema declares`` () 
     uploadOperation.Run (context, input) |> ignore
 
     variablesOf handler |> equals """{"uRL":{"fILE":"file","nested":{"ID":"nestedFile"}}}"""
-    compact handler.Parts[MapPart]
+    let request = Assert.Single handler.Requests
+    compact request.Parts[MultipartRequestParts.Map]
     |> equals """{"0":["variables.uRL.fILE"],"1":["variables.uRL.nested.ID"]}"""
