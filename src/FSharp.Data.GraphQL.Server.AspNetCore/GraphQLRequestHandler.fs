@@ -139,12 +139,8 @@ and [<Sealed>] internal PersistedQueryRequestConverter () =
             PersistedQueryRequestConverter.SkipValue (&reader)
             true
         | JsonTokenType.True -> true
-        // The raw text of a string is empty only when the string is
-        | JsonTokenType.String ->
-            if reader.HasValueSequence then
-                reader.ValueSequence.Length > 0L
-            else
-                reader.ValueSpan.Length > 0
+        // The empty string is the only one that is not truthy
+        | JsonTokenType.String -> not (reader.ValueTextEquals "")
         | JsonTokenType.Number ->
             match reader.TryGetDouble () with
             | true, number -> number <> 0.0
