@@ -144,6 +144,15 @@ let ``An unexpected exception of a resolver keeps its message over HTTP when mas
 }
 
 [<Fact>]
+let ``A GraphQL error of an exception declaring another message for clients reaches an HTTP client with that message when masking is disabled`` () : Task = task {
+    let! json =
+        executeOverHttp (fun options -> { options with MaskUnexpectedErrors = false }) """{ hero(id: "1000") { name divergentFailure } }"""
+
+    Assert.DoesNotContain (TestSchema.SecretDetail, json)
+    Assert.Equal (TestSchema.DivergentClientMessage, messageOf (wantSingleError json))
+}
+
+[<Fact>]
 let ``A GraphQL error a resolver raises on purpose keeps its message over HTTP`` () : Task = task {
     let! json = executeOverHttp id """{ hero(id: "1000") { name deliberateFailure } }"""
 

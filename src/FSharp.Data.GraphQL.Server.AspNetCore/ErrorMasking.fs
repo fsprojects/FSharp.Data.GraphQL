@@ -3,7 +3,11 @@
 /// never leak over HTTP or WebSocket, while the errors a schema reports on purpose keep their messages.
 /// </summary>
 /// <remarks>
-/// See <see cref="GraphQLOptions{Root}.MaskUnexpectedErrors"/> for which errors count as unexpected.
+/// <para>See <see cref="GraphQLOptions{Root}.MaskUnexpectedErrors"/> for which errors count as unexpected.</para>
+/// <para>
+/// Masking can be turned off, but the rest is done either way: the messages that exceptions declare for clients are applied,
+/// and the unexpected exceptions are logged, so that turning masking off changes only what the client sees of them.
+/// </para>
 /// </remarks>
 module internal FSharp.Data.GraphQL.Server.AspNetCore.ErrorMasking
 
@@ -77,7 +81,7 @@ let private isReportedByExceptionMessage (problem : GQLProblemDetails) (ex : exn
     not (String.Equals (problem.Message, clientMessage, StringComparison.Ordinal))
     && String.Equals (problem.Message, ex.Message, StringComparison.Ordinal)
 
-/// Whether masking changes the error
+/// Whether the error is to be changed, or its exception logged
 let private needsMasking (problem : GQLProblemDetails) =
     match problem.Exception with
     | ValueNone -> false
@@ -99,22 +103,27 @@ let private maskExtensions (extensions : IReadOnlyDictionary<string, obj> Skippa
     | Skip -> Skip
 
 /// <summary>
-/// The unexpected exceptions masked in one response or message, logged together once it is masked.
+/// The unexpected exceptions found in one response or message, logged together once it is processed, whether the errors
+/// that they caused are masked or not.
 /// </summary>
 /// <remarks>
 /// A client controls how many errors a response holds, through aliases or a list whose items fail, so an entry per error
 /// would let it multiply the error entries of the log at will. A response is therefore logged once at the error level,
-/// with the number of masked errors, their first paths and the first exception; each error is logged at the debug level.
+/// with the number of the errors, their first paths and the first exception; each error is logged at the debug level.
 /// </remarks>
 [<Sealed>]
-type private MaskedExceptions
+type private UnexpectedExceptions
+    /// <param name="isMasked">Whether the errors that the exceptions caused are masked, which the log entries tell.</param>
     /// <param name="logger">The logger of the response or message.</param>
-    (logger : ILogger) =
+    (isMasked : bool, logger : ILogger) =
     let paths = ResizeArray<string> ()
     let mutable count = 0
     let mutable first : exn voption = ValueNone
 
-    /// Records the exception masked in the error at the path
+    /// Whether the errors that the exceptions caused are masked
+    member _.IsMasked = isMasked
+
+    /// Records the exception that caused the error at the path
     member _.Add (ex : exn, path : obj list Skippable) =
         count <- count + 1
         if first.IsValueNone then
@@ -130,62 +139,74 @@ type private MaskedExceptions
             if isListed then
                 paths.Add path
             if isDebugEnabled then
-                logger.LogDebug (ex, "Masked an unexpected error at path '{path}' before sending it to the client", path)
+                let template =
+                    if isMasked then
+                        "Masked an unexpected error at path '{path}' before sending it to the client"
+                    else
+                        "Sending an unexpected error at path '{path}' to the client unmasked"
+                logger.LogDebug (ex, template, path)
 
-    /// Logs the exceptions masked in the response or message, if any
+    /// Logs the exceptions recorded in the response or message, if any
     member _.Log () =
         match first with
         | ValueNone -> ()
         | ValueSome first ->
             let more = if count > paths.Count then ", ..." else ""
-            logger.LogError (
-                first,
-                "Masked {count} unexpected error(s) before sending them to the client, at paths {paths}{more}; the first exception follows",
-                count,
-                String.Join (", ", paths),
-                more
-            )
+            let template =
+                if isMasked then
+                    "Masked {count} unexpected error(s) before sending them to the client, at paths {paths}{more}; the first exception follows"
+                else
+                    "Sending {count} unexpected error(s) to the client unmasked, at paths {paths}{more}; the first exception follows"
+            logger.LogError (first, template, count, String.Join (", ", paths), more)
 
 /// <summary>
 /// The error as a client may see it: unchanged, unless an unexpected exception caused it. Such an error gets
-/// <see cref="UnexpectedErrorMessage"/>, keeps its path, its locations and its kind, and its exception is recorded for the
-/// log instead. An error reported by the message of an exception that declares another one for clients, such as an
-/// <see cref="IGQLError"/> exception, gets the declared message, as when the exception fails the source of a subscription.
+/// <see cref="UnexpectedErrorMessage"/> while the errors are masked, keeping its path, its locations and its kind, and its
+/// exception is recorded for the log instead, whether the errors are masked or not. An error reported by the message of an
+/// exception that declares another one for clients, such as an <see cref="IGQLError"/> exception, gets the declared message,
+/// as when the exception fails the source of a subscription.
 /// </summary>
-let private maskProblemDetailsInto (masked : MaskedExceptions) (problem : GQLProblemDetails) =
+let private maskProblemDetailsInto (unexpected : UnexpectedExceptions) (problem : GQLProblemDetails) =
     match problem.Exception with
     | ValueNone -> problem
     | ValueSome ex ->
         match clientMessageOf ex with
         | ValueNone ->
-            masked.Add (ex, problem.Path)
-            {
-                Message = UnexpectedErrorMessage
-                // Dropped, so that a masked error passed through masking again is neither changed nor logged a second time
-                Exception = ValueNone
-                Path = problem.Path
-                Locations = problem.Locations
-                Extensions = maskExtensions problem.Extensions
-            }
+            unexpected.Add (ex, problem.Path)
+            // The exception is dropped, so that an error passed through masking again is neither changed nor logged a second time
+            if unexpected.IsMasked then
+                {
+                    Message = UnexpectedErrorMessage
+                    Exception = ValueNone
+                    Path = problem.Path
+                    Locations = problem.Locations
+                    Extensions = maskExtensions problem.Extensions
+                }
+            else
+                { problem with Exception = ValueNone }
         | ValueSome clientMessage when isReportedByExceptionMessage problem ex clientMessage -> { problem with Message = clientMessage }
         | ValueSome _ -> problem
 
-/// <summary>The error as a client may see it, its masked exception logged; see <see cref="maskProblemDetailsInto"/>.</summary>
-let maskProblemDetails (logger : ILogger) (problem : GQLProblemDetails) =
-    let masked = MaskedExceptions logger
-    let problem = maskProblemDetailsInto masked problem
-    masked.Log ()
+/// <summary>
+/// The error as a client may see it, its unexpected exception logged; see <see cref="maskProblemDetailsInto"/>. The message
+/// of an error that an unexpected exception caused is replaced only when <paramref name="maskUnexpected"/> is
+/// <see langword="true"/>.
+/// </summary>
+let maskProblemDetails (maskUnexpected : bool) (logger : ILogger) (problem : GQLProblemDetails) =
+    let unexpected = UnexpectedExceptions (maskUnexpected, logger)
+    let problem = maskProblemDetailsInto unexpected problem
+    unexpected.Log ()
     problem
 
-let private maskErrorsInto (masked : MaskedExceptions) (errors : GQLProblemDetails list) =
+let private maskErrorsInto (unexpected : UnexpectedExceptions) (errors : GQLProblemDetails list) =
     // Nothing to mask in the common case: the list is kept instead of copied
     if errors |> List.exists needsMasking then
-        errors |> List.map (maskProblemDetailsInto masked)
+        errors |> List.map (maskProblemDetailsInto unexpected)
     else
         errors
 
-let private maskSkippableErrorsInto (masked : MaskedExceptions) (errors : GQLProblemDetails list Skippable) =
-    errors |> Skippable.map (maskErrorsInto masked)
+let private maskSkippableErrorsInto (unexpected : UnexpectedExceptions) (errors : GQLProblemDetails list Skippable) =
+    errors |> Skippable.map (maskErrorsInto unexpected)
 
 /// Whether an item of the list meets the condition; a skipped list has no items
 let private existsIn (predicate : 'Item -> bool) (items : 'Item list Skippable) =
@@ -196,54 +217,58 @@ let private existsIn (predicate : 'Item -> bool) (items : 'Item list Skippable) 
 let private hasErrorsToMask (errors : GQLProblemDetails list Skippable) = errors |> existsIn needsMasking
 
 /// <summary>
-/// The errors as a client may see them, the exceptions masked in them logged together; see
-/// <see cref="maskProblemDetailsInto"/>.
+/// The errors as a client may see them, the unexpected exceptions in them logged together; see
+/// <see cref="maskProblemDetailsInto"/>. The messages of the errors that unexpected exceptions caused are replaced only when
+/// <paramref name="maskUnexpected"/> is <see langword="true"/>.
 /// </summary>
-let maskErrors (logger : ILogger) (errors : GQLProblemDetails list) =
+let maskErrors (maskUnexpected : bool) (logger : ILogger) (errors : GQLProblemDetails list) =
     if errors |> List.exists needsMasking then
-        let masked = MaskedExceptions logger
-        let errors = errors |> List.map (maskProblemDetailsInto masked)
-        masked.Log ()
+        let unexpected = UnexpectedExceptions (maskUnexpected, logger)
+        let errors = errors |> List.map (maskProblemDetailsInto unexpected)
+        unexpected.Log ()
         errors
     else
         errors
 
 /// <summary>
 /// The <c>next</c> payload as a client may see it: its own errors and those of its incremental and completed entries
-/// masked, the exceptions masked in them logged together.
+/// masked, the unexpected exceptions in them logged together; see <see cref="maskErrors"/>.
 /// </summary>
-let maskExecutionResult (logger : ILogger) (payload : SubscriptionExecutionResult) =
+let maskExecutionResult (maskUnexpected : bool) (logger : ILogger) (payload : SubscriptionExecutionResult) =
     // Nothing to mask in the common case: the payload is kept instead of copied
     if
         hasErrorsToMask payload.Errors
         || payload.Incremental |> existsIn (fun entry -> hasErrorsToMask entry.Errors)
         || payload.Completed |> existsIn (fun entry -> hasErrorsToMask entry.Errors)
     then
-        let masked = MaskedExceptions logger
+        let unexpected = UnexpectedExceptions (maskUnexpected, logger)
         let payload = {
             payload with
-                Errors = payload.Errors |> maskSkippableErrorsInto masked
+                Errors = payload.Errors |> maskSkippableErrorsInto unexpected
                 Incremental =
                     payload.Incremental
-                    |> Skippable.map (List.map (fun entry -> { entry with Errors = entry.Errors |> maskSkippableErrorsInto masked }))
+                    |> Skippable.map (List.map (fun entry -> { entry with Errors = entry.Errors |> maskSkippableErrorsInto unexpected }))
                 Completed =
                     payload.Completed
-                    |> Skippable.map (List.map (fun entry -> { entry with Errors = entry.Errors |> maskSkippableErrorsInto masked }))
+                    |> Skippable.map (List.map (fun entry -> { entry with Errors = entry.Errors |> maskSkippableErrorsInto unexpected }))
         }
-        masked.Log ()
+        unexpected.Log ()
         payload
     else
         payload
 
-/// <summary>The <c>graphql-transport-ws</c> message as a client may see it: the errors of a <c>next</c> or <c>error</c> message masked.</summary>
-let maskServerMessage (logger : ILogger) (message : ServerMessage) =
+/// <summary>
+/// The <c>graphql-transport-ws</c> message as a client may see it: the errors of a <c>next</c> or <c>error</c> message masked;
+/// see <see cref="maskErrors"/>.
+/// </summary>
+let maskServerMessage (maskUnexpected : bool) (logger : ILogger) (message : ServerMessage) =
     // Nothing to mask in the common case: the message is kept instead of copied
     match message with
     | Next (id, payload) ->
-        let masked = maskExecutionResult logger payload
+        let masked = maskExecutionResult maskUnexpected logger payload
         if obj.ReferenceEquals (masked, payload) then message else Next (id, masked)
     | ServerError (id, errors) ->
-        let masked = maskErrors logger errors
+        let masked = maskErrors maskUnexpected logger errors
         if obj.ReferenceEquals (masked, errors) then message else ServerError (id, masked)
     | ConnectionAck
     | ServerPing

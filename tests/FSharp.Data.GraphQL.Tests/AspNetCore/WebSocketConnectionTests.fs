@@ -326,6 +326,40 @@ let ``An unexpected exception of a resolver keeps its message over WebSocket whe
 }
 
 [<Fact>]
+let ``A GraphQL error of an exception declaring another message for clients reaches a WebSocket client with that message when masking is disabled`` () : Task = task {
+    let session = startConnection (fun options -> { options with MaskUnexpectedErrors = false })
+    use _ = session.Scope
+    do! initialize session
+    subscribe session "1" """{ hero(id: "1000") { name divergentFailure } }"""
+    let! messages = receiveUntilTerminal session "1"
+    let next = List.head messages
+    Assert.DoesNotContain (TestSchema.SecretDetail, next.RootElement.GetRawText ())
+    messageOf (errorsOf (payloadOf next) |> single) |> equals TestSchema.DivergentClientMessage
+    do! closeFromClient session
+}
+
+[<Fact>]
+let ``The unexpected exceptions sent unmasked in one message are logged once at the error level`` () : Task = task {
+    // Turning masking off changes what the client sees, not what the log keeps
+    let logger = RecordingLogger ()
+    let session = startConnectionLogging logger (fun options -> { options with MaskUnexpectedErrors = false })
+    use _ = session.Scope
+    do! initialize session
+    let failures = String.Join (" ", Seq.init 20 (fun i -> $"f%d{i}: unexpectedFailure"))
+    subscribe session "1" $"""{{ hero(id: "1000") {{ %s{failures} }} }}"""
+    let! messages = receiveUntilTerminal session "1"
+    let errors = errorsOf (payloadOf (List.head messages)) |> Seq.toArray
+    errors |> Seq.map messageOf |> Seq.distinct |> Seq.toArray |> equals [| TestSchema.SecretDetail |]
+    let entriesAbout (level : LogLevel) =
+        logger.Entries
+        |> Seq.filter (fun struct (entryLevel, message) -> entryLevel = level && message.Contains ("unmasked", StringComparison.Ordinal))
+    let struct (_, errorEntry) = entriesAbout LogLevel.Error |> single
+    Assert.Contains ("Sending 20 unexpected error(s) to the client unmasked", errorEntry, StringComparison.Ordinal)
+    entriesAbout LogLevel.Debug |> Seq.length |> equals 20
+    do! closeFromClient session
+}
+
+[<Fact>]
 let ``An unexpected exception of a deferred field reaches a WebSocket client as a generic error at its path in the incremental payload`` () : Task = task {
     let session = start ()
     use _ = session.Scope

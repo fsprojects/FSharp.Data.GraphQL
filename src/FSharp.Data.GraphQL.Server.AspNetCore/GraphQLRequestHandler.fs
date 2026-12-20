@@ -57,12 +57,9 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
             JsonSerializer.Serialize (value, jsonSerializerOptions)
 
         // Every response of the handler is built here, so no error caused by an unexpected exception, whether it is a field
-        // error or a request error, can reach the client unmasked
+        // error or a request error, can reach the client unmasked, or its exception go unlogged
         let toClientErrors (errors : GQLProblemDetails list) =
-            if options.CurrentValue.MaskUnexpectedErrors then
-                ErrorMasking.maskErrors logger errors
-            else
-                errors
+            ErrorMasking.maskErrors options.CurrentValue.MaskUnexpectedErrors logger errors
 
         match content with
         | Direct (data, errs) ->
