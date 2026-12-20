@@ -78,8 +78,8 @@ and AstFieldInfo =
         | FragmentField info -> info.Fields
 
 /// Appends a GraphQL string value holding the text. Like graphql-js, it escapes the quote, the backslash and
-/// the control characters; it escapes the line and paragraph separators too, because the parser of this library
-/// does not accept them unescaped in a string.
+/// the control characters; it escapes the line and paragraph separators and the noncharacter U+FFFF too, because the
+/// parser of this library does not accept them unescaped in a string.
 let internal appendStringValue (builder : StringBuilder) (text : string) =
     builder.Append ('"') |> ignore
     for character in text do
@@ -91,8 +91,13 @@ let internal appendStringValue (builder : StringBuilder) (text : string) =
         | '\n' -> builder.Append ("\\n") |> ignore
         | '\r' -> builder.Append ("\\r") |> ignore
         | '\t' -> builder.Append ("\\t") |> ignore
-        // The line and paragraph separators are compared by code, as Fantomas writes their char literals out unescaped
-        | character when Char.IsControl character || int character = 0x2028 || int character = 0x2029 ->
+        // These characters are compared by code, as Fantomas writes their char literals out unescaped
+        | character when
+            Char.IsControl character
+            || int character = 0x2028
+            || int character = 0x2029
+            || int character = 0xFFFF
+            ->
             builder.Append ("\\u") |> ignore
             builder.Append ((int character).ToString ("X4", CultureInfo.InvariantCulture)) |> ignore
         | character -> builder.Append (character) |> ignore
