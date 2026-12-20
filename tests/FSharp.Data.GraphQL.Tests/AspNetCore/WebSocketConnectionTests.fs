@@ -1,7 +1,6 @@
 module FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketConnectionTests
 
 open System
-open System.Collections.Concurrent
 open System.Net.WebSockets
 open System.Text
 open System.Text.Json
@@ -18,6 +17,7 @@ open Xunit
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Server.AspNetCore
 open FSharp.Data.GraphQL.Shared.WebSockets
+open FSharp.Data.GraphQL.Tests.AspNetCore.RequestHandlerHelpers
 
 // Drives GraphQLWebSocketConnection over a fake socket: the protocol handshake, close codes, queries, request
 // errors, subscriptions, client-side completion and incremental delivery, without a hosted server.
@@ -97,18 +97,6 @@ type private Session = {
     Run : Task
     Scope : IDisposable
 }
-
-/// A logger that keeps the level and the message of every entry, so that a test can count them
-type private RecordingLogger () =
-    let entries = ConcurrentQueue<struct (LogLevel * string)> ()
-
-    member _.Entries = List.ofSeq entries
-
-    interface ILogger with
-        member _.BeginScope<'TState> (_ : 'TState) : IDisposable = Unchecked.defaultof<IDisposable>
-        member _.IsEnabled (_ : LogLevel) = true
-        member _.Log<'TState> (level : LogLevel, _ : EventId, state : 'TState, ex : exn | null, formatter : Func<'TState, exn | null, string>) =
-            entries.Enqueue (struct (level, formatter.Invoke (state, ex)))
 
 let private startConnectionLogging (logger : ILogger) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
     let services = ServiceCollection ()
@@ -308,15 +296,6 @@ let ``Closing the connection cancels a running subscription`` () : Task = task {
     session.Socket.ServerCloseStatus |> equals (ValueSome WebSocketCloseStatus.NormalClosure)
 }
 
-let private errorsOf (payload : JsonElement) = payload.GetProperty("errors").EnumerateArray () |> List.ofSeq
-
-let private pathOf (error : JsonElement) =
-    error.GetProperty("path").EnumerateArray ()
-    |> Seq.map _.GetString()
-    |> List.ofSeq
-
-let private messageOf (error : JsonElement) = error.GetProperty("message").GetString ()
-
 [<Fact>]
 let ``An unexpected exception of a resolver reaches a WebSocket client as a generic error at its path`` () : Task = task {
     let session = start ()
@@ -357,11 +336,11 @@ let ``An unexpected exception of a deferred field reaches a WebSocket client as 
     let! messages = receiveUntilTerminal session "1"
     let delivered =
         messages
-        |> List.filter (fun message -> typeOf message = "next")
-        |> List.map payloadOf
-        |> List.tryFind (hasProperty "incremental")
-        |> Option.defaultWith (fun () ->
-            let received = messages |> List.map _.RootElement.GetRawText() |> String.concat "\n"
+        |> Seq.filter (fun message -> typeOf message = "next")
+        |> Seq.map payloadOf
+        |> Seq.vtryFind (hasProperty "incremental")
+        |> ValueOption.defaultWith (fun () ->
+            let received = messages |> Seq.map _.RootElement.GetRawText() |> String.concat "\n"
             failwith $"Expected a payload with an incremental entry, but received:\n{received}"
         )
     Assert.DoesNotContain (TestSchema.SecretDetail, delivered.GetRawText ())
@@ -408,13 +387,13 @@ let ``The unexpected exceptions masked in one message are logged once at the err
     let failures = String.Join (" ", Seq.init 20 (fun i -> $"f%d{i}: unexpectedFailure"))
     subscribe session "1" $"""{{ hero(id: "1000") {{ %s{failures} }} }}"""
     let! messages = receiveUntilTerminal session "1"
-    errorsOf (payloadOf (List.head messages)) |> List.length |> equals 20
+    errorsOf (payloadOf (List.head messages)) |> Seq.length |> equals 20
     let entriesAbout (level : LogLevel) =
         logger.Entries
-        |> List.filter (fun struct (entryLevel, message) -> entryLevel = level && message.Contains ("Masked", StringComparison.Ordinal))
+        |> Seq.filter (fun struct (entryLevel, message) -> entryLevel = level && message.Contains ("Masked", StringComparison.Ordinal))
     let struct (_, errorEntry) = entriesAbout LogLevel.Error |> single
     Assert.Contains ("Masked 20 unexpected error(s)", errorEntry, StringComparison.Ordinal)
-    entriesAbout LogLevel.Debug |> List.length |> equals 20
+    entriesAbout LogLevel.Debug |> Seq.length |> equals 20
     do! closeFromClient session
 }
 
@@ -473,16 +452,17 @@ let ``An unexpected exception completing a deferred fragment reaches a WebSocket
     // The field is non-null, so its failure propagates up to the fragment, which completes with the error and no data
     subscribe session "1" """{ hero(id: "1000") { name ... @defer { unexpectedNonNullFailure } } }"""
     let! messages = receiveUntilTerminal session "1"
-    let received = messages |> List.map _.RootElement.GetRawText() |> String.concat "\n"
+    let received = messages |> Seq.map _.RootElement.GetRawText() |> String.concat "\n"
     Assert.DoesNotContain (TestSchema.SecretDetail, received)
     let completedErrors =
         messages
-        |> List.filter (fun message -> typeOf message = "next")
-        |> List.map payloadOf
-        |> List.filter (hasProperty "completed")
-        |> List.collect (fun payload -> payload.GetProperty("completed").EnumerateArray () |> List.ofSeq)
-        |> List.filter (hasProperty "errors")
-        |> List.collect errorsOf
+        |> Seq.filter (fun message -> typeOf message = "next")
+        |> Seq.map payloadOf
+        |> Seq.filter (hasProperty "completed")
+        |> Seq.collect _.GetProperty("completed").EnumerateArray()
+        |> Seq.filter (hasProperty "errors")
+        |> Seq.collect errorsOf
+        |> Seq.toList
     match completedErrors with
     | [ error ] -> messageOf error |> equals ErrorMasking.UnexpectedErrorMessage
     | _ -> fail $"Expected a single error in the completed entries, but received:\n{received}"
