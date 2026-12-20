@@ -19,6 +19,9 @@ type Defaulted = {
     StructNested : voption<DefaultedNested>
 }
 
+/// Its fields are mandatory, and have defaults
+type DefaultedMandatory = { Items : ResizeArray<int>; Count : int }
+
 let private defaultedNestedType =
     Define.InputObject<DefaultedNested>("DefaultedNested", [ Define.Input ("name", StringType) ])
 
@@ -36,6 +39,15 @@ let private defaultedType =
             Define.Input ("limit", StructNullable IntType, defaultValue = ValueSome 7)
             Define.Input ("nested", Nullable defaultedNestedType, defaultValue = Some { Name = "default" })
             Define.Input ("structNested", StructNullable defaultedNestedType, defaultValue = ValueSome { Name = "struct default" })
+        ]
+    )
+
+let private defaultedMandatoryType =
+    Define.InputObject<DefaultedMandatory>(
+        "DefaultedMandatory",
+        [
+            Define.Input ("items", (ListOf IntType : ListOfDef<int, list<int>>), defaultValue = [ 1; 2 ])
+            Define.Input ("count", IntType, defaultValue = 5)
         ]
     )
 
@@ -68,6 +80,15 @@ let private schema =
                 "",
                 [ Define.Input ("input", defaultedType) ],
                 fun ctx _ -> describeDefaulted (ctx.Arg<Defaulted> "input")
+            )
+            Define.Field (
+                "mandatory",
+                StringType,
+                "",
+                [ Define.Input ("input", defaultedMandatoryType) ],
+                fun ctx _ ->
+                    let input = ctx.Arg<DefaultedMandatory> "input"
+                    $"%s{describe input.Items} | %i{input.Count}"
             )
         ]
 
@@ -103,3 +124,14 @@ let ``Input object fields that are null must not get their defaults`` () =
         "None | null | 5 | ValueNone | None | ValueNone"
         "{ items: null, options: null, limit: null, nested: null, structNested: null }"
         """{ "items": null, "options": null, "limit": null, "nested": null, "structNested": null }"""
+
+[<Fact>]
+let ``Null variables must leave the mandatory fields of a literal input object to their defaults`` () =
+    let query =
+        "query Defaults($items: [Int!], $count: Int) { mandatory(input: { items: $items, count: $count }) }"
+    let expected = NameValueLookup.ofList [ "mandatory", upcast "List`1: 1, 2 | 5" ]
+
+    executeOn schema.Value query """{ "items": null, "count": null }"""
+    |> ensureData expected
+    executeOn schema.Value query "{}"
+    |> ensureData expected

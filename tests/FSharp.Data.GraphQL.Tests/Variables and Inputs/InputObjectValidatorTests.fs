@@ -215,7 +215,7 @@ let variablesWithAllNestedInputs (record1, record2, record3) =
 [<Fact>]
 let ``Execute handles validation of valid input records from variables with all nested fields`` () =
     let query =
-        """query ($record1: InputRecord!, $record2: InputRecord!, $record3: InputRecord!){
+        """query ($record1: InputRecord!, $record2: InputRecord!, $record3: InputRecord){
       recordInputs(
         record: $record1,
         recordNested: { homeAddress: $record1, workAddress: $record2, mailingAddress: $record3 }

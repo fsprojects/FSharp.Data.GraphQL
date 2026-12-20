@@ -3,6 +3,7 @@
 module FSharp.Data.GraphQL.Tests.InputCollectionTests.NestedVariableTests
 
 open System
+open System.Collections
 open Xunit
 
 open FSharp.Data.GraphQL
@@ -10,8 +11,10 @@ open FSharp.Data.GraphQL.Types
 open ErrorHelpers
 
 type Numbers<'Collection> = { Items : 'Collection }
+type Bound = { Value : int }
+type Bounds = { Low : int; High : Bound }
 
-let private numbersField<'Collection, 'FieldCollection when 'Collection :> seq<int>>
+let private numbersField<'Collection, 'FieldCollection when 'Collection :> IEnumerable>
     (name : string)
     (typeName : string)
     (listType : InputDef<'FieldCollection>)
@@ -21,12 +24,39 @@ let private numbersField<'Collection, 'FieldCollection when 'Collection :> seq<i
 
 let private arrayType : ListOfDef<int, int[]> = ListOf IntType
 
+/// Its values have no common type but the base of all types, which an option is assignable to as well
+let private anyType : ScalarDefinition<obj> =
+    let coerceInput (value : InputParameterValue) : Result<obj, string> =
+        match value with
+        | InputParameterValue.Variable json -> Ok (json.ToString ())
+        | InlineConstant literal -> Ok (string literal)
+    Define.Scalar ("Any", coerceInput, Some)
+
+let private objectsType : ListOfDef<obj, seq<obj>> = ListOf anyType
+
+let private boundsType =
+    let boundType = Define.InputObject<Bound>("Bound", [ Define.Input ("value", IntType) ])
+    Define.InputObject<Bounds>("Bounds", [ Define.Input ("low", IntType); Define.Input ("high", boundType) ])
+
 let private schema =
     createSchema [
         numbersField<list<int>, list<int>> "list" "ListNumbers" (ListOf IntType : ListOfDef<int, list<int>>)
         numbersField<int[], int[]> "array" "ArrayNumbers" arrayType
         // The field has the F# list, which the parameter of another collection type gets the items copied into
         numbersField<ResizeArray<int>, list<int>> "converted" "ConvertedNumbers" (ListOf IntType : ListOfDef<int, list<int>>)
+        numbersField<seq<obj>, seq<obj>> "objects" "Objects" objectsType
+        numbersField<list<obj>, list<obj>> "objectList" "ObjectList" (ListOf anyType : ListOfDef<obj, list<obj>>)
+        numbersField<ResizeArray<obj>, obj[]> "convertedObjects" "ConvertedObjects" (ListOf anyType : ListOfDef<obj, obj[]>)
+        numbersField<seq<seq<obj>>, seq<seq<obj>>> "objectRows" "ObjectRows" (ListOf objectsType : ListOfDef<seq<obj>, seq<seq<obj>>>)
+        Define.Field (
+            "bounds",
+            StringType,
+            "",
+            [ Define.Input ("input", boundsType) ],
+            fun ctx _ ->
+                let bounds = ctx.Arg<Bounds> "input"
+                $"%i{bounds.Low}..%i{bounds.High.Value}"
+        )
         Define.Field ("numbers", StringType, "", [ Define.Input ("values", arrayType) ], (fun ctx _ -> describe (ctx.Arg<int[]> "values")))
         Define.Field (
             "nullableNumbers",
@@ -47,7 +77,10 @@ let private schema =
 let private execute (query : string) (variables : string) = executeOn schema query variables
 
 let private numbersFields = [| "list"; "array"; "converted" |]
+let private objectsFields = [| "objects"; "objectList"; "convertedObjects" |]
 
+let private nullFieldMessage (field : string) (fieldType : string) =
+    $"Non-nullable field '%s{field}' expected value of type '%s{fieldType}', but got 'null'."
 let private nullItemMessage (itemType : string) =
     $"Non-nullable list item expected value of type '%s{itemType}', but got 'null'."
 let private otherItemMessage =
@@ -74,6 +107,32 @@ let ``Variable list of nullable items must be accepted by a list of mandatory it
         |> ensureRejected (Argument "input") [ "items"; 1 ] (nullItemMessage "Int!")
 
 [<Fact>]
+let ``Nullable items of a variable list must be unwrapped for a list of mandatory objects`` () =
+    for field in objectsFields do
+        let query = $"query Objects($items: [Any]!) {{ %s{field}(input: {{ items: $items }}) }}"
+
+        ensureDirect (execute query """{ "items": ["a", 1] }""")
+        <| fun data errors ->
+            empty errors
+            // An option would be written as `Some(a)`
+            Assert.EndsWith (": a, 1", string data[field], StringComparison.Ordinal)
+
+        execute query """{ "items": ["a", null] }"""
+        |> ensureRejected (Argument "input") [ "items"; 1 ] (nullItemMessage "Any!")
+
+[<Fact>]
+let ``Nullable items of the nested lists of a variable must be unwrapped for lists of mandatory objects`` () =
+    let query = "query Objects($rows: [[Any]!]!) { objectRows(input: { items: $rows }) }"
+
+    ensureDirect (execute query """{ "rows": [["a", 1], []] }""")
+    <| fun data errors ->
+        empty errors
+        Assert.EndsWith (": [a; 1], []", string data["objectRows"], StringComparison.Ordinal)
+
+    execute query """{ "rows": [["a"], ["b", null]] }"""
+    |> ensureRejected (Argument "input") [ "items"; 1; 1 ] (nullItemMessage "Any!")
+
+[<Fact>]
 let ``Variable list of items of another type must be rejected by a list`` () =
     for field in numbersFields do
         execute $"query Numbers($items: [String!]!) {{ %s{field}(input: {{ items: $items }}) }}" """{ "items": ["a"] }"""
@@ -89,6 +148,27 @@ let ``Variable that is not a list must be rejected by a list`` () =
 
         execute $"query Numbers($row: %s{variableType}) {{ jagged(values: [[1], $row]) }}" $"""{{ "row": %s{value} }}"""
         |> ensureRejected (Argument "values") [ 1 ] "A variable '$row' is not a list"
+
+[<Fact>]
+let ``Variable that is not declared must be rejected by a list`` () =
+    // Validation does not look for variables inside a literal
+    for field in numbersFields do
+        execute $"{{ %s{field}(input: {{ items: $items }}) }}" "{}"
+        |> ensureRejected (Argument "input") [ "items" ] "A variable '$items' not found"
+
+[<Fact>]
+let ``Null variable must be rejected as a mandatory field of a literal input object`` () =
+    for variables in [| """{ "value": null }"""; "{}" |] do
+        for field in numbersFields do
+            execute $"query Numbers($value: [Int!]) {{ %s{field}(input: {{ items: $value }}) }}" variables
+            |> ensureRejected (Argument "input") [ "items" ] (nullFieldMessage "items" "[Int!]!")
+
+        execute "query Bounds($value: Int) { bounds(input: { low: $value, high: { value: 2 } }) }" variables
+        |> ensureRejected (Argument "input") [ "low" ] (nullFieldMessage "low" "Int!")
+        execute "query Bounds($value: Int) { bounds(input: { low: 1, high: { value: $value } }) }" variables
+        |> ensureRejected (Argument "input") [ "high"; "value" ] (nullFieldMessage "value" "Int!")
+        execute "query Bounds($value: Bound) { bounds(input: { low: 1, high: $value }) }" variables
+        |> ensureRejected (Argument "input") [ "high" ] (nullFieldMessage "high" "Bound!")
 
 [<Fact>]
 let ``Null variable must be rejected as a mandatory item of a literal list`` () =

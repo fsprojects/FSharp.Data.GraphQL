@@ -14,6 +14,7 @@ open ErrorHelpers
 type Entries = { Entries : SortedDictionary<int, string> }
 type Outer = { Inner : Entries }
 type Range = { Low : int }
+type Links = { Parent : voption<Guid>; Related : list<option<Guid>> }
 
 let private entryType =
     Define.InputObject<KeyValuePair<int, string>>("Entry", [ Define.Input ("key", IntType); Define.Input ("value", StringType) ])
@@ -39,6 +40,16 @@ let private rangeType =
                 ]
             else
                 Success
+    )
+
+/// The error of a GUID, unlike those of a list or of an input object, is only a message
+let private linksType =
+    Define.InputObject<Links>(
+        "Links",
+        [
+            Define.Input ("parent", StructNullable GuidType)
+            Define.Input ("related", (ListOf (Nullable GuidType) : ListOfDef<option<Guid>, list<option<Guid>>>))
+        ]
     )
 
 let private describeEntries (input : Entries) = describe input.Entries
@@ -75,6 +86,14 @@ let private createExecutor () =
                 [ Define.Input ("inputs", (ListOf rangeType : InputDef<list<Range>>)) ],
                 fun ctx _ -> (ctx.Arg<list<Range>> "inputs").Length
             )
+            Define.Field (
+                "ids",
+                IntType,
+                "",
+                [ Define.Input ("values", (ListOf GuidType : ListOfDef<Guid, list<Guid>>)) ],
+                fun ctx _ -> (ctx.Arg<list<Guid>> "values").Length
+            )
+            Define.Field ("links", IntType, "", [ Define.Input ("input", linksType) ], (fun ctx _ -> (ctx.Arg<Links> "input").Related.Length))
         ]
     )
 
@@ -137,6 +156,59 @@ let ``Error of a scalar must have the path through the lists and the input objec
         let error = Assert.Single errors
         ensureErrorPlace (Variable "all") [ 1; "entries"; 1; "key" ] error
         ensureFieldDetails "Entry!" "Int!" error
+
+[<Fact>]
+let ``Error of a scalar literal must have the path through the lists and the nullable fields that hold it`` () =
+    let executor = createExecutor ()
+    let id = "\"2f1c8a3e-5b7d-4c6f-9e0a-1d2b3c4d5e6f\""
+    let ensureGuidError (source : ErrorSource) (path : FieldPath) (query : string) =
+        let mutable guidError = ValueNone
+        ensureRequestError (executeWith executor query "{}")
+        <| fun errors ->
+            let error = Assert.Single errors
+            ensureCoercionErrorAt source path "Inline value 'x' cannot be parsed into GUID" error
+            guidError <- ValueSome error
+        guidError |> ValueOption.get
+
+    $"""{{ ids(values: [%s{id}, "x"]) }}"""
+    |> ensureGuidError (Argument "values") [ 1 ]
+    |> ignore
+    """{ links(input: { parent: "x", related: [] }) }"""
+    |> ensureGuidError (Argument "input") [ "parent" ]
+    |> ensureFieldDetails "Links!" "Guid"
+    $"""{{ links(input: {{ related: [null, %s{id}, "x"] }}) }}"""
+    |> ensureGuidError (Argument "input") [ "related"; 2 ]
+    |> ignore
+    """query Links($input: Links! = { related: ["x"] }) { links(input: $input) }"""
+    |> ensureGuidError (Variable "input") [ "related"; 0 ]
+    |> ignore
+
+[<Fact>]
+let ``Null must be rejected as a mandatory input object of a variable`` () =
+    let executor = createExecutor ()
+    let ensureNullError (path : FieldPath) (message : string) (query : string) (variables : string) =
+        ensureRequestError (executeWith executor query variables)
+        <| fun errors ->
+            Assert.Single errors
+            |> ensureCoercionErrorAt (Variable "input") path message
+
+    ensureNullError
+        []
+        "Non-nullable variable '$input' expected value of type 'Range!', but got 'null'."
+        "query Nulls($input: Range!) { range(input: $input) }"
+        """{ "input": null }"""
+    ensureNullError
+        [ 1 ]
+        "Non-nullable variable '$input' expected value of type '[Range!]!', but got 'null'."
+        "query Nulls($input: [Range!]!) { ranges(inputs: $input) }"
+        """{ "input": [{ "low": 1 }, null] }"""
+
+    for variables in [| """{ "input": { "inner": null } }"""; """{ "input": {} }""" |] do
+        ensureNullError
+            [ "inner" ]
+            "Non-nullable field 'inner' expected value of type 'Entries!', but got 'null'."
+            "query Nulls($input: Outer!) { outer(input: $input) }"
+            variables
 
 [<Fact>]
 let ``Validation error of an input object in a list must have the index and the type of the object`` () =

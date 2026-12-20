@@ -116,6 +116,10 @@ let private tryBuild (create : obj -> obj) (items : obj) : Result<obj, string> =
 /// The message about a list whose collection type refuses its items, with the reason the type gives.
 let private describeCollectionFailure (reason : string) = $"The items of the list cannot be collected: %s{reason}"
 
+/// The message about a null for a field of an input object that must have a value.
+let private describeNullField (fieldName : string) (fieldDef : InputDef) =
+    $"Non-nullable field '%s{fieldName}' expected value of type '%s{string fieldDef}', but got 'null'."
+
 /// Creates the error of a value that cannot be coerced. The function that coerces the value does not know where it is used,
 /// so those that call the function add the source and the path.
 let private createCoercionError (message : string) : IGQLError list = [
@@ -133,20 +137,30 @@ let private createCoercionError (message : string) : IGQLError list = [
 /// </summary>
 /// <remarks>
 /// The function that coerces a value is compiled once for all the places that its type is used in, so its errors have
-/// the path inside the value only, and everything that holds the value adds its own part.
+/// the path inside the value only, and everything that holds the value adds its own part. The error of a scalar is only
+/// a message, so it is wrapped into an error that can have a path.
 /// </remarks>
 let private nestErrors (path : FieldPath) (fieldErrorDetails : ObjectFieldErrorDetails voption) (errors : IGQLError list) : IGQLError list =
-    for error in errors do
-        match error with
-        | :? IInputSourceError as error ->
-            // An error about a part of the value is not about the field that has the value
-            if error.Path.IsEmpty then
-                error.FieldErrorDetails <-
-                    error.FieldErrorDetails
-                    |> ValueOption.orElse fieldErrorDetails
-            error.Path <- [ yield! error.Path; yield! path ]
-        | _ -> ()
     errors
+    |> List.map (fun error ->
+        let error : IInputSourceError =
+            match error with
+            | :? IInputSourceError as error -> error
+            | scalarError -> {
+                CoercionErrorWrapper.InputSource = Unknown
+                InnerError = scalarError
+                ErrorKind = InputCoercion
+                Path = []
+                FieldErrorDetails = ValueNone
+              }
+        // An error about a part of the value is not about the field that has the value
+        if error.Path.IsEmpty then
+            error.FieldErrorDetails <-
+                error.FieldErrorDetails
+                |> ValueOption.orElse fieldErrorDetails
+        error.Path <- [ yield! error.Path; yield! path ]
+        error :> IGQLError
+    )
 
 /// Adds the index of an item of a list to the errors of the item.
 let private nestItemErrors (index : int) = nestErrors [ box index ] ValueNone
@@ -202,56 +216,71 @@ let private createItemNormalizer (itemDef : InputDef) : obj -> Result<obj, IGQLE
         | _ -> Error (createCoercionError $"List item expected value of type '%s{string itemDef}', but got a value of another type.")
 
 /// <summary>
-/// Creates the function that copies a collection that a variable holds into the one that the function given builds from items of the type.
+/// Creates the function that checks whether a collection has items of exactly the type given, which need no conversion.
 /// </summary>
 /// <remarks>
-/// The items are converted one by one, each into the type of the items of the definition, only when the collection does not have
-/// items of that type already.
+/// A cast is not enough of a check when other types derive from the type of the items, since
+/// <see cref="T:System.Collections.Generic.IEnumerable`1"/> is covariant: a list of options is a sequence of objects as well,
+/// though each of its objects still has to be unwrapped.
 /// </remarks>
-let private createCopier
-    (itemType : Type)
-    (create : obj -> obj)
-    (convertItem : obj -> Result<obj, IGQLError list>)
-    : System.Collections.IEnumerable -> Result<obj, IGQLError list> =
+let private createItemTypeCheck (itemType : Type) : System.Collections.IEnumerable -> bool =
     let itemsType = ReflectionHelper.getItemsType itemType
+    // An array type is sealed, but arrays are covariant too
+    let isCastEnough = itemType.IsSealed && not itemType.IsArray
     fun items ->
-        let typedItems =
-            if itemsType.IsInstanceOfType items then
-                Ok (items :> obj)
-            else
-                items
-                |> Seq.cast<obj>
-                |> Seq.mapi (fun index item -> convertItem item |> Result.mapError (nestItemErrors index))
-                |> splitSeqErrorsList
-                |> Result.map (ReflectionHelper.createItemArray itemType)
-        typedItems |> Result.bind (collectItems create)
+        itemsType.IsInstanceOfType items
+        && (isCastEnough
+            || ReflectionHelper.getItemTypes (items.GetType ())
+               |> Array.exists (fun ownItemType -> Type.(=) (ownItemType, itemType)))
 
 /// <summary>
-/// Creates the function that converts an item of a list that a variable holds into the type that the definition of the list
-/// the variable is passed to has for its items.
+/// Creates the function that converts a list that a variable holds into the collection type of a list definition,
+/// which the function given builds from items of the type that the definition has for them.
 /// </summary>
 /// <remarks>
 /// A variable is coerced once, by the type that the query declares for it, and may then be passed to arguments whose
 /// definitions have different collection types. The declared type, such as <c>[[Int]]</c>, names none of them, so every list
 /// of the variable is an F# list, and every item that may be <see langword="null"/> is an option. The definition of the argument
-/// may have, for example, arrays of value options instead: each nested list is copied into the collection type of its own
-/// definition, down to the innermost one, and each option is turned into the one of the definition.
+/// may have, for example, arrays of value options instead: each nested list is converted into the collection type of its own
+/// definition, down to the innermost one, and each option is turned into the one of the definition. The items are converted
+/// one by one only when they are not of the type of the definition already.
 /// </remarks>
-let rec private createItemConverter (itemDef : InputDef) : obj -> Result<obj, IGQLError list> =
+let rec private createListConverter
+    (collectionType : Type)
+    (create : obj -> obj)
+    (itemDef : InputDef)
+    : System.Collections.IEnumerable -> Result<obj, IGQLError list> =
+    let hasItemsOfDefinition = createItemTypeCheck itemDef.Type
+    let convertItem = createItemConverter itemDef
+    fun items ->
+        if not (hasItemsOfDefinition items) then
+            items
+            |> Seq.cast<obj>
+            |> Seq.mapi (fun index item -> convertItem item |> Result.mapError (nestItemErrors index))
+            |> splitSeqErrorsList
+            |> Result.bind (ReflectionHelper.createItemArray itemDef.Type >> collectItems create)
+        elif collectionType.IsInstanceOfType items then
+            Ok (items :> obj)
+        else
+            collectItems create items
+
+/// Creates the function that converts an item of a list that a variable holds into the type that the definition of the list
+/// the variable is passed to has for its items.
+and private createItemConverter (itemDef : InputDef) : obj -> Result<obj, IGQLError list> =
     let toItem = createItemNormalizer itemDef
-    let collectionType = ReflectionHelper.unwrapOptions itemDef.Type
-    let copyList = voption {
-        // Only an item that is a list by its definition is copied, so a collection of its own items is not copied forever
+    let convertList = voption {
+        // Only an item that is a list by its definition is converted, so a collection of its own items is not converted forever
         let! nestedItemDef = tryGetListItemDef itemDef
+        let collectionType = ReflectionHelper.unwrapOptions itemDef.Type
         let! create = ReflectionHelper.tryCreateCollectionFactory collectionType nestedItemDef.Type
-        return createCopier nestedItemDef.Type create (createItemConverter nestedItemDef)
+        return createListConverter collectionType create nestedItemDef
     }
-    match copyList with
+    match convertList with
     | ValueNone -> toItem
-    | ValueSome copy ->
+    | ValueSome convertList ->
         fun item ->
             match Helpers.unwrap item with
-            | ListItems items when not (collectionType.IsInstanceOfType items) -> copy items |> Result.bind toItem
+            | ListItems items -> convertList items |> Result.bind toItem
             | item -> toItem item
 
 /// Creates the function that copies the collection a GraphQL list field builds into the collection type
@@ -406,23 +435,20 @@ let rec internal compileByType
 
             allParameters
 
-        /// Gives the errors of a field their place in the object. The error of a scalar is only a message, so it is wrapped
-        let attachFieldErrorExtensions (field : InputFieldDef) (errors : IGQLError list) : IGQLError list =
-            errors
-            |> List.map (fun error ->
-                match error with
-                | :? IInputSourceError -> error
-                | innerError when (field.TypeDef :? ScalarDef) ->
-                    {
-                        InputSource = Unknown
-                        InnerError = innerError
-                        ErrorKind = InputCoercion
-                        Path = []
-                        FieldErrorDetails = ValueNone
-                    }
-                | error -> error
-            )
-            |> nestErrors [ box field.Name ] (ValueSome { ObjectDef = originalInputDef; FieldDef = ValueSome field })
+        /// Gives the errors of a field their place in the object
+        let attachFieldErrorExtensions (field : InputFieldDef) =
+            nestErrors [ box field.Name ] (ValueSome { ObjectDef = originalInputDef; FieldDef = ValueSome field })
+
+        /// Coerces the value that a literal input object has for a field. Nothing else checks the null of a variable there: the variable
+        /// itself may be nullable, and validation compares its type with the type of an argument only, not with that of a field.
+        /// A mandatory field with a default value gets the default then, as an argument does
+        let coerceFieldLiteral getInputContext (field : InputFieldDef) literal variables =
+            match field.ExecuteInput getInputContext literal variables with
+            | Ok null when literal.IsVariableName && not (ReflectionHelper.isTypeOptional field.TypeDef.Type) ->
+                match field.DefaultValue with
+                | ValueSome defaultValue -> Ok defaultValue
+                | ValueNone -> Error (createCoercionError (describeNullField field.Name field.TypeDef))
+            | result -> result
 
         /// Creates the argument for the constructor parameter from the coerced value of its field, which is of the type of the field
         let createArgument (field : InputFieldDef) (param : ParameterInfo) convertCollection (value : Result<obj, IGQLError list>) =
@@ -473,7 +499,7 @@ let rec internal compileByType
                                 | ValueSome defaultValue -> Ok defaultValue |> createArgument field param convertCollection
                                 | ValueNone -> Ok (wrapOptionalNone param.ParameterType field.TypeDef.Type)
                             | Some prop ->
-                                field.ExecuteInput getInputContext prop variables
+                                coerceFieldLiteral getInputContext field prop variables
                                 |> createArgument field param convertCollection
                         | ValueNone -> Ok (wrapOptionalNone param.ParameterType typeof<obj>)
                     )
@@ -526,8 +552,8 @@ let rec internal compileByType
         let createCollection = createListCollection inputDef itemType
         // The collection type of the list may refuse its items
         let buildCollection = ReflectionHelper.createItemArray itemType >> collectItems createCollection
-        // A variable is coerced by its own type, so its list is copied into the collection type of this one
-        let copyVariable = createCopier itemType createCollection (createItemConverter innerDef)
+        // A variable is coerced by its own type, so its list is converted into the collection type of this one
+        let convertVariable = createListConverter inputDef.Type createCollection innerDef
         let coerceValue = compileByType (innerDef, innerDef) getInputContext
         let toItem = createItemNormalizer innerDef
         let coerceItem getInputContext variables index value =
@@ -543,12 +569,14 @@ let rec internal compileByType
                 |> splitSeqErrorsList
                 |> Result.bind buildCollection
             | VariableName variableName ->
-                // The default value of a nullable field is an option or a value option
-                match Helpers.unwrap variables[variableName] with
-                | null -> Ok null
-                | items when inputDef.Type.IsInstanceOfType items -> Ok items
-                | ListItems items -> copyVariable items
-                | _ -> Error (createCoercionError $"A variable '$%s{variableName}' is not a list")
+                match variables.TryGetValue variableName with
+                | true, found ->
+                    // The default value of a nullable field is an option or a value option
+                    match Helpers.unwrap found with
+                    | null -> Ok null
+                    | ListItems items -> convertVariable items
+                    | _ -> Error (createCoercionError $"A variable '$%s{variableName}' is not a list")
+                | false, _ -> Error (createCoercionError $"A variable '$%s{variableName}' not found")
             | _ -> result {
                 // try to construct a list from single element
                 let! single =
@@ -653,8 +681,7 @@ let rec internal coerceVariableValue (ctx : CoerceVariableContext, inputContext 
     let createNullError typeDef =
         let message =
             match ctx.ObjectFieldErrorDetails with
-            | ValueSome details ->
-                $"Non-nullable field '%s{details.FieldDef.Value.Name}' expected value of type '%s{string typeDef}', but got 'null'."
+            | ValueSome details -> describeNullField details.FieldDef.Value.Name typeDef
             | ValueNone -> $"Non-nullable variable '$%s{ctx.VarDef.Name}' expected value of type '%s{string typeDef}', but got 'null'."
         createVariableCoercionError message
 
@@ -759,6 +786,8 @@ let rec internal coerceVariableValue (ctx : CoerceVariableContext, inputContext 
             | Ok collection -> return collection
             | Error reason -> return! createVariableCoercionError (describeCollectionFailure reason)
           }
+    // A nullable definition has accepted a null before it got to the one that it wraps
+    | InputObject _ when ctx.Input.ValueKind = JsonValueKind.Null -> createNullError ctx.OriginalTypeDef
     | InputObject objDef ->
         coerceVariableInputObject ({
             InputObjectPath = ctx.InputObjectPath
@@ -859,7 +888,6 @@ and private coerceVariableInputObject (ctx : CoerceVariableInputContext, getInpu
                 errors |> nestErrors ctx.InputObjectPath ValueNone
             )
       }
-    | JsonValueKind.Null -> Ok null
     | valueKind ->
         Error [
             {
