@@ -1,6 +1,7 @@
 /// The default values of the input object fields, which have the types of the fields and not of the constructor parameters
 module FSharp.Data.GraphQL.Tests.InputCollectionTests.DefaultValueTests
 
+open System.Collections.Generic
 open Xunit
 
 open FSharp.Data.GraphQL
@@ -21,6 +22,13 @@ type Defaulted = {
 
 /// Its fields are mandatory, and have defaults
 type DefaultedMandatory = { Items : ResizeArray<int>; Count : int }
+
+/// Its fields have defaults that are an option and a value option of an F# list, for parameters that are the same options of
+/// an interface that the list implements: the list needs no conversion, while the option that the default is in does
+type DefaultedAsInterface = {
+    Readable : option<IReadOnlyList<int>>
+    Sequence : voption<IEnumerable<int>>
+}
 
 let private defaultedNestedType =
     Define.InputObject<DefaultedNested>("DefaultedNested", [ Define.Input ("name", StringType) ])
@@ -51,6 +59,15 @@ let private defaultedMandatoryType =
         ]
     )
 
+let private defaultedAsInterfaceType =
+    Define.InputObject<DefaultedAsInterface>(
+        "DefaultedAsInterface",
+        [
+            Define.Input ("readable", Nullable (ListOf IntType : ListOfDef<int, list<int>>), defaultValue = Some [ 1 ])
+            Define.Input ("sequence", StructNullable (ListOf IntType : ListOfDef<int, list<int>>), defaultValue = ValueSome [ 2; 3 ])
+        ]
+    )
+
 let private describeDefaulted (input : Defaulted) =
     let items =
         input.Items
@@ -69,6 +86,17 @@ let private describeDefaulted (input : Defaulted) =
         |> ValueOption.map _.Name
         |> ValueOption.defaultValue "ValueNone"
     $"%s{items} | %s{options} | %i{input.Count} | %A{input.Limit} | %s{nested} | %s{structNested}"
+
+let private describeDefaultedAsInterface (input : DefaultedAsInterface) =
+    let readable =
+        input.Readable
+        |> Option.map describe
+        |> Option.defaultValue "None"
+    let sequence =
+        input.Sequence
+        |> ValueOption.map describe
+        |> ValueOption.defaultValue "ValueNone"
+    $"%s{readable} | %s{sequence}"
 
 // Lazy so that a type that cannot be converted fails the tests instead of the initialization of the module
 let private schema =
@@ -90,22 +118,33 @@ let private schema =
                     let input = ctx.Arg<DefaultedMandatory> "input"
                     $"%s{describe input.Items} | %i{input.Count}"
             )
+            Define.Field (
+                "asInterface",
+                StringType,
+                "",
+                [ Define.Input ("input", defaultedAsInterfaceType) ],
+                fun ctx _ -> describeDefaultedAsInterface (ctx.Arg<DefaultedAsInterface> "input")
+            )
         ]
 
-/// Ensures that the field gives the same for the input object that is a literal, is given by a variable, and is the default
-/// of a variable
-let private ensureDefaulted (expected : string) (literal : string) (variable : string) =
-    let expected = NameValueLookup.ofList [ "defaulted", upcast expected ]
-    let query = "query Defaults($input: Defaulted!) { defaulted(input: $input) }"
+/// Ensures that the field gives the same for the input object of the type that is a literal, is given by a variable, and is
+/// the default of a variable
+let private ensureFieldDefaulted (field : string) (inputType : string) (expected : string) (literal : string) (variable : string) =
+    let expected = NameValueLookup.ofList [ field, upcast expected ]
+    let query = $"query Defaults($input: %s{inputType}!) {{ %s{field}(input: $input) }}"
     let queryWithDefault =
-        $"query Defaults($input: Defaulted! = %s{literal}) {{ defaulted(input: $input) }}"
+        $"query Defaults($input: %s{inputType}! = %s{literal}) {{ %s{field}(input: $input) }}"
 
-    executeOn schema.Value $"{{ defaulted(input: %s{literal}) }}" "{}"
+    executeOn schema.Value $"{{ %s{field}(input: %s{literal}) }}" "{}"
     |> ensureData expected
     executeOn schema.Value query $"""{{ "input": %s{variable} }}"""
     |> ensureData expected
     executeOn schema.Value queryWithDefault "{}"
     |> ensureData expected
+
+let private ensureDefaulted = ensureFieldDefaulted "defaulted" "Defaulted"
+
+let private ensureDefaultedAsInterface = ensureFieldDefaulted "asInterface" "DefaultedAsInterface"
 
 [<Fact>]
 let ``Omitted input object fields must get their defaults converted to the types of their parameters`` () =
@@ -124,6 +163,18 @@ let ``Input object fields that are null must not get their defaults`` () =
         "None | null | 5 | ValueNone | None | ValueNone"
         "{ items: null, options: null, limit: null, nested: null, structNested: null }"
         """{ "items": null, "options": null, "limit": null, "nested": null, "structNested": null }"""
+
+[<Fact>]
+let ``Omitted input object fields must get their defaults that are options when the parameters are options of other types`` () =
+    ensureDefaultedAsInterface "FSharpList`1: 1 | FSharpList`1: 2, 3" "{}" "{}"
+
+[<Fact>]
+let ``Supplied and null input object fields must not get their defaults when the parameters are options of other types`` () =
+    ensureDefaultedAsInterface
+        "FSharpList`1: 4 | FSharpList`1: 5, 6"
+        "{ readable: [4], sequence: [5, 6] }"
+        """{ "readable": [4], "sequence": [5, 6] }"""
+    ensureDefaultedAsInterface "None | ValueNone" "{ readable: null, sequence: null }" """{ "readable": null, "sequence": null }"""
 
 [<Fact>]
 let ``Null variables must leave the mandatory fields of a literal input object to their defaults`` () =

@@ -332,6 +332,7 @@ and private createItemConverter (itemDef : InputDef) : obj -> Result<obj, IGQLEr
 
 /// Creates the function that copies the collection a GraphQL list field builds into the collection type
 /// of the constructor parameter that the field is bound to, when the parameter has another collection type.
+/// The value of a field that is an option is taken out of the option, which the parameter gets wrapped into again afterwards.
 let private createCollectionConverter (fieldDef : InputDef) (parameterType : Type) : obj -> obj =
     let targetType =
         let valueType =
@@ -341,7 +342,9 @@ let private createCollectionConverter (fieldDef : InputDef) (parameterType : Typ
                 parameterType
         ReflectionHelper.unwrapOptions valueType
     if targetType.IsAssignableFrom (ReflectionHelper.unwrapOptions fieldDef.Type) then
-        id
+        // The default value of an optional field is an option of the type of the field, which a parameter that is an option
+        // of another type, such as an interface that the collection implements, does not take as it is
+        if ReflectionHelper.isTypeOptional fieldDef.Type then Helpers.unwrap else id
     else
         tryGetCollectionItemType fieldDef
         |> ValueOption.bind (ReflectionHelper.tryCreateCollectionFactory targetType)
