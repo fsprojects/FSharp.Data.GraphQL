@@ -13,10 +13,24 @@ open Microsoft.FSharp.Reflection
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Client.ReflectionPatterns
 
-/// Values keyed by names as the schema or the operation declares them, which are sent unchanged. GraphQL names are
-/// case-sensitive, so a name like <c>uRL</c> cannot be rebuilt from the name of a provided property.
-type internal DeclaredNameValues (values : (string * obj) seq) =
+/// <summary>
+/// Values which are sent under the names the schema or the operation declares. GraphQL names are case-sensitive, so a name
+/// like <c>uRL</c> cannot be rebuilt from the name of a provided property.
+/// </summary>
+type internal DeclaredNameValues
+    /// <param name="values">The values by their keys.</param>
+    /// <param name="declaredNames">The declared names by the keys. A key without one is a declared name itself.</param>
+    (values : (string * obj) seq, declaredNames : IDictionary<string, string>) =
     inherit Dictionary<string, obj> (dict values, StringComparer.Ordinal)
+
+    /// Creates values whose keys are the declared names.
+    new (values : (string * obj) seq) = DeclaredNameValues (values, dict [])
+
+    /// Gets the declared name of a key.
+    member _.GetDeclaredName (key : string) =
+        match declaredNames.TryGetValue key with
+        | true, declaredName -> declaredName
+        | false, _ -> key
 
 // TODO: Remove and use FSharp.SystemTextJson
 module Serialization =
@@ -170,7 +184,7 @@ module Serialization =
     /// The name a value of a dictionary is sent under
     let internal getFieldName (values : IDictionary<string, obj>) (key : string) =
         match values with
-        | :? DeclaredNameValues -> key
+        | :? DeclaredNameValues as values -> values.GetDeclaredName key
         | _ -> JsonNamingPolicy.CamelCase.ConvertName key
 
     let rec toJsonValue (x : obj) : JsonValue =

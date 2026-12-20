@@ -107,6 +107,25 @@ let ``Should send the schema names from a provider with explicit optional parame
     variablesOf handler |> equals ExpectedVariables
 
 [<Fact>]
+let ``Should send the dictionary of a record under the names the schema declares`` () =
+    use handler = new RecordingHandler ("echo")
+    use invoker = new HttpMessageInvoker (handler)
+    use connection = new GraphQLClientConnection (invoker)
+    let input =
+        Provider.Types.Input (uRL = "u", ID = "3", name = "n", nested = Provider.Types.NestedInput (aPI = "a"))
+    let request = {
+        ServerUrl = ServerUrl
+        HttpHeaders = [||]
+        OperationName = None
+        Query = "query Q($input: Input) { echo(input: $input) }"
+        Variables = [| "input", box (input.ToDictionary ()) |]
+    }
+
+    use _ = GraphQLClient.sendRequest connection request
+
+    variablesOf handler |> equals """{"input":{"ID":"3","name":"n","nested":{"aPI":"a"},"uRL":"u"}}"""
+
+[<Fact>]
 let ``Should map uploads to paths built from the names the schema declares`` () =
     use handler = new RecordingHandler ("upload")
     use invoker = new HttpMessageInvoker (handler)

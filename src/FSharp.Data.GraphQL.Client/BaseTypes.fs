@@ -154,16 +154,15 @@ type RecordBase
     /// Creates a record whose names in the schema are unknown, as those of the records of a response are.
     new (name : string, properties : RecordProperty seq) = RecordBase (name, properties, [||])
 
-    member internal _.SchemaNamesByPropertyName = schemaNamesByPropertyName
-
     /// Gets the name of this provided record type.
     member _.GetName () = name
 
     /// Gets a list of this provided record properties.
     member _.GetProperties () = properties
 
-    /// Produces a dictionary containing all the properties of this provided record type.
-    member x.ToDictionary () =
+    /// Produces a dictionary containing all the properties of this provided record type. Its keys are the names of the
+    /// properties, but the client sends the values of an input object under the names the schema declares.
+    member x.ToDictionary () : IDictionary<string, obj> =
         let rec mapDictionaryValue (v : obj) =
             match v with
             | null -> null
@@ -173,13 +172,16 @@ type RecordBase
             | OptionValue v -> v |> ValueOption.map mapDictionaryValue |> ValueOption.toObj
             | EnumerableValue v -> v |> Array.map mapDictionaryValue |> box
             | _ -> v
-        x.GetProperties ()
-        |> Seq.vchoose (fun p ->
-            if not (isNull p.Value) then
-                ValueSome (p.Name, mapDictionaryValue p.Value)
-            else
-                ValueNone)
-        |> dict
+        let values =
+            x.GetProperties ()
+            |> Seq.vchoose (fun p ->
+                if not (isNull p.Value) then
+                    ValueSome (p.Name, mapDictionaryValue p.Value)
+                else
+                    ValueNone)
+        match schemaNamesByPropertyName with
+        | ValueNone -> dict values
+        | ValueSome schemaNames -> DeclaredNameValues (values, schemaNames)
 
     override x.ToString () =
         let getPropValue (prop : RecordProperty) = sprintf "%A" prop.Value
@@ -619,20 +621,7 @@ module VariableMapping =
         | null -> null
         | :? string -> value
         | :? EnumBase as v -> v.GetValue () |> box
-        | :? RecordBase as v -> mapRecordValue v |> box
+        | :? RecordBase as v -> v.ToDictionary () |> box
         | OptionValue v -> v |> ValueOption.map mapVariableValue |> ValueOption.toObj
         | EnumerableValue v -> v |> Array.map mapVariableValue |> box
         | v -> v
-
-    // A record which knows its schema names is sent under them
-    and private mapRecordValue (record : RecordBase) : IDictionary<string, obj> =
-        match record.SchemaNamesByPropertyName with
-        | ValueNone -> record.ToDictionary ()
-        | ValueSome schemaNames ->
-            record.GetProperties ()
-            |> Seq.choose (fun p ->
-                match p.Value with
-                | null -> None
-                | value -> Some (schemaNames[p.Name], mapVariableValue value))
-            |> DeclaredNameValues
-            :> IDictionary<string, obj>
