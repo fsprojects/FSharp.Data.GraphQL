@@ -180,8 +180,11 @@ let private nestErrors (path : FieldPath) (fieldErrorDetails : ObjectFieldErrorD
         error :> IGQLError
     )
 
-/// Adds the index of an item of a list to the errors of the item.
-let private nestItemErrors (index : int) = nestErrors [ box index ] ValueNone
+/// Adds the index of an item of a list to the errors of the item. It takes the result and not the errors, as an item without
+/// errors needs no path.
+let private nestItemErrors (index : int) (item : Result<obj, IGQLError list>) : Result<obj, IGQLError list> =
+    item
+    |> Result.mapError (fun errors -> nestErrors [ box index ] ValueNone errors)
 
 /// Builds a collection, and gives an error with the reason when the collection type refuses the items.
 let private collectItems (create : obj -> obj) (items : obj) : Result<obj, IGQLError list> =
@@ -245,9 +248,12 @@ let private createItemTypeCheck (itemType : Type) : System.Collections.IEnumerab
     let itemsType = ReflectionHelper.getItemsType itemType
     // An array type is sealed, but arrays are covariant too
     let isCastEnough = itemType.IsSealed && not itemType.IsArray
+    // A variable holds every list as an F# list, which has items of one type only, so its interfaces need not be searched
+    let listType = typedefof<_ list>.MakeGenericType itemType
     fun items ->
         itemsType.IsInstanceOfType items
         && (isCastEnough
+            || Type.(=) (items.GetType (), listType)
             || ReflectionHelper.getItemTypes (items.GetType ())
                |> Seq.exists (fun ownItemType -> Type.(=) (ownItemType, itemType)))
 
@@ -270,13 +276,15 @@ let rec private createListConverter
     : System.Collections.IEnumerable -> Result<obj, IGQLError list> =
     let hasItemsOfDefinition = createItemTypeCheck itemDef.Type
     let convertItem = createItemConverter itemDef
+    let buildCollection (items : System.Collections.ICollection) =
+        items |> ReflectionHelper.createItemArray itemDef.Type |> collectItems create
     fun items ->
         if not (hasItemsOfDefinition items) then
             items
             |> Seq.cast<obj>
-            |> Seq.mapi (fun index item -> convertItem item |> Result.mapError (nestItemErrors index))
-            |> splitSeqErrorsList
-            |> Result.bind (ReflectionHelper.createItemArray itemDef.Type >> collectItems create)
+            |> Seq.mapi (fun index item -> convertItem item |> nestItemErrors index)
+            |> collectSeqValues
+            |> Result.bind buildCollection
         elif collectionType.IsInstanceOfType items then
             Ok (items :> obj)
         else
@@ -453,9 +461,13 @@ let rec internal compileByType
 
             allParameters
 
-        /// Gives the errors of a field their place in the object
-        let attachFieldErrorExtensions (field : InputFieldDef) =
-            nestErrors [ box field.Name ] (ValueSome { ObjectDef = originalInputDef; FieldDef = ValueSome field })
+        /// Gives the errors of a field their place in the object. It takes the result and not the errors, as a field without
+        /// errors needs no place
+        let attachFieldErrorExtensions (field : InputFieldDef) (value : Result<obj, IGQLError list>) =
+            value
+            |> Result.mapError (fun errors ->
+                nestErrors [ box field.Name ] (ValueSome { ObjectDef = originalInputDef; FieldDef = ValueSome field }) errors
+            )
 
         /// Coerces the value that a literal input object has for a field. Nothing else checks the null of a variable there: the variable
         /// itself may be nullable, and validation compares its type with the type of an argument only, not with that of a field.
@@ -489,7 +501,7 @@ let rec internal compileByType
                 else
                     normalizeOptional param.ParameterType value
             )
-            |> Result.mapError (attachFieldErrorExtensions field)
+            |> attachFieldErrorExtensions field
 
         let mapInputObjectError (err : IGQLError) : IGQLError = {
             InputSource = Unknown
@@ -510,15 +522,15 @@ let rec internal compileByType
                     |> Seq.map (fun struct (field, param, convertCollection) ->
                         match field with
                         | ValueSome field ->
-                            match Map.tryFind field.Name props with
-                            | None when field.IsSkippable -> Ok (Activator.CreateInstance param.ParameterType)
-                            | None ->
+                            match Map.vtryFind field.Name props with
+                            | ValueNone when field.IsSkippable -> Ok (Activator.CreateInstance param.ParameterType)
+                            | ValueNone ->
                                 match field.DefaultValue with
-                                | ValueSome defaultValue -> Ok defaultValue |> createArgument field param convertCollection
+                                | ValueSome defaultValue -> createArgument field param convertCollection (Ok defaultValue)
                                 | ValueNone -> Ok (wrapOptionalNone param.ParameterType field.TypeDef.Type)
-                            | Some prop ->
-                                coerceFieldLiteral getInputContext field prop variables
-                                |> createArgument field param convertCollection
+                            | ValueSome prop ->
+                                let value = coerceFieldLiteral getInputContext field prop variables
+                                createArgument field param convertCollection value
                         | ValueNone -> Ok (wrapOptionalNone param.ParameterType typeof<obj>)
                     )
 
@@ -543,8 +555,8 @@ let rec internal compileByType
                                 | ValueSome field when field.IsSkippable && not (objectFields.ContainsKey field.Name) ->
                                     Ok (Activator.CreateInstance param.ParameterType)
                                 | ValueSome field ->
-                                    field.ExecuteInput getInputContext (VariableName field.Name) objectFields
-                                    |> createArgument field param convertCollection
+                                    let value = field.ExecuteInput getInputContext (VariableName field.Name) objectFields
+                                    createArgument field param convertCollection value
                                 | ValueNone -> Ok (wrapOptionalNone param.ParameterType typeof<obj>)
                             )
 
@@ -569,7 +581,8 @@ let rec internal compileByType
         let itemType = innerDef.Type
         let createCollection = createListCollection inputDef itemType
         // The collection type of the list may refuse its items
-        let buildCollection = ReflectionHelper.createItemArray itemType >> collectItems createCollection
+        let buildCollection (items : System.Collections.ICollection) =
+            items |> ReflectionHelper.createItemArray itemType |> collectItems createCollection
         // A variable is coerced by its own type, so its list is converted into the collection type of this one
         let convertVariable = createListConverter inputDef.Type createCollection innerDef
         let coerceValue = compileByType (innerDef, innerDef) getInputContext
@@ -577,14 +590,14 @@ let rec internal compileByType
         let coerceItem getInputContext variables index value =
             coerceValue getInputContext value variables
             |> Result.bind toItem
-            |> Result.mapError (nestItemErrors index)
+            |> nestItemErrors index
 
         fun getInputContext value variables ->
             match value with
             | ListValue list ->
                 list
                 |> Seq.mapi (coerceItem getInputContext variables)
-                |> splitSeqErrorsList
+                |> collectSeqValues
                 |> Result.bind buildCollection
             | VariableName variableName ->
                 match variables.TryGetValue variableName with
@@ -597,9 +610,7 @@ let rec internal compileByType
                 | false, _ -> Error (createCoercionError $"A variable '$%s{variableName}' not found")
             | _ -> result {
                 // try to construct a list from single element
-                let! single =
-                    coerceValue getInputContext value variables
-                    |> Result.mapError (nestItemErrors 0)
+                let! single = coerceValue getInputContext value variables |> nestItemErrors 0
 
                 if single = null then
                     return null
@@ -670,6 +681,9 @@ let private createNullableItemWrapper (itemType : Type) : obj -> obj =
         else
             ReflectionHelper.optionOfType valueType
     fun item -> if item = null then none else some item
+
+/// The value of a field that the JSON object of a variable does not have.
+let private nullElement = JsonDocument.Parse("null").RootElement
 
 let rec internal coerceVariableValue (ctx : CoerceVariableContext, inputContext : InputExecutionContextProvider) : Result<obj, IGQLError list> =
 
@@ -772,6 +786,7 @@ let rec internal coerceVariableValue (ctx : CoerceVariableContext, inputContext 
                     createNullableItemWrapper innerDef.Type
                 else
                     id
+            let createItemArray (items : System.Collections.ICollection) = ReflectionHelper.createItemArray innerDef.Type items
 
             let! items =
                 if ctx.Input.ValueKind = JsonValueKind.Array then
@@ -787,7 +802,8 @@ let rec internal coerceVariableValue (ctx : CoerceVariableContext, inputContext 
                         }
                         coerceVariableValue(ctx', inputContext) |> Result.map wrapItem
                     )
-                    |> splitSeqErrorsList
+                    |> collectSeqValues
+                    |> Result.map createItemArray
                 else
                     let ctx' = {
                         ctx with
@@ -796,11 +812,11 @@ let rec internal coerceVariableValue (ctx : CoerceVariableContext, inputContext 
                             OriginalTypeDef = innerDef
                             TypeDef = innerDef
                     }
-                    coerceVariableValue(ctx', inputContext) |> Result.map (wrapItem >> Array.singleton)
+                    coerceVariableValue(ctx', inputContext) |> Result.map (fun item -> createItemArray [| wrapItem item |])
 
             let createCollection = createListCollection ctx.TypeDef innerDef.Type
             // The collection type of the variable, which an input object field gives it, may refuse its items
-            match items |> ReflectionHelper.createItemArray innerDef.Type |> tryBuild createCollection with
+            match tryBuild createCollection items with
             | Ok collection -> return collection
             | Error reason -> return! createVariableCoercionError (describeCollectionFailure reason)
           }
@@ -882,7 +898,7 @@ and private coerceVariableInputObject (ctx : CoerceVariableInputContext, getInpu
                 | false, _ ->
                     match field.DefaultValue with
                     | ValueSome value -> KeyValuePair (field.Name, Ok value)
-                    | ValueNone -> coerce (JsonDocument.Parse("null").RootElement)
+                    | ValueNone -> coerce nullElement
                     |> ValueSome)
             |> ImmutableDictionary.CreateRange
 

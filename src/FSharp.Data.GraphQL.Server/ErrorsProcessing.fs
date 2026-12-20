@@ -106,9 +106,9 @@ let getSeqValuesList (items: Result<'t, IGQLError list> seq) =
         | Error _ -> raise <| ArgumentException())
     |> Seq.toArray
 
-/// Gets the values of the results, or the errors of all of them if any of them is an error.
-/// The sequence is enumerated once, so a lazy one needs no collection of the results.
-let splitSeqErrorsList (items: Result<'t, IGQLError list> seq) =
+/// Gets the values of the results, or the errors of all of them if any of them is an error, as splitSeqErrorsList does.
+/// The values are in the list that they are collected into, for those that copy them into a collection of their own anyway.
+let internal collectSeqValues (items: Result<'t, IGQLError list> seq) : Result<ResizeArray<'t>, IGQLError list> =
     let values = ResizeArray<'t> ()
     let errors = ResizeArray<IGQLError> ()
     for item in items do
@@ -119,7 +119,12 @@ let splitSeqErrorsList (items: Result<'t, IGQLError list> seq) =
     if errors.Count > 0 then
         Error (List.ofSeq errors)
     else
-        Ok (values.ToArray ())
+        Ok values
+
+/// Gets the values of the results, or the errors of all of them if any of them is an error.
+/// The sequence is enumerated once, so a lazy one needs no collection of the results.
+let splitSeqErrorsList (items: Result<'t, IGQLError list> seq) : Result<'t array, IGQLError list> =
+    collectSeqValues items |> Result.map _.ToArray()
 
 let internal normalizeErrorPath(fieldPath : FieldPath) =
     fieldPath |> List.rev

@@ -97,7 +97,6 @@ let rec private coerceObjectListFilterInput (variables : Variables) inputValue :
             let coerceResults =
                 fields
                 |> Seq.map (coerceObjectListFilterInput variables)
-                |> Seq.toList
                 |> splitSeqErrorsList
             match coerceResults with
             | Error errs -> Error errs
@@ -148,7 +147,6 @@ let rec private coerceObjectListFilterInput (variables : Variables) inputValue :
         let filterResults =
             value
             |> Seq.map (fun kvp -> mapFilter (parseFieldCondition kvp.Key) kvp.Value)
-            |> Seq.toList
             |> splitSeqErrorsList
         match filterResults with
         | Error errs -> Error errs

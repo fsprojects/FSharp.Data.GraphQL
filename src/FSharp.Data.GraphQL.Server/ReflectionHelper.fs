@@ -194,9 +194,9 @@ module internal ReflectionHelper =
 
     /// Puts the items of a type, which are held as objects, into an array of that type. It copies all of them at once,
     /// as setting them one by one checks the type of the array for each item.
-    let createItemArray (itemType : Type) (items : obj array) : obj =
-        let array = Array.CreateInstance (itemType, items.Length)
-        Array.Copy (items, array, items.Length)
+    let createItemArray (itemType : Type) (items : System.Collections.ICollection) : obj =
+        let array = Array.CreateInstance (itemType, items.Count)
+        items.CopyTo (array, 0)
         array
 
     /// <summary>
@@ -391,6 +391,21 @@ module internal ReflectionHelper =
     /// definitions and of variables, so a schema has few of them.
     let private collectionFactories = ConcurrentDictionary<struct (Type * Type), voption<obj -> obj>> ()
 
+    /// Finds the function that builds a collection of the type by reflection.
+    let private createCollectionFactory (collectionType : Type) (listItemType : Type) : voption<obj -> obj> =
+        getCompatibleItemTypes collectionType listItemType
+        |> Seq.vchoose (fun itemType ->
+            tryCreateFactoryOf collectionType itemType
+            |> ValueOption.map (fun create ->
+                if Type.(=) (itemType, listItemType) then
+                    create
+                else
+                    let upcastItems = Gen.upcastSeq.MakeGenericMethod [| listItemType; itemType |]
+                    fun items -> create (upcastItems.Invoke (null, [| items |]))
+            )
+        )
+        |> Seq.vtryHead
+
     /// <summary>
     /// Creates the function that builds a collection of the type from an <see cref="T:System.Collections.Generic.IEnumerable`1"/>
     /// of the list item type, which is the type of the coerced items of a GraphQL list. A collection that has several item types
@@ -408,22 +423,10 @@ module internal ReflectionHelper =
     /// a collection initializer.
     /// </remarks>
     let tryCreateCollectionFactory (collectionType : Type) (listItemType : Type) : voption<obj -> obj> =
-        collectionFactories.GetOrAdd (
-            struct (collectionType, listItemType),
-            fun _ ->
-                getCompatibleItemTypes collectionType listItemType
-                |> Seq.vchoose (fun itemType ->
-                    tryCreateFactoryOf collectionType itemType
-                    |> ValueOption.map (fun create ->
-                        if Type.(=) (itemType, listItemType) then
-                            create
-                        else
-                            let upcastItems = Gen.upcastSeq.MakeGenericMethod [| listItemType; itemType |]
-                            fun items -> create (upcastItems.Invoke (null, [| items |]))
-                    )
-                )
-                |> Seq.vtryHead
-        )
+        let types = struct (collectionType, listItemType)
+        match collectionFactories.TryGetValue types with
+        | true, factory -> factory
+        | false, _ -> collectionFactories.GetOrAdd (types, createCollectionFactory collectionType listItemType)
 
     /// Whether a value of a type can be passed to a constructor parameter of another type. For the value of a list,
     /// the list item type names the items to copy, which a collection of several item types cannot tell by itself.
@@ -446,7 +449,7 @@ module internal ReflectionHelper =
 
         let result = actualFrom.IsAssignableTo actualTo || checkCollections actualTo
         if result then true
-        elif actualFrom <> from || actualTo <> ``to`` then isAssignableWithUnwrap listItemType actualFrom actualTo
+        elif Type.(<>) (actualFrom, from) || Type.(<>) (actualTo, ``to``) then isAssignableWithUnwrap listItemType actualFrom actualTo
         else false
 
     let matchConstructor (t: Type) (fields: string []) =

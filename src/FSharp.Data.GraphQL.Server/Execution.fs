@@ -1116,12 +1116,15 @@ let private executeSubscription
 
 /// Sets the source of the errors of an input value that have none yet, as the function that coerces the value does not know
 /// whether it belongs to an argument or to a variable.
-let private attachInputSource (inputSource : InputSource) (errors : IGQLError list) : IGQLError list =
-    for error in errors do
-        match error with
-        | :? IInputSourceError as error when error.InputSource.IsUnknown -> error.InputSource <- inputSource
-        | _ -> ()
-    errors
+let private attachInputSource (inputSource : InputSource) (value : Result<obj, IGQLError list>) : Result<obj, IGQLError list> =
+    match value with
+    | Ok _ -> ()
+    | Error errors ->
+        for error in errors do
+            match error with
+            | :? IInputSourceError as error when error.InputSource.IsUnknown -> error.InputSource <- inputSource
+            | _ -> ()
+    value
 
 let private compileInputObject (inputDef : InputObjectDef) (inputContext : InputExecutionContextProvider) =
     // The variables of the type, wherever they have it, are coerced by this function
@@ -1143,10 +1146,11 @@ let private compileObject (objDef : ObjectDef) (executeFields : FieldDef -> unit
             // TODO: Pass arg name
             let argTypeDef = arg.TypeDef
             let executeInput = compileByType (argTypeDef, argTypeDef) inputContext
+            let inputSource = Argument arg
             arg.ExecuteInput <-
                 fun inputContext value variables ->
                     executeInput inputContext value variables
-                    |> Result.mapError (attachInputSource (Argument arg))
+                    |> attachInputSource inputSource
         )
     )
 
@@ -1227,7 +1231,7 @@ let internal coerceVariables
                         Input = jsonElement
                     }
                     coerceVariableValue (ctx, inputContext)
-                    |> Result.mapError (attachInputSource (Variable varDef))
+                    |> attachInputSource (Variable varDef)
                 and! acc = acc
                 acc.Add (varDef.Name, value)
                 return acc
@@ -1246,7 +1250,7 @@ let internal coerceVariables
                 let executeInput = compileByType (varTypeDef, varTypeDef) inputContext
                 let! value =
                     executeInput inputContext defaultValue suppliedVariables
-                    |> Result.mapError (attachInputSource (Variable varDef))
+                    |> attachInputSource (Variable varDef)
                 and! acc = acc
                 acc.Add (varDef.Name, value)
                 return acc
