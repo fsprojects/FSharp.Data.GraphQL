@@ -16,13 +16,28 @@ type InputSource =
 [<Struct>]
 type internal ObjectFieldErrorDetails = { ObjectDef : InputDef; FieldDef : InputFieldDef voption }
 
-/// An error of an input value. The function that coerces the value does not know where the value is used, so those that
-/// call the function add the source of the input, the path to the value and the input object field that has it.
+/// <summary>
+/// An error of an input value, which gets to know where the value is on its way up from the value to the request.
+/// </summary>
+/// <remarks>
+/// <para>
+/// An input type has a single function that coerces its values, compiled once for all the arguments, variables, input object
+/// fields and list items of the type. When it fails, it knows what is wrong with the value, but not where the value is, so
+/// everything that holds the value adds its part to the error: a list the index of the item, an input object the name and the
+/// definition of the field, and the executor the argument or the variable that all of it belongs to.
+/// </para>
+/// <para>
+/// The members can be set for that reason. An error is created for one request and only the result of the coercion refers to it,
+/// so nobody can see it change, whereas a changed copy for each level would require a way to copy every type of these errors.
+/// </para>
+/// </remarks>
 type internal IInputSourceError =
     inherit IGQLError
+    /// The argument or the variable that has the value.
     abstract member InputSource : InputSource with get, set
     /// The path to the value that the error is about, with the innermost segment first.
     abstract member Path : FieldPath with get, set
+    /// The input object field that has the value that the error is about, if any.
     abstract member FieldErrorDetails : ObjectFieldErrorDetails voption with get, set
 
 type internal CoercionError = {

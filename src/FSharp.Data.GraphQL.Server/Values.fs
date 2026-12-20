@@ -182,7 +182,7 @@ let private tryGetListItemDef (typeDef : InputDef) : voption<InputDef> =
 let private tryGetCollectionItemType (typeDef : InputDef) : voption<Type> =
     match tryGetListItemDef typeDef with
     | ValueSome itemDef -> ValueSome itemDef.Type
-    | ValueNone -> ReflectionHelper.getItemTypes (ReflectionHelper.unwrapOptions typeDef.Type) |> Array.vtryItem 0
+    | ValueNone -> ReflectionHelper.getItemTypes (ReflectionHelper.unwrapOptions typeDef.Type) |> Seq.vtryHead
 
 /// The items of a value of a variable that is a list. A text is not one, though it enumerates its characters.
 [<return : Struct>]
@@ -231,7 +231,7 @@ let private createItemTypeCheck (itemType : Type) : System.Collections.IEnumerab
         itemsType.IsInstanceOfType items
         && (isCastEnough
             || ReflectionHelper.getItemTypes (items.GetType ())
-               |> Array.exists (fun ownItemType -> Type.(=) (ownItemType, itemType)))
+               |> Seq.exists (fun ownItemType -> Type.(=) (ownItemType, itemType)))
 
 /// <summary>
 /// Creates the function that converts a list that a variable holds into the collection type of a list definition,

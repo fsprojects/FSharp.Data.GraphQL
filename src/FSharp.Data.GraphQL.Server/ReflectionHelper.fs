@@ -171,25 +171,23 @@ module internal ReflectionHelper =
     /// <see cref="T:System.Collections.Generic.IEnumerable`1"/> it is or implements, as it can implement more than one.
     /// Neither a string, which is a sequence of characters, nor a rectangular array is a collection a GraphQL list builds.
     /// </summary>
-    let getItemTypes (collectionType : Type) : Type array =
+    let getItemTypes (collectionType : Type) : Type seq =
         if collectionType.IsSZArray then
-            [| collectionType.GetElementType () |]
+            Seq.singleton (collectionType.GetElementType ())
         elif Type.(=) (collectionType, typeof<string>) then
-            [||]
+            Seq.empty
         else
             seq { collectionType; yield! collectionType.GetInterfaces () }
             |> Seq.filter (ReflectionHelper.isConstructedFrom genericEnumerableTypeDefinition)
             |> Seq.map (fun enumerableType -> enumerableType.GenericTypeArguments[0])
-            |> Seq.toArray
 
     /// The types of the items of a collection type that take the items of a list: their own type first when the collection
     /// has it, and then the other item types that they are assignable to.
-    let private getCompatibleItemTypes (collectionType : Type) (listItemType : Type) : Type array =
-        let exact, wider =
-            getItemTypes collectionType
-            |> Array.filter (fun itemType -> listItemType.IsAssignableTo itemType)
-            |> Array.partition (fun itemType -> Type.(=) (itemType, listItemType))
-        [| yield! exact; yield! wider |]
+    let private getCompatibleItemTypes (collectionType : Type) (listItemType : Type) : Type seq =
+        getItemTypes collectionType
+        |> Seq.filter (fun itemType -> listItemType.IsAssignableTo itemType)
+        // The sort is stable, so the other types stay in the order of the interfaces of the collection
+        |> Seq.sortBy (fun itemType -> Type.(<>) (itemType, listItemType))
 
     /// <summary>The <see cref="T:System.Collections.Generic.IEnumerable`1"/> of the item type.</summary>
     let getItemsType (itemType : Type) : Type = genericEnumerableTypeDefinition.MakeGenericType itemType
@@ -358,13 +356,14 @@ module internal ReflectionHelper =
 
     /// The mutable list, set or dictionary that implements an interface or an abstract class.
     let private tryFindImplementation (collectionType : Type) (itemType : Type) : Type voption =
-        [|
+        // Each type is made only when the ones before it do not implement the collection type
+        seq {
             typedefof<List<_>>.MakeGenericType itemType
             typedefof<HashSet<_>>.MakeGenericType itemType
             if isEntryType itemType then
                 typedefof<Dictionary<_, _>>.MakeGenericType itemType.GenericTypeArguments
-        |]
-        |> Array.vtryFind (fun implementation -> collectionType.IsAssignableFrom implementation)
+        }
+        |> Seq.vtryFind (fun implementation -> collectionType.IsAssignableFrom implementation)
 
     /// Creates the function that builds a collection of the type from items of one of its item types.
     let private tryCreateFactoryOf (collectionType : Type) (itemType : Type) : voption<obj -> obj> =
@@ -413,7 +412,7 @@ module internal ReflectionHelper =
             struct (collectionType, listItemType),
             fun _ ->
                 getCompatibleItemTypes collectionType listItemType
-                |> Array.vtryPick (fun itemType ->
+                |> Seq.vchoose (fun itemType ->
                     tryCreateFactoryOf collectionType itemType
                     |> ValueOption.map (fun create ->
                         if Type.(=) (itemType, listItemType) then
@@ -423,6 +422,7 @@ module internal ReflectionHelper =
                             fun items -> create (upcastItems.Invoke (null, [| items |]))
                     )
                 )
+                |> Seq.vtryHead
         )
 
     /// Whether a value of a type can be passed to a constructor parameter of another type. For the value of a list,
