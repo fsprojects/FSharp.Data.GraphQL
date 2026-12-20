@@ -200,20 +200,36 @@ let ``Multipart request that follows the client format is executed`` () : Task =
     assertExecuted response
 }
 
-// Middleware that logs requests, for example, enables buffering to read the body and rewinds it. When it only enables buffering,
-// the length of the body is zero until something reads it
+// Middleware that logs requests, for example, enables buffering to read the body, and should rewind it, but may not do it. When it
+// only enables buffering, the length of the body is zero until something reads it
 [<Theory>]
-[<InlineData(false)>]
-[<InlineData(true)>]
-let ``Body that other middleware has buffered is executed`` (alreadyRead : bool) : Task = task {
+[<InlineData(false, false)>]
+[<InlineData(true, true)>]
+[<InlineData(true, false)>]
+let ``Body that other middleware has buffered is executed`` (alreadyRead : bool) (rewound : bool) : Task = task {
     let! response =
         postAsync MediaTypeNames.Application.Json (forwardOnlyBodyStream ValidOperations) (fun ctx ->
             ctx.Request.EnableBuffering ()
 
             if alreadyRead then
-                ctx.Request.Body.ReadByte () |> ignore
+                ctx.Request.Body.CopyTo Stream.Null
+
+            if rewound then
                 ctx.Request.Body.Position <- 0L
         )
+
+    assertExecuted response
+}
+
+[<Fact>]
+let ``Request is executed after a derived handler has checked its operation type`` () : Task = task {
+    let struct (handler, ctx, cleanup) =
+        createPostHandler MediaTypeNames.Application.Json (forwardOnlyBodyStream ValidOperations) ignore
+    use _ = cleanup
+
+    let! _ = handler.CheckOperationType ()
+    let! outcome = handler.HandleAsync ()
+    let! response = executeOutcome ctx outcome
 
     assertExecuted response
 }

@@ -145,17 +145,16 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
     /// Checks if the request contains a body. Reading the first byte is where the server first rejects a body
     /// over its size limit, so that rejection is answered here with the status code the server gives.
     let checkIfHasBody (request : HttpRequest) : Task<Result<bool, IResult>> = task {
-        if
-            RequestBody.hasReadForm request
-            || (request.Body.CanSeek && request.Body.Length > 0L)
-        then
+        if RequestBody.hasReadForm request then
             return Ok true
         else
             try
-                // Other middleware may have enabled buffering already, which leaves nothing to do here. The length of a buffered
-                // body is what was read of it so far, so a length of zero does not mean that it is empty
+                // Other middleware may have enabled buffering already, which leaves nothing to do here. It may have read the body
+                // as well and left it at its end, so the body is read from its start. The length of a buffered body does not tell
+                // whether it is empty, as it is what was read of the body so far
                 request.EnableBuffering ()
                 let body = request.Body
+                body.Seek (0, SeekOrigin.Begin) |> ignore
                 let buffer = Array.zeroCreate 1
                 let! bytesRead = body.ReadAsync (buffer, 0, 1, ctx.RequestAborted)
                 body.Seek (0, SeekOrigin.Begin) |> ignore
@@ -184,9 +183,8 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
     /// and lastly by parsing document AST for introspection operation definition.
     /// </summary>
     /// <remarks>
-    /// This consumes the request body: after JSON binding, the body stream position stays at its end,
-    /// so calling this more than once (e.g. once from a derived handler and again from
-    /// <see cref="HandleAsync"/>) will fail to bind the request on the second call.
+    /// The body is buffered and read from its start every time, so this may be called more than once, such as by a derived
+    /// handler before <see cref="HandleAsync"/> calls it again. The position of the body is at its end afterwards.
     /// </remarks>
     /// <returns>
     /// Result of check of <see cref="OperationType"/>, or a problem details result when the request body cannot be
