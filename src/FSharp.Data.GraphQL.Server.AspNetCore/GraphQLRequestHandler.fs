@@ -157,6 +157,12 @@ module internal CsrfPrevention =
                 HeaderNames.XRequestedWith
                 // Chromium adds it to a request that it has intervened in, and its older versions let a page set it
                 "Intervention"
+                // Chromium adds them to the requests of elements with an attributionsrc attribute, such as an image of any page
+                "Attribution-Reporting-Eligible"
+                "Attribution-Reporting-Support"
+                // A browser adds them to the requests that it has a compression dictionary for
+                "Available-Dictionary"
+                "Dictionary-ID"
                 // Client hints, which the Fetch standard has safelisted
                 "Device-Memory"
                 "DPR"

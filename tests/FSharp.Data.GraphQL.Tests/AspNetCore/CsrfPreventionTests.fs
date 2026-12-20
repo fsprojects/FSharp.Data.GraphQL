@@ -461,6 +461,8 @@ let ``Configured request headers replace the default ones`` () : Task = task {
 [<InlineData("Sec-Fetch-Mode")>]
 [<InlineData("X-Requested-With")>]
 [<InlineData("Intervention")>]
+[<InlineData("Attribution-Reporting-Eligible")>]
+[<InlineData("Available-Dictionary")>]
 let ``A configured request header a browser sends without a preflight is rejected`` (headerName : string) : Task = task {
     let withUnsuitableHeader = withRequestHeaders [| AppPreflightHeader; headerName |]
 
