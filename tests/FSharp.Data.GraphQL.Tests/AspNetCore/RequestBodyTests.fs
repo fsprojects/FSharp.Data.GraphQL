@@ -611,6 +611,45 @@ let ``Multipart request over the form value count limit is answered with 413`` (
     |> assertProblem StatusCodes.Status413PayloadTooLarge RequestBody.BodyTooLargeTitle
 }
 
+/// Sends a URL-encoded body that breaks a limit of the form options, and asserts that it is answered with 413 without repeating the
+/// marker. The reader of such a form reports each limit with an exception of the type it reports a malformed body with, so only
+/// the message tells them apart, and the message of every limit must be recognized
+let private assertUrlEncodedOverLimit (body : string) (options : FormOptions) : Task = task {
+    let! response = postAsync MediaTypeNames.Application.FormUrlEncoded (bodyStream body) (setFormOptions options)
+
+    response
+    |> assertProblem StatusCodes.Status413PayloadTooLarge RequestBody.BodyTooLargeTitle
+    response |> assertDoesNotEcho Marker
+}
+
+[<Fact>]
+let ``URL-encoded request over the form value count limit is answered with 413`` () : Task =
+    let body =
+        String.Join (
+            "&",
+            urlEncodedField RequestBody.OperationsField ValidOperations,
+            urlEncodedField RequestBody.MapField Marker
+        )
+
+    assertUrlEncodedOverLimit body (FormOptions (ValueCountLimit = 1))
+
+[<Fact>]
+let ``URL-encoded request with a field name over the form key length limit is answered with 413`` () : Task =
+    assertUrlEncodedOverLimit (urlEncodedField Marker ValidOperations) (FormOptions (KeyLengthLimit = Marker.Length - 1))
+
+[<Fact>]
+let ``URL-encoded request with a field value over the form value length limit is answered with 413`` () : Task =
+    assertUrlEncodedOverLimit
+        (urlEncodedField RequestBody.OperationsField Marker)
+        (FormOptions (ValueLengthLimit = Marker.Length - 1))
+
+[<Fact>]
+let ``URL-encoded request with a text over the form key and value length limits is answered with 413`` () : Task =
+    // The reader cannot tell a key from a value in a text without the equals sign, and names both limits in its message
+    let options = FormOptions (KeyLengthLimit = Marker.Length, ValueLengthLimit = Marker.Length)
+
+    assertUrlEncodedOverLimit (String.replicate 3 Marker) options
+
 /// A multipart body of the operations alone, delimited by the given boundary
 let private operationsBodyWith (boundary : string) =
     $"--%s{boundary}\r\n{HeaderNames.ContentDisposition}: form-data; name=\"{RequestBody.OperationsField}\"\r\n\r\n%s{ValidOperations}\r\n--%s{boundary}--\r\n"
@@ -684,6 +723,21 @@ let ``Multipart request with part headers over the form headers length limit is 
         |> assertProblem StatusCodes.Status413PayloadTooLarge RequestBody.BodyTooLargeTitle
         response |> assertDoesNotEcho headerValue
     }
+
+[<Fact>]
+let ``Multipart request with a part with headers over the form headers count limit is answered with 413`` () : Task = task {
+    let body =
+        multipartBody [|
+            formPart RequestBody.OperationsField ValidOperations
+            $"--%s{Boundary}\r\nX-First: 1\r\nX-Second: %s{Marker}\r\n\r\ncontent\r\n"
+        |]
+
+    let! response = postAsync MultipartContentType (bodyStream body) (setFormOptions (FormOptions (MultipartHeadersCountLimit = 1)))
+
+    response
+    |> assertProblem StatusCodes.Status413PayloadTooLarge RequestBody.BodyTooLargeTitle
+    response |> assertDoesNotEcho Marker
+}
 
 // The form reader says the same of a header line when 100 characters are left of the limit as of text after a delimiter, which it
 // limits to 100 characters and which is about a malformed request, so nothing tells the two apart
