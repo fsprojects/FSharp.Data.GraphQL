@@ -21,7 +21,11 @@ type internal DeclaredNameValues
     /// <param name="values">The values by their keys.</param>
     /// <param name="declaredNames">The declared names by the keys. A key without one is a declared name itself.</param>
     (values : (string * obj) seq, declaredNames : IDictionary<string, string>) =
-    inherit Dictionary<string, obj> (dict values, StringComparer.Ordinal)
+    inherit Dictionary<string, obj> (StringComparer.Ordinal)
+
+    do
+        for key, value in values do
+            base.Item key <- value
 
     /// Creates values whose keys are the declared names.
     new (values : (string * obj) seq) = DeclaredNameValues (values, dict [])
