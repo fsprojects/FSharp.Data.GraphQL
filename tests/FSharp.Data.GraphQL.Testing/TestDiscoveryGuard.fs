@@ -3,6 +3,7 @@ namespace FSharp.Data.GraphQL.Testing
 open System
 open System.Collections.Generic
 open System.Reflection
+open System.Runtime.CompilerServices
 open System.Runtime.InteropServices
 open System.Threading.Tasks
 open Microsoft.VisualStudio.TestTools.UnitTesting
@@ -32,7 +33,8 @@ type DiscoveryProblemKind =
     /// <see cref="T:System.Threading.Tasks.ValueTask"/>, such as <c>Async&lt;unit&gt;</c> or <c>Task&lt;unit&gt;</c>,
     /// which <c>task { }</c> builds unless the method is annotated <c>: Task</c>. MSTest fails discovery with UTA007 when
     /// its type is a test class and skips it otherwise. A method of a generic base class that returns a type parameter is
-    /// judged by what each test class deriving from the base closes the parameter with.
+    /// judged by what each test class deriving from the base closes the parameter with. An <c>async void</c> method of a C#
+    /// base class, which nothing can await, is rejected too, although it returns what a method returning <c>unit</c> does.
     /// </summary>
     | UnsupportedReturnType
     /// <summary>
@@ -134,6 +136,15 @@ type TestDiscoveryGuard private () =
         returnType.IsGenericType
         && asynchronousReturnTypes
            |> Array.contains (returnType.GetGenericTypeDefinition ())
+
+    // What C# compiles an async void method to; F# has no such methods, so a test class can only inherit one
+    static let isAsyncVoid (method : MethodInfo) =
+        Type.(=) (method.ReturnType, typeof<Void>)
+        && method.IsDefined (typeof<AsyncStateMachineAttribute>, false)
+
+    static let hasSupportedReturnType (method : MethodInfo) =
+        supportedReturnTypes |> Array.contains method.ReturnType
+        && not (isAsyncVoid method)
 
     static let allDeclaredMembers =
         BindingFlags.Public
@@ -310,6 +321,9 @@ type TestDiscoveryGuard private () =
             | DiscoveryProblemKind.NonPublicTestMethod ->
                 "is not public, but MSTest runs public test methods only, and internal ones in an assembly marked "
                 + "[<assembly: DiscoverInternals>]: UTA007 in a [<TestClass>], skipped elsewhere."
+            | DiscoveryProblemKind.UnsupportedReturnType when isAsyncVoid method ->
+                "is async void, but MSTest runs asynchronous test methods returning Task or ValueTask only, which it can await: "
+                + "UTA007 in a [<TestClass>], skipped elsewhere. Make it return Task."
             | DiscoveryProblemKind.UnsupportedReturnType ->
                 let fix =
                     if method.ReturnType.IsGenericParameter then
@@ -477,7 +491,7 @@ type TestDiscoveryGuard private () =
                 // What a test returns and whether a test class runs it depend on the closure
                 match
                     methodsAsRun declaring method
-                    |> List.filter (fun asRun -> not (supportedReturnTypes |> Array.contains asRun.ReturnType))
+                    |> List.filter (hasSupportedReturnType >> not)
                 with
                 | [] -> ()
                 | rejected -> methodProblem declaring method rejected DiscoveryProblemKind.UnsupportedReturnType
@@ -518,8 +532,11 @@ type TestDiscoveryGuard private () =
                 yield! overrideProblems
             }
             // Several forms of a generic type may be given or inherited, and each of them finds the problems of the definition;
-            // several test classes may have the same override. The token tells overloads apart
-            |> Seq.distinctBy (fun problem -> struct (problem.Kind, problem.MemberName, problem.Member.MetadataToken))
+            // several test classes may have the same override. The token tells overloads apart, but only within their module:
+            // another assembly may have a class of the same name whose tests have the same tokens
+            |> Seq.distinctBy (fun problem ->
+                struct (problem.Kind, problem.MemberName, problem.Member.Module, problem.Member.MetadataToken)
+            )
 
         // MSTest checks the properties a test class declares itself, not those it inherits
         let testContextProblems =
