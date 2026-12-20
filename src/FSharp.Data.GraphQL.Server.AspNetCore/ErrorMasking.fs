@@ -73,8 +73,9 @@ let isGraphQLFacingException (ex : exn) = (clientMessageOf ex).IsSome
 /// default <c>ParseError</c> of a schema does with an <see cref="IGQLError"/> exception and with an aggregate.
 /// </summary>
 let private isReportedByExceptionMessage (problem : GQLProblemDetails) (ex : exn) (clientMessage : string) =
-    String.Equals (problem.Message, ex.Message, StringComparison.Ordinal)
-    && not (String.Equals (clientMessage, ex.Message, StringComparison.Ordinal))
+    // The message of the exception is read last and once, since an aggregate builds it on every read
+    not (String.Equals (problem.Message, clientMessage, StringComparison.Ordinal))
+    && String.Equals (problem.Message, ex.Message, StringComparison.Ordinal)
 
 /// Whether masking changes the error
 let private needsMasking (problem : GQLProblemDetails) =
@@ -89,8 +90,10 @@ let private needsMasking (problem : GQLProblemDetails) =
 /// the exception, unlike the extensions that came with the exception itself.
 let private maskExtensions (extensions : IReadOnlyDictionary<string, obj> Skippable) =
     match extensions with
-    | Include extensions ->
-        match extensions.TryGetValue CustomErrorFields.Kind with
+    | Include original ->
+        match original.TryGetValue CustomErrorFields.Kind with
+        // There is nothing to leave out of the extensions that the engine gives to an error without any of its own
+        | true, (:? ErrorKind) when original.Count = 1 -> extensions
         | true, (:? ErrorKind as kind) -> Include (GQLProblemDetails.SetErrorKind kind (Dictionary<string, obj>(1, StringComparer.Ordinal)))
         | _ -> Skip
     | Skip -> Skip
@@ -113,16 +116,21 @@ type private MaskedExceptions
 
     /// Records the exception masked in the error at the path
     member _.Add (ex : exn, path : obj list Skippable) =
-        let path =
-            match path with
-            | Include path -> String.Join<obj> ("/", path)
-            | Skip -> "(none)"
         count <- count + 1
         if first.IsValueNone then
             first <- ValueSome ex
-        if paths.Count < MaxLoggedPaths then
-            paths.Add path
-        logger.LogDebug (ex, "Masked an unexpected error at path '{path}' before sending it to the client", path)
+        let isListed = paths.Count < MaxLoggedPaths
+        let isDebugEnabled = logger.IsEnabled LogLevel.Debug
+        // A client controls the number of errors, so a path becomes a text only for a log entry that shows it
+        if isListed || isDebugEnabled then
+            let path =
+                match path with
+                | Include path -> String.Join<obj> ("/", path)
+                | Skip -> "(none)"
+            if isListed then
+                paths.Add path
+            if isDebugEnabled then
+                logger.LogDebug (ex, "Masked an unexpected error at path '{path}' before sending it to the client", path)
 
     /// Logs the exceptions masked in the response or message, if any
     member _.Log () =
@@ -179,10 +187,13 @@ let private maskErrorsInto (masked : MaskedExceptions) (errors : GQLProblemDetai
 let private maskSkippableErrorsInto (masked : MaskedExceptions) (errors : GQLProblemDetails list Skippable) =
     errors |> Skippable.map (maskErrorsInto masked)
 
-let private hasErrorsToMask (errors : GQLProblemDetails list Skippable) =
-    match errors with
-    | Include errors -> errors |> List.exists needsMasking
+/// Whether an item of the list meets the condition; a skipped list has no items
+let private existsIn (predicate : 'Item -> bool) (items : 'Item list Skippable) =
+    match items with
+    | Include items -> items |> List.exists predicate
     | Skip -> false
+
+let private hasErrorsToMask (errors : GQLProblemDetails list Skippable) = errors |> existsIn needsMasking
 
 /// <summary>
 /// The errors as a client may see them, the exceptions masked in them logged together; see
@@ -191,7 +202,7 @@ let private hasErrorsToMask (errors : GQLProblemDetails list Skippable) =
 let maskErrors (logger : ILogger) (errors : GQLProblemDetails list) =
     if errors |> List.exists needsMasking then
         let masked = MaskedExceptions logger
-        let errors = maskErrorsInto masked errors
+        let errors = errors |> List.map (maskProblemDetailsInto masked)
         masked.Log ()
         errors
     else
@@ -202,15 +213,11 @@ let maskErrors (logger : ILogger) (errors : GQLProblemDetails list) =
 /// masked, the exceptions masked in them logged together.
 /// </summary>
 let maskExecutionResult (logger : ILogger) (payload : SubscriptionExecutionResult) =
-    let entriesHaveErrorsToMask (entries : 'Entry list Skippable) (errorsOf : 'Entry -> GQLProblemDetails list Skippable) =
-        match entries with
-        | Include entries -> entries |> List.exists (errorsOf >> hasErrorsToMask)
-        | Skip -> false
     // Nothing to mask in the common case: the payload is kept instead of copied
     if
         hasErrorsToMask payload.Errors
-        || entriesHaveErrorsToMask payload.Incremental _.Errors
-        || entriesHaveErrorsToMask payload.Completed _.Errors
+        || payload.Incremental |> existsIn (fun entry -> hasErrorsToMask entry.Errors)
+        || payload.Completed |> existsIn (fun entry -> hasErrorsToMask entry.Errors)
     then
         let masked = MaskedExceptions logger
         let payload = {
@@ -230,9 +237,14 @@ let maskExecutionResult (logger : ILogger) (payload : SubscriptionExecutionResul
 
 /// <summary>The <c>graphql-transport-ws</c> message as a client may see it: the errors of a <c>next</c> or <c>error</c> message masked.</summary>
 let maskServerMessage (logger : ILogger) (message : ServerMessage) =
+    // Nothing to mask in the common case: the message is kept instead of copied
     match message with
-    | Next (id, payload) -> Next (id, maskExecutionResult logger payload)
-    | ServerError (id, errors) -> ServerError (id, maskErrors logger errors)
+    | Next (id, payload) ->
+        let masked = maskExecutionResult logger payload
+        if obj.ReferenceEquals (masked, payload) then message else Next (id, masked)
+    | ServerError (id, errors) ->
+        let masked = maskErrors logger errors
+        if obj.ReferenceEquals (masked, errors) then message else ServerError (id, masked)
     | ConnectionAck
     | ServerPing
     | ServerPong _

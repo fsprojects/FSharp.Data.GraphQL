@@ -90,7 +90,8 @@ type internal DeferredPayloads
         member _.Translate event =
             match event with
             // At the debug level: the sender logs the exceptions of the errors it masks, once per message
-            | DeferredErrors (_, errors, _) -> logger.LogDebug ("Deferred response errors: {deferredErrors}", ErrorFormatting.formatErrors errors)
+            | DeferredErrors (_, errors, _) when logger.IsEnabled LogLevel.Debug ->
+                logger.LogDebug ("Deferred response errors: {deferredErrors}", ErrorFormatting.formatErrors errors)
             | _ -> ()
 
             delivery.Apply event
@@ -119,7 +120,8 @@ type internal StreamPayloads
             | SubscriptionResult output -> ValueSome (SubscriptionExecutionResult.Create (ValueSome output, []))
             | SubscriptionErrors (output, errors) ->
                 // At the debug level: the sender logs the exceptions of the errors it masks, once per message
-                logger.LogDebug ("Subscription errors: {subscriptionErrors}", ErrorFormatting.formatErrors errors)
+                if logger.IsEnabled LogLevel.Debug then
+                    logger.LogDebug ("Subscription errors: {subscriptionErrors}", ErrorFormatting.formatErrors errors)
                 // The executor may still have resolved partial data alongside the field errors; it is forwarded as-is
                 match output with
                 | ValueNone -> ValueSome (SubscriptionExecutionResult.CreateErrors errors)
