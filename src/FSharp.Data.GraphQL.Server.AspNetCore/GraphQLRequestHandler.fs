@@ -104,20 +104,24 @@ type internal PersistedQueryRequest
     /// valid JSON is ignored, as the GET request handling ignores every other parameter.
     /// </summary>
     static member IsRequestedByQueryString (extensions : StringValues) =
-        extensions
-        |> Seq.exists (fun value ->
-            match value with
-            | null -> false
-            | value ->
-                try
-                    (JsonSerializer.Deserialize<PersistedQueryRequest> value).IsRequested
-                with :? JsonException ->
-                    false
-        )
+        // Few requests have the parameter, and Seq.exists boxes both the values and their enumerator
+        extensions.Count > 0
+        && extensions
+           |> Seq.exists (fun value ->
+               match value with
+               | null -> false
+               | value ->
+                   try
+                       (JsonSerializer.Deserialize<PersistedQueryRequest> value).IsRequested
+                   with :? JsonException ->
+                       false
+           )
 
 /// <summary>Reads a <see cref="PersistedQueryRequest"/> from the <c>extensions</c> of a request.</summary>
 and [<Sealed>] internal PersistedQueryRequestConverter () =
     inherit JsonConverter<PersistedQueryRequest> ()
+
+    let persistedQueryHashPath = [ PersistedQueries.ExtensionName ]
 
     /// <summary>Moves the reader to the end of the JSON value it is at.</summary>
     /// <remarks>
@@ -172,7 +176,7 @@ and [<Sealed>] internal PersistedQueryRequestConverter () =
             isTruthy
 
     override _.Read (reader, _, _) =
-        PersistedQueryRequest (PersistedQueryRequestConverter.IsTruthyAt (&reader, [ PersistedQueries.ExtensionName ]))
+        PersistedQueryRequest (PersistedQueryRequestConverter.IsTruthyAt (&reader, persistedQueryHashPath))
 
     override _.Write (_, _, _) = raise (NotSupportedException "Persisted query requests are only read.")
 
@@ -347,18 +351,15 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
 
     /// Rejects a request for an Apollo automatic persisted query with the answer Apollo Server gives when they are disabled,
     /// so that Apollo Client's persisted query link sends the full query instead (see the PersistedQueries module)
-    let ensureNotPersistedQuery (isPersistedQuery : bool) : Result<unit, IResult> =
-        if not isPersistedQuery then
-            Ok ()
-        else
-            logger.LogDebug "Request asks for an automatic persisted query, which is not supported"
-            ctx.Response.Headers.CacheControl <- PersistedQueries.notSupportedCacheControl
-            // Only the errors, as Apollo Server answers: Apollo Client 4 takes a result with any other top-level member than
-            // data, errors and extensions for no GraphQL result at all, and then never falls back to the full query
-            let response = struct {| errors = [ PersistedQueries.notSupportedError ] |}
-            // HTTP 200 as Apollo Server answers, so that the client's handling of other statuses cannot mask the error;
-            // the error result stops the request from going any further
-            Error (TypedResults.Ok response :> IResult)
+    let rejectPersistedQuery () : Result<'Accepted, IResult> =
+        logger.LogDebug "Request asks for an automatic persisted query, which is not supported"
+        ctx.Response.Headers.CacheControl <- PersistedQueries.notSupportedCacheControl
+        // Only the errors, as Apollo Server answers: Apollo Client 4 takes a result with any other top-level member than
+        // data, errors and extensions for no GraphQL result at all, and then never falls back to the full query
+        let response = struct {| errors = [ PersistedQueries.notSupportedError ] |}
+        // HTTP 200 as Apollo Server answers, so that the client's handling of other statuses cannot mask the error;
+        // the error result stops the request from going any further
+        Error (TypedResults.Ok response :> IResult)
 
     /// Execute default or custom introspection query
     abstract ExecuteIntrospectionQuery : ast : Ast.Document voption -> Task<IResult>
@@ -400,10 +401,13 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
 
         let checkAnonymousFieldsOnly (ctx : HttpContext) = taskResult {
             let! envelope = ctx.TryBindJsonAsync<GQLRequestEnvelope>(GQLRequestContent.expectedJSON)
-            // The envelope carries no request when it asks for a persisted query
-            do! ensureNotPersistedQuery envelope.Request.IsNone
+            // One binding for both outcomes, since each binding of a Result allocates a task
+            let! ast =
+                match envelope.Request with
+                // The envelope carries no request when it asks for a persisted query
+                | ValueNone -> rejectPersistedQuery ()
+                | ValueSome gqlRequest -> Parser.parseOrIResult ctx.Request.Path.Value gqlRequest.Query
             let gqlRequest = envelope.Request.Value
-            let! ast = Parser.parseOrIResult ctx.Request.Path.Value gqlRequest.Query
             let operationName = gqlRequest.OperationName |> Skippable.toValueOption
 
             let createParsedContent () = {
@@ -441,12 +445,11 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
         let request = ctx.Request
 
         if HttpMethods.Get = request.Method then
-            do!
-                request.Query[PersistedQueries.ExtensionsParameterName]
-                |> PersistedQueryRequest.IsRequestedByQueryString
-                |> ensureNotPersistedQuery
-            logger.LogTrace ("Request is GET. Must be an introspection query")
-            return IntrospectionQuery <| ValueNone
+            if PersistedQueryRequest.IsRequestedByQueryString request.Query[PersistedQueries.ExtensionsParameterName] then
+                return! rejectPersistedQuery ()
+            else
+                logger.LogTrace ("Request is GET. Must be an introspection query")
+                return IntrospectionQuery <| ValueNone
         else
             let! hasBody = checkIfHasBody request
 
