@@ -229,7 +229,8 @@ let Guid = Define.Scalar(
                 | false, _ -> getParseError destinationType s
             | InlineConstant value -> value.GetCoerceError destinationType),
     coerceValue = // Returns Guid option
-        fun v -> match v with | :? Guid g -> Some g | _ -> None
+        (fun v -> match v with | :? Guid g -> Some g | _ -> None),
+    acceptedLiterals = InputLiteralKinds.String
 )
 ```
 
@@ -237,6 +238,8 @@ This example shows how to create a scalar definition for the .NET `Guid` type. I
 
 1. `coerceInput` function, which will be used to resolve your scalar value from a variable or directly from a value encoded in a GraphQL query string (in this case StringValue is just a part of the parsed query AST).
 2. `coerceValue` function, which will return `Some` only if the value falls under the scalar's allowed values range, otherwise `None`. Applied while producing the return object graph from the resolver's output.
+
+The optional `acceptedLiterals` declares which kinds of literals `coerceInput` can accept from a query string. A query with a literal of another kind, such as `user(id: 1)` for the `Guid` above, is rejected by the validation before anything is executed. Combine the kinds with `|||`, for example `InputLiteralKinds.Int ||| InputLiteralKinds.Float` for a decimal number. Without `acceptedLiterals` the validation accepts a literal of any kind and leaves the decision to `coerceInput`. Values of variables are always checked by `coerceInput`.
 
 ## Defining an Input Object
 

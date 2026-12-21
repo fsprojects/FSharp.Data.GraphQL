@@ -45,6 +45,41 @@ type DirectiveLocation =
     | INPUT_OBJECT = 65536
     | INPUT_FIELD_DEFINITION = 131072
 
+/// <summary>
+/// The kinds of literals that a query document can give as a value of a type which defines the form of its values itself,
+/// such as a scalar.
+/// </summary>
+/// <remarks>
+/// <para>
+/// A scalar declares the kinds that it accepts in <see cref="ScalarDef.AcceptedLiterals"/>, and a document with a literal of
+/// another kind is rejected by the validation, before anything is executed.
+/// </para>
+/// <para>
+/// <see langword="null"/> is not among the kinds, because the nullability of the type decides on it, and neither is a variable,
+/// because its value is not a part of the document.
+/// </para>
+/// </remarks>
+[<Flags>]
+type InputLiteralKinds =
+    /// No literal at all: a value can be given through a variable only.
+    | None = 0
+    /// An integer number, such as 1.
+    | Int = 1
+    /// A number with a fractional part or an exponent, such as 1.5.
+    | Float = 2
+    /// A string, such as "text".
+    | String = 4
+    /// Either true or false.
+    | Boolean = 8
+    /// A name without quotes, such as NORTH.
+    | Enum = 16
+    /// A list, such as [1, 2], of any items.
+    | List = 32
+    /// An object, such as { x: 1 }, of any fields.
+    | Object = 64
+    /// A literal of any kind.
+    | Any = 127
+
 module Introspection =
 
     /// Type kind. GraphQL type system puts all types into one of eight categories.
@@ -1149,6 +1184,11 @@ and ScalarDef =
         abstract CoerceInput : InputParameterValue -> Result<obj, IGQLError list>
         /// A function used to serialize a .NET object and coerce its value to JSON compatible if needed.
         abstract CoerceOutput : obj -> obj option
+        /// <summary>
+        /// The kinds of literals that <see cref="CoerceInput"/> can accept. The validation rejects a document that gives a
+        /// literal of another kind as a value of the scalar.
+        /// </summary>
+        abstract AcceptedLiterals : InputLiteralKinds
         inherit TypeDef
         inherit NamedDef
         inherit InputOutputDef
@@ -1166,6 +1206,11 @@ and [<CustomEquality; NoComparison>] ScalarDefinition<'Primitive, 'Val> = {
     /// A function used to set a surrogate representation to be
     /// returned as a query result.
     CoerceOutput : objnull -> 'Primitive option
+    /// <summary>
+    /// The kinds of literals that <see cref="CoerceInput"/> can accept. The validation rejects a document that gives a
+    /// literal of another kind as a value of the scalar.
+    /// </summary>
+    AcceptedLiterals : InputLiteralKinds
 } with
 
     interface TypeDef with
@@ -1188,6 +1233,7 @@ and [<CustomEquality; NoComparison>] ScalarDefinition<'Primitive, 'Val> = {
         member x.Description = x.Description
         member x.CoerceInput input = x.CoerceInput input |> Result.map box
         member x.CoerceOutput value = (x.CoerceOutput value) |> Option.map box
+        member x.AcceptedLiterals = x.AcceptedLiterals
 
     interface InputDef<'Val>
     interface OutputDef<'Val>
@@ -1868,6 +1914,8 @@ and internal InputCustomDef =
         abstract Description : string voption
         /// A function used to retrieve a .NET object from provided GraphQL query or JsonElement variable.
         abstract CoerceInput : InputExecutionContextProvider -> InputParameterValue -> Variables -> Result<obj, IGQLError list>
+        /// <summary>The kinds of literals that <see cref="CoerceInput"/> can accept.</summary>
+        abstract AcceptedLiterals : InputLiteralKinds
         inherit TypeDef
         inherit NamedDef
         inherit InputDef
@@ -1878,6 +1926,7 @@ and InputCustomDefinition<'Val> = internal {
     Name : string
     Description : string voption
     CoerceInput : InputExecutionContextProvider -> InputParameterValue -> Variables -> Result<'Val, IGQLError list>
+    AcceptedLiterals : InputLiteralKinds
 } with
     interface TypeDef with
         member _.Type = typeof<'Val>
@@ -1898,6 +1947,7 @@ and InputCustomDefinition<'Val> = internal {
         member x.Name = x.Name
         member x.Description = x.Description
         member x.CoerceInput input variables context = x.CoerceInput input variables context |> Result.map box
+        member x.AcceptedLiterals = x.AcceptedLiterals
 
     interface NamedDef with
         member x.Name = x.Name

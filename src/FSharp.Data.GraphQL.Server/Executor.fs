@@ -161,7 +161,7 @@ type Executor<'Root>(schema: ISchema<'Root>, middlewares : IExecutorMiddleware s
                 do!
                     let schemaId = schema.Introspected.GetHashCode()
                     let key = { DocumentId = documentId; SchemaId = schemaId }
-                    let producer = fun () -> Validation.Ast.validateDocument schema.Introspected ast
+                    let producer = fun () -> Validation.Ast.validateDocumentAgainstSchema schema ast
                     validationCache.GetOrAdd producer key
                 let planningCtx =
                     { Schema = schema

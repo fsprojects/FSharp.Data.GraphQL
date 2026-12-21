@@ -199,4 +199,5 @@ let ObjectListFilterType : InputCustomDefinition<ObjectListFilter> = {
                 |> InputValue.OfJsonElement
                 |> (coerceObjectListFilterInput variables)
                 |> Result.map ValueOption.toObj)
+    AcceptedLiterals = InputLiteralKinds.Object
 }

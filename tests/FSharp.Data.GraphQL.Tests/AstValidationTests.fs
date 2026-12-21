@@ -306,7 +306,7 @@ let schemaConfig = { SchemaConfig.Default with Directives = directives }
 
 let schema : ISchema = upcast Schema (Query, Mutation, Subscription, schemaConfig)
 
-let schemaInfo = Validation.Ast.SchemaInfo.FromIntrospectionSchema (schema.Introspected)
+let schemaInfo = Validation.Ast.SchemaInfo.FromSchema schema
 
 let getContext =
     Parser.parse
@@ -984,6 +984,39 @@ fragment dogOrHumanFragment on DogOrHuman {
     shouldPass |> equals Success
 
 [<Fact>]
+let ``Validation should grant that each fragment spread below the root is possible`` () =
+    // Impossible spreads
+    let inlineFragment = "{ human { name ... on Dog { barkVolume } } }"
+    let inlineFragmentOnInterface = "{ pet { ... on Human { name } } }"
+    let namedFragment =
+        """{ human { ...dogFragment } }
+fragment dogFragment on Dog { barkVolume }"""
+    let insideFragmentDefinition = "fragment rootFragment on Root { human { ... on Dog { barkVolume } } }"
+    let expectedFailureResult =
+        ValidationError [
+            (GQLProblemDetails.CreateValidationFor [ "human"; "barkVolume" ])
+                "Fragment type condition 'Dog' is not applicable to the parent type of the field 'Human'."
+            (GQLProblemDetails.CreateValidationFor [ "pet"; "name" ])
+                "Fragment type condition 'Human' is not applicable to the parent type of the field 'Pet'."
+            (GQLProblemDetails.CreateValidationFor [ "human"; "barkVolume" ])
+                "Fragment type condition 'Dog' is not applicable to the parent type of the field 'Human'."
+            (GQLProblemDetails.CreateValidationFor [ "rootFragment"; "human"; "barkVolume" ])
+                "Fragment type condition 'Dog' is not applicable to the parent type of the field 'Human'."
+        ]
+    let shouldFail =
+        [| inlineFragment; inlineFragmentOnInterface; namedFragment; insideFragmentDefinition |]
+        |> ValidationResult.collect (
+            getContext
+            >> Validation.Ast.validateFragmentSpreadIsPossible
+        )
+    shouldFail |> equals expectedFailureResult
+
+    // Possible spreads
+    let query = "{ pet { ... on Dog { barkVolume } } catOrDog { ... on Cat { meowVolume } ... on Pet { name } } }"
+    let shouldPass = getContext query |> Validation.Ast.validateFragmentSpreadIsPossible
+    shouldPass |> equals Success
+
+[<Fact>]
 let ``Validation should grant that each input have a valid value`` () =
     let query1 =
         """fragment stringIntoInt on Arguments {
@@ -1048,6 +1081,227 @@ fragment validList on Arguments {
         [ query2; query3; query4 ]
         |> ValidationResult.collect (getContext >> Validation.Ast.validateInputValues)
     shouldPass |> equals Success
+
+[<Fact>]
+let ``Validation should grant that each input below the root has a valid value`` () =
+    // Invalid values
+    let nestedField = """{ arguments { intArgField(intArg: "123") } }"""
+    let fieldBelowFieldWithArguments = """{ findDog(complex: { name: "Fido" }) { doesKnowCommand(dogCommand: 1) } }"""
+    let insideFragmentDefinition =
+        "fragment rootFragment on Root { arguments { nonNullBooleanArgField(nonNullBooleanArg: null) } }"
+    // The default value belongs to the variable of the operation, so it is known below the root of the operation as well
+    let variableOfOperation = "query q($flag: Boolean = 1) { arguments { booleanArgField(booleanArg: $flag) } }"
+    let expectedFailureResult =
+        ValidationError [
+            (GQLProblemDetails.CreateValidationFor [ "arguments"; "intArgField" ])
+                "Argument field or value named 'intArg' can not be coerced. It does not match a valid literal representation for the type."
+            (GQLProblemDetails.CreateValidationFor [ "findDog"; "doesKnowCommand" ])
+                "Argument field or value named 'dogCommand' can not be coerced. It does not match a valid literal representation for the type."
+            (GQLProblemDetails.CreateValidationFor [ "rootFragment"; "arguments"; "nonNullBooleanArgField" ])
+                "Argument 'nonNullBooleanArg' value can not be coerced. It's type is non-nullable but the argument has a null value."
+            (GQLProblemDetails.CreateValidationFor [ "q"; "arguments"; "booleanArgField" ])
+                "Argument field or value named 'booleanArg' can not be coerced. It does not match a valid literal representation for the type."
+        ]
+    let shouldFail =
+        [| nestedField; fieldBelowFieldWithArguments; insideFragmentDefinition; variableOfOperation |]
+        |> ValidationResult.collect (getContext >> Validation.Ast.validateInputValues)
+    shouldFail |> equals expectedFailureResult
+
+    // Valid values
+    let query =
+        """query q($flag: Boolean = true) {
+  arguments { booleanArgField(booleanArg: $flag) floatArgField(floatArg: 1) booleanListArgField(booleanListArg: [ true, null ]) }
+  findDog(complex: { name: "Fido" }) { doesKnowCommand(dogCommand: SIT) }
+}"""
+    let shouldPass = getContext query |> Validation.Ast.validateInputValues
+    shouldPass |> equals Success
+
+/// A scalar that keeps its default of accepting literals of any kind
+let private AnyLiteralScalar =
+    Define.Scalar<string> (name = "AnyLiteral", coerceInput = (fun input -> Ok (string input) : Result<string, string>), coerceOutput = (string >> Some))
+
+/// A scalar that is written as a number in a document
+let private DecimalScalar =
+    Define.Scalar<decimal> (
+        name = "Decimal",
+        coerceInput = (fun _ -> Ok 0m : Result<decimal, string>),
+        coerceOutput = (unbox<decimal> >> Some),
+        acceptedLiterals = (InputLiteralKinds.Int ||| InputLiteralKinds.Float)
+    )
+
+/// The schema of a field with an argument of each kind of type that the literals are checked for
+let private literalsSchema : ISchema =
+    let literalsType =
+        Define.Object<obj> (
+            name = "Literals",
+            fields = [
+                Define.Field (
+                    "field",
+                    Nullable StringType,
+                    [
+                        Define.Input ("any", Nullable AnyLiteralScalar)
+                        Define.Input ("decimal", Nullable DecimalScalar)
+                        Define.Input ("decimals", Nullable (ListOf DecimalScalar))
+                        Define.Input ("file", Nullable FileType)
+                        Define.Input ("float", Nullable FloatType)
+                        Define.Input ("guid", Nullable GuidType)
+                        Define.Input ("id", Nullable IDType)
+                        Define.Input ("int", Nullable IntType)
+                        Define.Input ("ints", Nullable (ListOf (Nullable IntType)))
+                        Define.Input ("intLists", Nullable (ListOf (Nullable (ListOf (Nullable IntType)))))
+                        Define.Input ("long", Nullable LongType)
+                        Define.Input ("string", Nullable StringType)
+                    ],
+                    fun _ _ -> None
+                )
+            ]
+        )
+    upcast Schema (Define.Object<obj> (name = "Query", fields = [ Define.Field ("nested", literalsType, fun _ -> id) ]))
+
+let private literalsServerInfo = SchemaInfo.FromSchema literalsSchema
+
+/// What a client knows about the schema of its server
+let private literalsClientInfo = SchemaInfo.FromIntrospectionSchema literalsSchema.Introspected
+
+let private validateLiteral schemaInfo (argument : string) =
+    Parser.parse $"{{ nested {{ field(%s{argument}) }} }}"
+    |> getValidationContext schemaInfo
+    |> validateInputValues
+
+let private literalError argumentName =
+    ValidationError [
+        (GQLProblemDetails.CreateValidationFor [ "nested"; "field" ])
+            $"Argument field or value named '%s{argumentName}' can not be coerced. It does not match a valid literal representation for the type."
+    ]
+
+// See the examples of https://spec.graphql.org/October2021/#sec-List.Input-Coercion
+[<Theory>]
+[<InlineData "ints: [1, 2, 3]">]
+[<InlineData "ints: 1">]
+[<InlineData "ints: null">]
+[<InlineData "intLists: [[1], [2, 3]]">]
+[<InlineData "intLists: [1, 2, 3]">]
+[<InlineData "intLists: [1, null, 3]">]
+[<InlineData "intLists: 1">]
+[<InlineData "intLists: null">]
+[<InlineData "decimals: 1.5">]
+let ``Validation should accept a value that the input coercion of lists accepts`` (argument : string) =
+    validateLiteral literalsServerInfo argument |> equals Success
+
+[<Theory>]
+[<InlineData ("ints: \"b\"", "ints")>]
+[<InlineData ("ints: [1, \"b\"]", "ints")>]
+[<InlineData ("intLists: [[1], [\"b\"]]", "intLists")>]
+[<InlineData ("intLists: \"b\"", "intLists")>]
+[<InlineData ("decimals: \"1.5\"", "decimals")>]
+let ``Validation should reject a value with an item that the item type of the list does not accept`` (argument : string, argumentName : string) =
+    validateLiteral literalsServerInfo argument
+    |> equals (literalError argumentName)
+
+[<Fact>]
+let ``Validation should reject a single null item of a list of non-null items`` () =
+    validateLiteral literalsServerInfo "decimals: [1.5, null]"
+    |> equals (
+        ValidationError [
+            (GQLProblemDetails.CreateValidationFor [ "nested"; "field" ])
+                "Argument 'decimals' value can not be coerced. It's type is non-nullable but the argument has a null value."
+        ]
+    )
+
+[<Theory>]
+[<InlineData "decimal: 1">]
+[<InlineData "decimal: 1.5">]
+[<InlineData "decimal: null">]
+[<InlineData "float: 1">]
+[<InlineData "float: 1.5">]
+[<InlineData "guid: \"0b5a3a1e-6a5a-4c5e-9c5e-0d1f0f0a0b0c\"">]
+[<InlineData "id: 1">]
+[<InlineData "id: \"1\"">]
+[<InlineData "long: 1">]
+[<InlineData "file: \"fileKey\"">]
+[<InlineData "any: 1">]
+[<InlineData "any: 1.5">]
+[<InlineData "any: \"text\"">]
+[<InlineData "any: true">]
+[<InlineData "any: NORTH">]
+[<InlineData "any: [1, \"text\"]">]
+[<InlineData "any: { x: { y: 1 } }">]
+let ``Validation should accept the literals that a scalar declares`` (argument : string) =
+    validateLiteral literalsServerInfo argument |> equals Success
+
+[<Theory>]
+[<InlineData ("decimal: \"1.5\"", "decimal")>]
+[<InlineData ("decimal: true", "decimal")>]
+[<InlineData ("decimal: [1.5]", "decimal")>]
+[<InlineData ("decimal: { x: 1 }", "decimal")>]
+[<InlineData ("float: \"1.5\"", "float")>]
+[<InlineData ("guid: 1", "guid")>]
+[<InlineData ("id: 1.5", "id")>]
+[<InlineData ("int: 1.5", "int")>]
+[<InlineData ("long: \"1\"", "long")>]
+[<InlineData ("string: 1", "string")>]
+[<InlineData ("string: NORTH", "string")>]
+[<InlineData ("file: { name: \"fileKey\" }", "file")>]
+let ``Validation should reject the literals that a scalar does not declare`` (argument : string, argumentName : string) =
+    validateLiteral literalsServerInfo argument
+    |> equals (literalError argumentName)
+
+[<Theory>]
+[<InlineData "decimal: \"1.5\"">]
+[<InlineData "guid: 1">]
+[<InlineData "file: { name: \"fileKey\" }">]
+let ``Validation by the introspection should accept any literal of a type whose literals only its server knows`` (argument : string) =
+    validateLiteral literalsClientInfo argument |> equals Success
+
+[<Theory>]
+[<InlineData ("float: \"1.5\"", "float")>]
+[<InlineData ("id: 1.5", "id")>]
+[<InlineData ("int: \"1\"", "int")>]
+[<InlineData ("string: 1", "string")>]
+let ``Validation by the introspection should reject the literals that the specified scalars do not accept`` (argument : string, argumentName : string) =
+    validateLiteral literalsClientInfo argument
+    |> equals (literalError argumentName)
+
+[<Fact>]
+let ``Validation by the introspection should require only the non-null input fields without a default value`` () =
+    // This library publishes a field with a default value as nullable, other servers publish it as non-null with the default value
+    let filterType =
+        Define.InputObject<obj> ("Filter", [ Define.Input ("required", IntType); Define.Input ("defaulted", IntType, 5) ])
+    let queryType =
+        Define.Object<obj> (
+            "Query",
+            [ Define.Field ("count", Nullable IntType, "", [ Define.Input ("filter", filterType) ], fun _ _ -> None) ]
+        )
+    let introspection = (Schema queryType :> ISchema).Introspected
+    let publishAsNonNull (field : Introspection.IntrospectionInputVal) =
+        match field.Type.Kind with
+        | Introspection.TypeKind.NON_NULL -> field
+        | _ -> { field with Type = Introspection.IntrospectionTypeRef.NonNull field.Type }
+    let otherServerInfo =
+        SchemaInfo.FromIntrospectionSchema {
+            introspection with
+                Types =
+                    introspection.Types
+                    |> Array.map (fun itype ->
+                        if itype.Name = "Filter" then
+                            { itype with InputFields = itype.InputFields |> ValueOption.map (Array.map publishAsNonNull) }
+                        else
+                            itype
+                    )
+        }
+    let validate query =
+        Parser.parse query
+        |> getValidationContext otherServerInfo
+        |> validateInputValues
+
+    validate "{ count(filter: { required: 1 }) }" |> equals Success
+    validate "{ count(filter: { defaulted: 1 }) }"
+    |> equals (
+        ValidationError [
+            (GQLProblemDetails.CreateValidationFor [ "count" ])
+                "Can not coerce argument 'filter'. Argument definition 'Filter' have a required field 'required', but that field does not exist in the literal value for the argument."
+        ]
+    )
 
 [<Fact>]
 let ``Validation should grant that directives are supported by the schema`` () =

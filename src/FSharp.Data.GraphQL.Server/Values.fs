@@ -367,10 +367,13 @@ let rec internal compileByType
 
                 if single = null then
                     return null
-                else if isArray then
-                    return ReflectionHelper.arrayOfList innerDef.Type [ single ]
                 else
-                    return cons single nil
+                    // An item of a list of nullable items is an option, just like the items of a list literal above
+                    let item = normalizeOptional innerDef.Type single
+                    if isArray then
+                        return ReflectionHelper.arrayOfList innerDef.Type [ item ]
+                    else
+                        return cons item nil
               }
 
     | Nullable (Input innerDef) ->

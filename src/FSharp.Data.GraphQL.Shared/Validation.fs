@@ -164,16 +164,63 @@ module Ast =
             tref.Name
             |> ValueOption.bind (schemaTypes.TryFind >> ValueOption.ofOption)
 
+    /// The literals that the scalars of the GraphQL specification accept. Unlike those of a custom scalar, they are known for
+    /// any schema, by the names of the scalars alone.
+    let private specifiedScalarLiterals =
+        seq<ScalarDef> {
+            IntType
+            FloatType
+            StringType
+            BooleanType
+            IDType
+        }
+        |> Seq.map (fun scalar -> scalar.Name, scalar.AcceptedLiterals)
+        |> Map.ofSeq
+
     type SchemaInfo = {
         SchemaTypes : Map<string, IntrospectionType>
         QueryType : IntrospectionType voption
         SubscriptionType : IntrospectionType voption
         MutationType : IntrospectionType voption
         Directives : IntrospectionDirective[]
+        /// The definitions of the types, which know more than the introspection tells, such as the literals that a scalar accepts.
+        /// There are none for a schema known by its introspection only, such as the schema of a server on its client.
+        TypeMap : TypeMap voption
     } with
 
         member x.TryGetTypeByRef (tref : IntrospectionTypeRef) = tryGetSchemaTypeByRef x.SchemaTypes tref
-        static member FromIntrospectionSchema (schema : IntrospectionSchema) =
+
+        /// <summary>
+        /// The kinds of literals that a type accepts, if it defines the form of its values itself, as a scalar or a custom input
+        /// type does. There are none for the other types, whose introspection describes their values.
+        /// </summary>
+        member internal x.TryGetAcceptedLiterals (tref : IntrospectionTypeRef) =
+            let declaredLiterals = voption {
+                let! typeMap = x.TypeMap
+                let! name = tref.Name
+                match! typeMap.TryFind name with
+                | :? ScalarDef as scalar -> return scalar.AcceptedLiterals
+                | :? InputCustomDef as customInput -> return customInput.AcceptedLiterals
+                | _ -> return! ValueNone
+            }
+            match declaredLiterals, tref.Kind with
+            | ValueSome _, _ -> declaredLiterals
+            // Without the definition of a custom scalar only its server can tell which literals it accepts
+            | ValueNone, TypeKind.SCALAR ->
+                tref.Name
+                |> ValueOption.bind (specifiedScalarLiterals.TryFind >> ValueOption.ofOption)
+                |> ValueOption.defaultValue InputLiteralKinds.Any
+                |> ValueSome
+            // An input object has at least one field, so a type without fields is a custom input type, such as ObjectListFilter
+            | ValueNone, TypeKind.INPUT_OBJECT ->
+                match x.TryGetTypeByRef tref |> ValueOption.bind _.InputFields with
+                | ValueNone
+                | ValueSome [||] -> ValueSome InputLiteralKinds.Any
+                | ValueSome _ -> ValueNone
+            | ValueNone, _ -> ValueNone
+
+        /// Gets the information about a schema that only the introspection tells, so any literal of a custom scalar is accepted.
+        static member FromIntrospectionSchema (schema : IntrospectionSchema) : SchemaInfo =
             let schemaTypes = schema.Types |> Seq.map (fun x -> x.Name, x) |> Map.ofSeq
             {
                 SchemaTypes = schema.Types |> Seq.map (fun x -> x.Name, x) |> Map.ofSeq
@@ -185,7 +232,18 @@ module Ast =
                     schema.SubscriptionType
                     |> ValueOption.bind (tryGetSchemaTypeByRef schemaTypes)
                 Directives = schema.Directives
+                TypeMap = ValueNone
             }
+
+        /// <summary>
+        /// Gets the information about a schema along with the definitions of its types, so that the literals of a custom scalar
+        /// are checked against the ones that it declares in <see cref="ScalarDef.AcceptedLiterals"/>.
+        /// </summary>
+        static member FromSchema (schema : ISchema) = {
+            SchemaInfo.FromIntrospectionSchema schema.Introspected with
+                TypeMap = ValueSome schema.TypeMap
+        }
+
         member x.TryGetOperationType (ot : OperationType) =
             match ot with
             | Query -> x.QueryType
@@ -393,15 +451,18 @@ module Ast =
 
     let private tryFindInArrayOption (finder : 'T -> bool) = ValueOption.bind (Array.vtryFind finder)
 
-    let private onAllSelections (ctx : ValidationContext) (onSelection : SelectionInfo -> ValidationResult<GQLProblemDetails>) =
+    /// Applies the check to the selections of one definition and to all the selections below them.
+    let private onSelectionsAndBelow (onSelection : SelectionInfo -> ValidationResult<GQLProblemDetails>) (selectionSet : SelectionInfo list) =
         let rec traverseSelections selection =
             (onSelection selection)
             @@ (selection.SelectionSet
                 |> ValidationResult.collect traverseSelections)
+        selectionSet
+        |> ValidationResult.collect traverseSelections
+
+    let private onAllSelections (ctx : ValidationContext) (onSelection : SelectionInfo -> ValidationResult<GQLProblemDetails>) =
         ctx.Definitions
-        |> ValidationResult.collect (fun def ->
-            def.SelectionSet
-            |> ValidationResult.collect traverseSelections)
+        |> ValidationResult.collect (fun def -> def.SelectionSet |> onSelectionsAndBelow onSelection)
 
     let rec private getFragSelectionSetInfo
         (visitedFragments : string list)
@@ -1022,28 +1083,33 @@ module Ast =
         fragNamesAndSelections
         |> ValidationResult.collect (fun (name, selectionSet) -> checkFragmentMustNotHaveCycles fragmentDefinitions [] name selectionSet)
 
-    let private checkFragmentSpreadIsPossibleInSelection (path : FieldPath, parentType : IntrospectionType, fragmentType : IntrospectionType) =
-        if not (typesAreApplicable (parentType, fragmentType)) then
+    let private checkFragmentSpreadIsPossibleInSelection (selection : SelectionInfo) =
+        let parentType = selection.ParentType
+        match selection.FragmentType with
+        | ValueSome fragmentType when
+            fragmentType.Name <> parentType.Name
+            && not (typesAreApplicable (parentType, fragmentType))
+            ->
             AstError.AsResult (
                 $"Fragment type condition '%s{fragmentType.Name}' is not applicable to the parent type of the field '%s{parentType.Name}'.",
-                path
+                selection.Path
             )
-        else
-            Success
+        | _ -> Success
 
-    let rec private getFragmentAndParentTypes (set : SelectionInfo list) =
-        ([], set)
-        ||> List.fold (fun acc selection ->
-            match selection.FragmentType with
-            | ValueSome fragType when fragType.Name <> selection.ParentType.Name -> (selection.Path, selection.ParentType, fragType) :: acc
-            | _ -> acc)
+    let internal validateFragmentSpreadIsPossible (ctx : ValidationContext) = onAllSelections ctx checkFragmentSpreadIsPossibleInSelection
 
-    let internal validateFragmentSpreadIsPossible (ctx : ValidationContext) =
-        ctx.Definitions
-        |> ValidationResult.collect (fun def ->
-            def.SelectionSet
-            |> getFragmentAndParentTypes
-            |> ValidationResult.collect (checkFragmentSpreadIsPossibleInSelection))
+    /// The kind of a literal. Null and a variable have none: neither is a literal that a scalar can declare.
+    let private getLiteralKind (value : InputValue) =
+        match value with
+        | IntValue _ -> InputLiteralKinds.Int
+        | FloatValue _ -> InputLiteralKinds.Float
+        | StringValue _ -> InputLiteralKinds.String
+        | BooleanValue _ -> InputLiteralKinds.Boolean
+        | EnumValue _ -> InputLiteralKinds.Enum
+        | ListValue _ -> InputLiteralKinds.List
+        | ObjectValue _ -> InputLiteralKinds.Object
+        | NullValue
+        | VariableName _ -> InputLiteralKinds.None
 
     let private checkInputValue (schemaInfo : SchemaInfo) (variables : VariableDefinition list voption) (selection : SelectionInfo) =
         let rec checkIsCoercible (tref : IntrospectionTypeRef) (argName : string) (value : InputValue) =
@@ -1060,72 +1126,6 @@ module Ast =
                 )
             | NullValue -> Success
             | _ when tref.Kind = TypeKind.NON_NULL -> checkIsCoercible tref.OfType.Value argName value
-            | IntValue _ ->
-                match tref.Name, tref.Kind with
-                | ValueSome ("ID" | "Int" | "Long" | "Float"), TypeKind.SCALAR -> Success
-                | _ -> canNotCoerce
-            | FloatValue _ ->
-                match tref.Name, tref.Kind with
-                | ValueSome "Float", TypeKind.SCALAR -> Success
-                | _ -> canNotCoerce
-            | BooleanValue _ ->
-                match tref.Name, tref.Kind with
-                | ValueSome "Boolean", TypeKind.SCALAR -> Success
-                | _ -> canNotCoerce
-            | StringValue _ ->
-                let invalidScalars = [| "Int"; "Float"; "Boolean" |]
-                match tref.Name, tref.Kind with
-                | (ValueSome x, TypeKind.SCALAR) when not (Array.contains x invalidScalars) -> Success
-                | (ValueSome x, TypeKind.INPUT_OBJECT) when x = FileType.Name -> Success
-                | _ -> canNotCoerce
-            | EnumValue _ ->
-                match tref.Kind with
-                | TypeKind.ENUM -> Success
-                | _ -> canNotCoerce
-            | ListValue values ->
-                match tref.Kind with
-                | TypeKind.LIST when tref.OfType.IsSome ->
-                    values
-                    |> ValidationResult.collect (checkIsCoercible tref.OfType.Value argName)
-                | _ -> canNotCoerce
-            | ObjectValue props ->
-                match tref.Kind with
-                | TypeKind.OBJECT
-                | TypeKind.INTERFACE
-                | TypeKind.UNION
-                | TypeKind.INPUT_OBJECT when tref.Name.IsSome ->
-                    match schemaInfo.TryGetTypeByRef (tref) with
-                    | ValueSome itype ->
-                        let fieldMap =
-                            itype.InputFields
-                            |> ValueOption.defaultValue [||]
-                            |> Array.fold (fun acc inputVal -> Map.add inputVal.Name inputVal.Type acc) Map.empty
-                        let canCoerceFields =
-                            fieldMap
-                            |> ValidationResult.collect (fun kvp ->
-                                if
-                                    kvp.Value.Kind = TypeKind.NON_NULL
-                                    && not (props.ContainsKey (kvp.Key))
-                                then
-                                    AstError.AsResult (
-                                        $"Can not coerce argument '%s{argName}'. Argument definition '%s{tref.Name.Value}' have a required field '%s{kvp.Key}', but that field does not exist in the literal value for the argument.",
-                                        selection.Path
-                                    )
-                                else
-                                    Success)
-                        let canCoerceProps =
-                            props
-                            |> ValidationResult.collect (fun kvp ->
-                                match Map.tryFind kvp.Key fieldMap with
-                                | Some fieldTypeRef -> checkIsCoercible fieldTypeRef kvp.Key kvp.Value
-                                | None ->
-                                    AstError.AsResult (
-                                        $"Can not coerce argument '%s{argName}'. The field '%s{kvp.Key}' is not a valid field in the argument definition.",
-                                        selection.Path
-                                    ))
-                        canCoerceFields @@ canCoerceProps
-                    | ValueNone -> canNotCoerce
-                | _ -> canNotCoerce
             | VariableName varName ->
                 let variableDefinition =
                     variables
@@ -1139,6 +1139,58 @@ module Ast =
                 | ValueSome (vdef, Some vtype) when vdef.DefaultValue.IsSome -> checkIsCoercible vtype argName vdef.DefaultValue.Value
                 | ValueSome (vdef, None) when vdef.DefaultValue.IsSome -> canNotCoerce
                 | _ -> Success
+            | ListValue values when tref.Kind = TypeKind.LIST ->
+                values
+                |> ValidationResult.collect (checkIsCoercible tref.OfType.Value argName)
+            // A single value stands for a list of one item: 1 is [1] for [Int] and [[1]] for [[Int]],
+            // see https://spec.graphql.org/October2021/#sec-List.Input-Coercion
+            | _ when tref.Kind = TypeKind.LIST -> checkIsCoercible tref.OfType.Value argName value
+            | _ ->
+                match schemaInfo.TryGetAcceptedLiterals tref with
+                | ValueSome acceptedLiterals when acceptedLiterals.HasFlag (getLiteralKind value) -> Success
+                | ValueSome _ -> canNotCoerce
+                | ValueNone ->
+                    match value with
+                    | EnumValue _ when tref.Kind = TypeKind.ENUM -> Success
+                    | ObjectValue props when tref.Kind = TypeKind.INPUT_OBJECT -> checkInputObject tref argName props
+                    | _ -> canNotCoerce
+
+        and checkInputObject (tref : IntrospectionTypeRef) (argName : string) (props : Map<string, InputValue>) =
+            let inputFields =
+                schemaInfo.TryGetTypeByRef tref
+                |> ValueOption.bind _.InputFields
+                |> ValueOption.defaultValue [||]
+            let canCoerceFields =
+                inputFields
+                |> ValidationResult.collect (fun inputField ->
+                    if
+                        inputField.Type.Kind = TypeKind.NON_NULL
+                        && inputField.DefaultValue.IsNone
+                        && not (props.ContainsKey inputField.Name)
+                    then
+                        AstError.AsResult (
+                            $"Can not coerce argument '%s{argName}'. Argument definition '%s{tref.Name.Value}' have a required field '%s{inputField.Name}', but that field does not exist in the literal value for the argument.",
+                            selection.Path
+                        )
+                    else
+                        Success
+                )
+            let canCoerceProps =
+                props
+                |> ValidationResult.collect (fun kvp ->
+                    match
+                        inputFields
+                        |> Array.vtryFind (fun inputField -> inputField.Name = kvp.Key)
+                    with
+                    | ValueSome inputField -> checkIsCoercible inputField.Type kvp.Key kvp.Value
+                    | ValueNone ->
+                        AstError.AsResult (
+                            $"Can not coerce argument '%s{argName}'. The field '%s{kvp.Key}' is not a valid field in the argument definition.",
+                            selection.Path
+                        )
+                )
+            canCoerceFields @@ canCoerceProps
+
         selection.Field.Arguments
         |> ValidationResult.collect (fun arg ->
             let argumentTypeRef =
@@ -1156,7 +1208,8 @@ module Ast =
                 | OperationDefinitionInfo odef -> struct (ValueSome odef.Definition.VariableDefinitions, odef.SelectionSet)
                 | FragmentDefinitionInfo fdef -> struct (ValueNone, fdef.SelectionSet)
             selectionSet
-            |> ValidationResult.collect (checkInputValue ctx.Schema vars))
+            |> onSelectionsAndBelow (checkInputValue ctx.Schema vars)
+        )
 
     let rec private getDistinctDirectiveNamesInSelection (path : FieldPath) (selection : Selection) : (FieldPath * Set<string>) list =
         match selection with
@@ -1889,9 +1942,20 @@ module Ast =
         validateVariableUsagesAllowed
     ]
 
-    /// Run all available Ast validations against the given Document and IntrospectionSchema
-    let validateDocument (schema : IntrospectionSchema) (ast : Document) =
-        let schemaInfo = SchemaInfo.FromIntrospectionSchema (schema)
+    let private runAllValidations (schemaInfo : SchemaInfo) (ast : Document) =
         let context = getValidationContext schemaInfo ast
         allValidations
         |> ValidationResult.collect (fun validate -> validate context)
+
+    /// <summary>
+    /// Run all available Ast validations against the given Document and IntrospectionSchema. The introspection does not tell
+    /// which literals a custom scalar accepts, so any literal of one is valid. Use <see cref="validateDocumentAgainstSchema"/>
+    /// where the schema itself is available.
+    /// </summary>
+    let validateDocument (schema : IntrospectionSchema) (ast : Document) = runAllValidations (SchemaInfo.FromIntrospectionSchema schema) ast
+
+    /// <summary>
+    /// Run all available Ast validations against the given Document and schema, checking the literals of a custom scalar
+    /// against the ones that it declares in <see cref="ScalarDef.AcceptedLiterals"/>.
+    /// </summary>
+    let validateDocumentAgainstSchema (schema : ISchema) (ast : Document) = runAllValidations (SchemaInfo.FromSchema schema) ast

@@ -23,7 +23,14 @@ let TestType =
             [ Define.Field ("list", StringType, "", [ Define.Input ("input", Nullable (ListOf (Nullable StringType))) ], stringifyInput)
               Define.Field ("nnList", StringType, "", [ Define.Input ("input", ListOf (Nullable StringType)) ], stringifyInput)
               Define.Field ("listNN", StringType, "", [ Define.Input ("input", Nullable (ListOf StringType)) ], stringifyInput)
-              Define.Field ("nnListNN", StringType, "", [ Define.Input ("input", ListOf StringType) ], stringifyInput) ]
+              Define.Field ("nnListNN", StringType, "", [ Define.Input ("input", ListOf StringType) ], stringifyInput)
+              Define.Field (
+                  "listOfLists",
+                  StringType,
+                  "",
+                  [ Define.Input ("input", Nullable (ListOf (Nullable (ListOf (Nullable StringType))))) ],
+                  stringifyInput
+              ) ]
     )
 
 let schema = Schema (TestType)
@@ -35,6 +42,22 @@ let paramsWithValueInput input =
     JsonDocument
         .Parse(variablesWithInput "input" input)
         .RootElement.Deserialize<ImmutableDictionary<string, JsonElement>> (serializerOptions)
+
+// See https://spec.graphql.org/October2021/#sec-List.Input-Coercion
+[<Theory>]
+[<InlineData ("list", "\"A\"", "[\"A\"]")>]
+[<InlineData ("nnList", "\"A\"", "[\"A\"]")>]
+[<InlineData ("listNN", "\"A\"", "[\"A\"]")>]
+[<InlineData ("nnListNN", "\"A\"", "[\"A\"]")>]
+[<InlineData ("list", "null", "null")>]
+[<InlineData ("listOfLists", "\"A\"", "[[\"A\"]]")>]
+[<InlineData ("listOfLists", "[\"A\", null, \"B\"]", "[[\"A\"],null,[\"B\"]]")>]
+let ``Execute handles a single value in place of a list as a list of one item`` (field : string, input : string, expected : string) =
+    let query = $"{{ %s{field}(input: %s{input}) }}"
+    let result = sync <| Executor(schema).AsyncExecute (query, getMockInputContext)
+    ensureDirect result <| fun data errors ->
+        empty errors
+        data |> equals (upcast NameValueLookup.ofList [ field, upcast expected ])
 
 [<Fact>]
 let ``Execute handles list inputs and nullability and allows lists to be null`` () =
