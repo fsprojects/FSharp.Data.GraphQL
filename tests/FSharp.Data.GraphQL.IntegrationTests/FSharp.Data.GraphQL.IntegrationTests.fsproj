@@ -29,6 +29,7 @@
     <Compile Include="OperationErrorTests.fs" />
     <Compile Include="IntrospectionUpdateTests.fs" />
     <Compile Include="CsrfPreventionTests.fs" />
+    <Compile Include="ClientRedirectTests.fs" />
     <Compile Include="ReservedScalarNameProviderTests.fs" />
     <Compile Include="InputDefaultValuesProviderTests.fs" />
     <Compile Include="LocalProviderTests.fs" />
