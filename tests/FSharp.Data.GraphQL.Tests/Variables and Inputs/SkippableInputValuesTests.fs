@@ -34,12 +34,23 @@ let PatchType =
         ]
     )
 
+/// The fields whose value can be missing and can be <c>null</c> as well: the type of such a value is an option
+type OptionalPatch = { Count : int option Skippable; Rate : float voption Skippable }
+
+let OptionalPatchType =
+    Define.InputObject<OptionalPatch>(
+        "OptionalPatch",
+        [ Define.SkippableInput ("count", Nullable IntType); Define.SkippableInput ("rate", Nullable FloatType) ]
+    )
+
+/// Writes down whether the resolver got a value or <c>Skip</c> for a field
+let private describeField name (value : 'a Skippable) =
+    match value with
+    | Skip -> $"%s{name}=Skip"
+    | Include value -> $"%s{name}=Include %A{value}"
+
 /// Writes down for each field whether the resolver got a value or <c>Skip</c>
 let private describe (patch : Patch) =
-    let describeField name (value : 'a Skippable) =
-        match value with
-        | Skip -> $"%s{name}=Skip"
-        | Include value -> $"%s{name}=Include %A{value}"
     String.Join (
         "; ",
         [|
@@ -51,6 +62,9 @@ let private describe (patch : Patch) =
         |]
     )
 
+let private describeOptional (patch : OptionalPatch) =
+    String.Join ("; ", [| describeField "count" patch.Count; describeField "rate" patch.Rate |])
+
 let private executor : Executor<unit> =
     Schema (
         query =
@@ -58,6 +72,12 @@ let private executor : Executor<unit> =
                 "Query",
                 [
                     Define.Field ("patch", StringType, [ Define.Input ("input", PatchType) ], fun ctx _ -> describe (ctx.Arg<Patch> "input"))
+                    Define.Field (
+                        "optionalPatch",
+                        StringType,
+                        [ Define.Input ("input", OptionalPatchType) ],
+                        fun ctx _ -> describeOptional (ctx.Arg<OptionalPatch> "input")
+                    )
                 ]
             )
     )
@@ -90,7 +110,20 @@ let private DefaultsExpected =
 [<Literal>]
 let private AllSkipped = "name=Skip; count=Skip; enabled=Skip; rate=Skip; id=Skip"
 
-let private assertPatch (expected : string) (query : string) (variables : string) =
+[<Literal>]
+let private OptionalAllSkipped = "count=Skip; rate=Skip"
+
+/// An explicit <c>null</c> is a value of an option, so it is not a missing field
+[<Literal>]
+let private OptionalAllNull = "count=Include None; rate=Include ValueNone"
+
+[<Literal>]
+let private OptionalSomeValues = "count=Include Some 5; rate=Include ValueSome 1.5"
+
+[<Literal>]
+let private OptionalDefaults = "count=Include Some 0; rate=Include ValueSome 0.0"
+
+let private assertField (field : string) (expected : string) (query : string) (variables : string) =
     let variables =
         JsonDocument.Parse(variables).RootElement.Deserialize<ImmutableDictionary<string, JsonElement>>(serializerOptions)
     let result =
@@ -99,7 +132,11 @@ let private assertPatch (expected : string) (query : string) (variables : string
     ensureDirect result
     <| fun data errors ->
         empty errors
-        Assert.Equal (expected, data["patch"] |> unbox<string>)
+        Assert.Equal (expected, data[field] |> unbox<string>)
+
+let private assertPatch = assertField "patch"
+
+let private assertOptionalPatch = assertField "optionalPatch"
 
 [<Theory>]
 [<InlineData(SomeValuesLiteral, SomeValuesExpected)>]
@@ -124,4 +161,41 @@ let ``Skippable fields of an input object literal tell a default value of a vari
     assertPatch
         expected
         "query ($name: String, $count: Int, $enabled: Boolean, $rate: Float, $id: Guid) { patch(input: { name: $name, count: $count, enabled: $enabled, rate: $rate, id: $id }) }"
+        json
+
+[<Theory>]
+[<InlineData("{ count: 5, rate: 1.5 }", OptionalSomeValues)>]
+[<InlineData("{ count: 0, rate: 0.0 }", OptionalDefaults)>]
+[<InlineData("{ }", OptionalAllSkipped)>]
+[<InlineData("{ count: null, rate: null }", OptionalAllNull)>]
+let ``Skippable fields of an option type in an input object literal give Skip for a missing field and an option for a null`` (
+    literal : string,
+    expected : string
+) =
+    assertOptionalPatch expected $"{{ optionalPatch(input: %s{literal}) }}" "{}"
+
+[<Theory>]
+[<InlineData("""{ "count": 5, "rate": 1.5 }""", OptionalSomeValues)>]
+[<InlineData("""{ "count": 0, "rate": 0.0 }""", OptionalDefaults)>]
+[<InlineData("{ }", OptionalAllSkipped)>]
+[<InlineData("""{ "count": null, "rate": null }""", OptionalAllNull)>]
+let ``Skippable fields of an option type in an input object variable give Skip for a missing field and an option for a null`` (
+    json : string,
+    expected : string
+) =
+    assertOptionalPatch
+        expected
+        "query ($patch: OptionalPatch!) { optionalPatch(input: $patch) }"
+        $"""{{ "patch": %s{json} }}"""
+
+[<Theory>]
+[<InlineData("""{ "count": 5, "rate": 1.5 }""", OptionalSomeValues)>]
+[<InlineData("""{ "count": null, "rate": null }""", OptionalAllNull)>]
+let ``Skippable fields of an option type in an input object literal give an option for the variables that they use`` (
+    json : string,
+    expected : string
+) =
+    assertOptionalPatch
+        expected
+        "query ($count: Int, $rate: Float) { optionalPatch(input: { count: $count, rate: $rate }) }"
         json
