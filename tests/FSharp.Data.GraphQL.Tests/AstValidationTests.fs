@@ -8,6 +8,7 @@ open FSharp.Data.GraphQL.Validation
 open FSharp.Data.GraphQL.Validation.Ast
 open FSharp.Data.GraphQL.Validation.ValidationResult
 open FSharp.Data.GraphQL.Types
+open ErrorHelpers
 
 module internal GQLProblemDetails =
 
@@ -1116,6 +1117,44 @@ let ``Validation should grant that each input below the root has a valid value``
     let shouldPass = getContext query |> Validation.Ast.validateInputValues
     shouldPass |> equals Success
 
+[<Fact>]
+let ``Validation should grant that default values of variables are constants`` () =
+    let ownVariable = "query q($flag: Boolean = $flag) { arguments { booleanArgField(booleanArg: $flag) } }"
+    let eachOther =
+        "query q($a: Boolean = $b, $b: Boolean = $a) { arguments { first: booleanArgField(booleanArg: $a) second: booleanArgField(booleanArg: $b) } }"
+    let insideList = "query ($flags: [Boolean] = [ true, $flags ]) { arguments { booleanListArgField(booleanListArg: $flags) } }"
+    let insideObject = "query q($search: ComplexInput = { name: $search }) { findDog(complex: $search) { name } }"
+    let expectedFailureResult =
+        ValidationError [
+            GQLProblemDetails.CreateValidation
+                "A variable '$flag' in operation 'q' has a default value that refers to a variable. A default value must be a constant."
+            GQLProblemDetails.CreateValidation
+                "A variable '$a' in operation 'q' has a default value that refers to a variable. A default value must be a constant."
+            GQLProblemDetails.CreateValidation
+                "A variable '$b' in operation 'q' has a default value that refers to a variable. A default value must be a constant."
+            GQLProblemDetails.CreateValidation
+                "A variable '$flags' has a default value that refers to a variable. A default value must be a constant."
+            GQLProblemDetails.CreateValidation
+                "A variable '$search' in operation 'q' has a default value that refers to a variable. A default value must be a constant."
+        ]
+    let queries = [| ownVariable; eachOther; insideList; insideObject |]
+    queries
+    |> ValidationResult.collect (getContext >> Validation.Ast.validateVariableDefaultsAreConstant)
+    |> equals expectedFailureResult
+    // The rule reports such a default once, and checking the values of arguments ends without following it
+    queries
+    |> ValidationResult.collect (getContext >> Validation.Ast.validateInputValues)
+    |> equals Success
+
+    let constants =
+        """query q($flag: Boolean = true, $flags: [Boolean] = [ true, null ], $search: ComplexInput = { name: "Fido" }) {
+  arguments { booleanArgField(booleanArg: $flag) booleanListArgField(booleanListArg: $flags) }
+  findDog(complex: $search) { name }
+}"""
+    getContext constants
+    |> Validation.Ast.validateVariableDefaultsAreConstant
+    |> equals Success
+
 /// A scalar that keeps its default of accepting literals of any kind
 let private AnyLiteralScalar =
     Define.Scalar<string> (name = "AnyLiteral", coerceInput = (fun input -> Ok (string input) : Result<string, string>), coerceOutput = (string >> Some))
@@ -1261,6 +1300,41 @@ let ``Validation by the introspection should accept any literal of a type whose 
 let ``Validation by the introspection should reject the literals that the specified scalars do not accept`` (argument : string, argumentName : string) =
     validateLiteral literalsClientInfo argument
     |> equals (literalError argumentName)
+
+[<Fact>]
+let ``Executors that share a validation cache should not take the results of schemas with other accepted literals`` () =
+    let schemaWith acceptedLiterals =
+        let decimalType =
+            Define.Scalar<decimal> (
+                name = "Decimal",
+                coerceInput = (fun _ -> Ok 0m : Result<decimal, string>),
+                coerceOutput = (unbox<decimal> >> Some),
+                acceptedLiterals = acceptedLiterals
+            )
+        Schema (
+            Define.Object<unit> (
+                "Query",
+                [ Define.Field ("count", Nullable IntType, "", [ Define.Input ("price", decimalType) ], fun _ _ -> None) ]
+            )
+        )
+    let numberSchema = schemaWith (InputLiteralKinds.Int ||| InputLiteralKinds.Float)
+    let stringSchema = schemaWith InputLiteralKinds.String
+    let cache : IValidationResultCache = upcast MemoryValidationResultCache ()
+    let numberExecutor = Executor (numberSchema, [], ValueSome cache)
+    let stringExecutor = Executor (stringSchema, [], ValueSome cache)
+    let query = "{ count(price: \"1.5\") }"
+    let expectedError =
+        (GQLProblemDetails.CreateValidationFor [ "count" ])
+            "Argument field or value named 'price' can not be coerced. It does not match a valid literal representation for the type."
+
+    // The introspection of both schemas is the same, so it can not tell them apart
+    (stringSchema :> ISchema).Introspected
+    |> equals (numberSchema :> ISchema).Introspected
+
+    ensureRequestError (sync <| numberExecutor.AsyncExecute (query, getMockInputContext))
+    <| fun errors -> errors |> equals [ expectedError ]
+    ensureDirect (sync <| stringExecutor.AsyncExecute (query, getMockInputContext))
+    <| fun _ errors -> empty errors
 
 [<Fact>]
 let ``Validation by the introspection should require only the non-null input fields without a default value`` () =

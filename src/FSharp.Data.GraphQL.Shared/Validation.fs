@@ -1098,26 +1098,19 @@ module Ast =
 
     let internal validateFragmentSpreadIsPossible (ctx : ValidationContext) = onAllSelections ctx checkFragmentSpreadIsPossibleInSelection
 
-    /// The kind of a literal. Null and a variable have none: neither is a literal that a scalar can declare.
-    let private getLiteralKind (value : InputValue) =
-        match value with
-        | IntValue _ -> InputLiteralKinds.Int
-        | FloatValue _ -> InputLiteralKinds.Float
-        | StringValue _ -> InputLiteralKinds.String
-        | BooleanValue _ -> InputLiteralKinds.Boolean
-        | EnumValue _ -> InputLiteralKinds.Enum
-        | ListValue _ -> InputLiteralKinds.List
-        | ObjectValue _ -> InputLiteralKinds.Object
-        | NullValue
-        | VariableName _ -> InputLiteralKinds.None
-
     let private checkInputValue (schemaInfo : SchemaInfo) (variables : VariableDefinition list voption) (selection : SelectionInfo) =
-        let rec checkIsCoercible (tref : IntrospectionTypeRef) (argName : string) (value : InputValue) =
-            let canNotCoerce =
-                AstError.AsResult (
-                    $"Argument field or value named '%s{argName}' can not be coerced. It does not match a valid literal representation for the type.",
-                    selection.Path
-                )
+        let canNotCoerce (argName : string) =
+            AstError.AsResult (
+                $"Argument field or value named '%s{argName}' can not be coerced. It does not match a valid literal representation for the type.",
+                selection.Path
+            )
+
+        let rec checkIsCoercible
+            (checkVariable : string -> string -> ValidationResult<GQLProblemDetails>)
+            (tref : IntrospectionTypeRef)
+            (argName : string)
+            (value : InputValue)
+            =
             match value with
             | NullValue when tref.Kind = TypeKind.NON_NULL ->
                 AstError.AsResult (
@@ -1125,37 +1118,30 @@ module Ast =
                     selection.Path
                 )
             | NullValue -> Success
-            | _ when tref.Kind = TypeKind.NON_NULL -> checkIsCoercible tref.OfType.Value argName value
-            | VariableName varName ->
-                let variableDefinition =
-                    variables
-                    |> ValueOption.defaultValue []
-                    |> List.vtryPick (fun v ->
-                        if v.VariableName = varName then
-                            ValueSome (v, schemaInfo.TryGetInputType (v.Type))
-                        else
-                            ValueNone)
-                match variableDefinition with
-                | ValueSome (vdef, Some vtype) when vdef.DefaultValue.IsSome -> checkIsCoercible vtype argName vdef.DefaultValue.Value
-                | ValueSome (vdef, None) when vdef.DefaultValue.IsSome -> canNotCoerce
-                | _ -> Success
+            | _ when tref.Kind = TypeKind.NON_NULL -> checkIsCoercible checkVariable tref.OfType.Value argName value
+            | VariableName varName -> checkVariable argName varName
             | ListValue values when tref.Kind = TypeKind.LIST ->
                 values
-                |> ValidationResult.collect (checkIsCoercible tref.OfType.Value argName)
+                |> ValidationResult.collect (checkIsCoercible checkVariable tref.OfType.Value argName)
             // A single value stands for a list of one item: 1 is [1] for [Int] and [[1]] for [[Int]],
             // see https://spec.graphql.org/October2021/#sec-List.Input-Coercion
-            | _ when tref.Kind = TypeKind.LIST -> checkIsCoercible tref.OfType.Value argName value
+            | _ when tref.Kind = TypeKind.LIST -> checkIsCoercible checkVariable tref.OfType.Value argName value
             | _ ->
                 match schemaInfo.TryGetAcceptedLiterals tref with
-                | ValueSome acceptedLiterals when acceptedLiterals.HasFlag (getLiteralKind value) -> Success
-                | ValueSome _ -> canNotCoerce
+                | ValueSome acceptedLiterals when acceptedLiterals.HasFlag value.LiteralKind -> Success
+                | ValueSome _ -> canNotCoerce argName
                 | ValueNone ->
                     match value with
                     | EnumValue _ when tref.Kind = TypeKind.ENUM -> Success
-                    | ObjectValue props when tref.Kind = TypeKind.INPUT_OBJECT -> checkInputObject tref argName props
-                    | _ -> canNotCoerce
+                    | ObjectValue props when tref.Kind = TypeKind.INPUT_OBJECT -> checkInputObject checkVariable tref argName props
+                    | _ -> canNotCoerce argName
 
-        and checkInputObject (tref : IntrospectionTypeRef) (argName : string) (props : Map<string, InputValue>) =
+        and checkInputObject
+            (checkVariable : string -> string -> ValidationResult<GQLProblemDetails>)
+            (tref : IntrospectionTypeRef)
+            (argName : string)
+            (props : Map<string, InputValue>)
+            =
             let inputFields =
                 schemaInfo.TryGetTypeByRef tref
                 |> ValueOption.bind _.InputFields
@@ -1176,13 +1162,16 @@ module Ast =
                         Success
                 )
             let canCoerceProps =
+                // Looked up by name for each field of the literal, so that an object with all the fields of a large type is not
+                // compared with the square of their number
+                let fieldTypes =
+                    inputFields
+                    |> Seq.map (fun inputField -> inputField.Name, inputField.Type)
+                    |> Map.ofSeq
                 props
                 |> ValidationResult.collect (fun kvp ->
-                    match
-                        inputFields
-                        |> Array.vtryFind (fun inputField -> inputField.Name = kvp.Key)
-                    with
-                    | ValueSome inputField -> checkIsCoercible inputField.Type kvp.Key kvp.Value
+                    match fieldTypes |> Map.vtryFind kvp.Key with
+                    | ValueSome fieldType -> checkIsCoercible checkVariable fieldType kvp.Key kvp.Value
                     | ValueNone ->
                         AstError.AsResult (
                             $"Can not coerce argument '%s{argName}'. The field '%s{kvp.Key}' is not a valid field in the argument definition.",
@@ -1191,13 +1180,27 @@ module Ast =
                 )
             canCoerceFields @@ canCoerceProps
 
+        // A default value is a constant, so a variable in one is not followed: it would never end for a default that refers to its
+        // own variable. validateVariableDefaultsAreConstant reports it at the definition of the variable
+        let checkVariableDefault (argName : string) (varName : string) =
+            let variableDefinition =
+                variables
+                |> ValueOption.defaultValue []
+                |> List.vtryFind (fun v -> v.VariableName = varName)
+            match variableDefinition with
+            | ValueSome { Type = variableType; DefaultValue = Some defaultValue } ->
+                match schemaInfo.TryGetInputType variableType with
+                | Some typeRef -> checkIsCoercible (fun _ _ -> Success) typeRef argName defaultValue
+                | None -> canNotCoerce argName
+            | _ -> Success
+
         selection.Field.Arguments
         |> ValidationResult.collect (fun arg ->
             let argumentTypeRef =
                 selection.InputValues
                 |> Array.tryPick (fun x -> if x.Name = arg.Name then Some x.Type else None)
             match argumentTypeRef with
-            | Some argumentTypeRef -> checkIsCoercible argumentTypeRef arg.Name arg.Value
+            | Some argumentTypeRef -> checkIsCoercible checkVariableDefault argumentTypeRef arg.Name arg.Value
             | None -> Success)
 
     let internal validateInputValues (ctx : ValidationContext) =
@@ -1462,6 +1465,38 @@ module Ast =
                             $"A variable '$%s{var.VariableName}' has a type is not an input type defined by the schema (%s{var.Type.ToString ()})."
                         )
                     | _ -> Success)
+            | _ -> Success)
+
+    /// Whether the value is a variable or has one among its items or fields, at any depth
+    let rec private refersToVariable (value : InputValue) =
+        match value with
+        | VariableName _ -> true
+        | ListValue items -> items |> List.exists refersToVariable
+        | ObjectValue props -> props |> Map.exists (fun _ item -> refersToVariable item)
+        | _ -> false
+
+    /// Reports a default value of a variable that refers to a variable, as a default value is a constant: it is used when no value
+    /// is passed for the variable, so there are no values of variables to take.
+    let internal validateVariableDefaultsAreConstant (ctx : ValidationContext) =
+        ctx.Document.Definitions
+        |> ValidationResult.collect (function
+            | OperationDefinition def ->
+                def.VariableDefinitions
+                |> ValidationResult.collect (fun var ->
+                    let isConstant =
+                        match var.DefaultValue with
+                        | Some defaultValue -> not (refersToVariable defaultValue)
+                        | None -> true
+                    match def.Name, isConstant with
+                    | _, true -> Success
+                    | ValueSome operationName, false ->
+                        AstError.AsResult (
+                            $"A variable '$%s{var.VariableName}' in operation '%s{operationName}' has a default value that refers to a variable. A default value must be a constant."
+                        )
+                    | ValueNone, false ->
+                        AstError.AsResult (
+                            $"A variable '$%s{var.VariableName}' has a default value that refers to a variable. A default value must be a constant."
+                        ))
             | _ -> Success)
 
     let private checkVariablesDefinedInDirective (variableDefinitions : Set<string>) (path : FieldPath) (directive : Directive) =
@@ -1937,6 +1972,7 @@ module Ast =
         validateDeferStreamDirectiveLabels
         validateVariableUniqueness
         validateVariablesAsInputTypes
+        validateVariableDefaultsAreConstant
         validateVariablesUsesDefined
         validateAllVariablesUsed
         validateVariableUsagesAllowed

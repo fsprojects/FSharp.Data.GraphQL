@@ -80,6 +80,24 @@ type InputLiteralKinds =
     /// A literal of any kind.
     | Any = 127
 
+[<AutoOpen>]
+module internal InputValueExtensions =
+
+    type InputValue with
+
+        /// The kind of the literal. Null and a variable have none: neither is a literal that a scalar can declare.
+        member value.LiteralKind =
+            match value with
+            | IntValue _ -> InputLiteralKinds.Int
+            | FloatValue _ -> InputLiteralKinds.Float
+            | StringValue _ -> InputLiteralKinds.String
+            | BooleanValue _ -> InputLiteralKinds.Boolean
+            | EnumValue _ -> InputLiteralKinds.Enum
+            | ListValue _ -> InputLiteralKinds.List
+            | ObjectValue _ -> InputLiteralKinds.Object
+            | NullValue
+            | VariableName _ -> InputLiteralKinds.None
+
 module Introspection =
 
     /// Type kind. GraphQL type system puts all types into one of eight categories.

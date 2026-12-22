@@ -1,5 +1,6 @@
 namespace FSharp.Data.GraphQL
 
+open System
 open System.Collections.Concurrent
 open System.Collections.Immutable
 open System.Runtime.InteropServices
@@ -99,6 +100,21 @@ type Executor<'Root>(schema: ISchema<'Root>, middlewares : IExecutorMiddleware s
         | Success -> ()
         | ValidationError errors -> raise (GQLMessageException (System.String.Join("\n", errors)))
 
+    // Validation depends on the literals that the types declare, but the introspection does not tell them. Without them in the
+    // key of a validation result, executors that share a cache could take the results of each other's schemas
+    let acceptedLiteralsId =
+        let mutable hashCode = HashCode ()
+        for name, namedDef in schema.TypeMap.ToSeq () do
+            match namedDef with
+            | :? ScalarDef as scalar ->
+                hashCode.Add name
+                hashCode.Add scalar.AcceptedLiterals
+            | :? InputCustomDef as customInput ->
+                hashCode.Add name
+                hashCode.Add customInput.AcceptedLiterals
+            | _ -> ()
+        hashCode.ToHashCode ()
+
     let eval (executionPlan: ExecutionPlan, data: 'Root voption, variables: ImmutableDictionary<string, JsonElement>, getInputContext : InputExecutionContextProvider): Async<GQLExecutionResult> =
         let documentId = executionPlan.DocumentId
         let prepareOutput res =
@@ -159,7 +175,7 @@ type Executor<'Root>(schema: ISchema<'Root>, middlewares : IExecutorMiddleware s
                             ErrorKind.Validation
                         )]
                 do!
-                    let schemaId = schema.Introspected.GetHashCode()
+                    let schemaId = HashCode.Combine (schema.Introspected.GetHashCode(), acceptedLiteralsId)
                     let key = { DocumentId = documentId; SchemaId = schemaId }
                     let producer = fun () -> Validation.Ast.validateDocumentAgainstSchema schema ast
                     validationCache.GetOrAdd producer key

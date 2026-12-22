@@ -24,13 +24,7 @@ let TestType =
               Define.Field ("nnList", StringType, "", [ Define.Input ("input", ListOf (Nullable StringType)) ], stringifyInput)
               Define.Field ("listNN", StringType, "", [ Define.Input ("input", Nullable (ListOf StringType)) ], stringifyInput)
               Define.Field ("nnListNN", StringType, "", [ Define.Input ("input", ListOf StringType) ], stringifyInput)
-              Define.Field (
-                  "listOfLists",
-                  StringType,
-                  "",
-                  [ Define.Input ("input", Nullable (ListOf (Nullable (ListOf (Nullable StringType))))) ],
-                  stringifyInput
-              ) ]
+              Define.Field ("listOfLists", StringType, "", [ Define.Input ("input", Nullable (ListOf (Nullable (ListOf (Nullable StringType))))) ], stringifyInput) ]
     )
 
 let schema = Schema (TestType)
@@ -58,6 +52,28 @@ let ``Execute handles a single value in place of a list as a list of one item`` 
     ensureDirect result <| fun data errors ->
         empty errors
         data |> equals (upcast NameValueLookup.ofList [ field, upcast expected ])
+
+[<Theory>]
+[<InlineData "\"\"">]
+[<InlineData "[\"\"]">]
+let ``Execute keeps the only item of a list when its type coerces the value to null`` (input : string) =
+    let blankAsNullType =
+        Define.Scalar<string> (
+            name = "BlankAsNull",
+            coerceInput = (fun _ -> Ok Unchecked.defaultof<string> : Result<string, string>),
+            coerceOutput = (string >> Some)
+        )
+    let queryType =
+        Define.Object<unit> (
+            name = "Query",
+            fields = [ Define.Field ("list", StringType, "", [ Define.Input ("input", Nullable (ListOf (Nullable blankAsNullType))) ], stringifyInput) ]
+        )
+    let result =
+        sync
+        <| Executor(Schema queryType).AsyncExecute ($"{{ list(input: %s{input}) }}", getMockInputContext)
+    ensureDirect result <| fun data errors ->
+        empty errors
+        data |> equals (upcast NameValueLookup.ofList [ "list", upcast "[null]" ])
 
 [<Fact>]
 let ``Execute handles list inputs and nullability and allows lists to be null`` () =
