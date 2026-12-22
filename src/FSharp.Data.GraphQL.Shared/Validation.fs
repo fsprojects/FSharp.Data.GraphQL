@@ -347,6 +347,44 @@ module Ast =
             def.SelectionSet
             |> ValidationResult.collect traverseSelections)
 
+    let private isQueryType (schemaInfo : SchemaInfo) (itype : IntrospectionType) =
+        schemaInfo.QueryType
+        |> ValueOption.exists (fun queryType -> queryType.Name = itype.Name)
+
+    /// <summary>
+    /// The fields that the query type has without declaring them, so that the introspection does not list them,
+    /// see <see href="https://spec.graphql.org/October2021/#sec-Schema-Introspection"/>.
+    /// </summary>
+    let private tryFindMetaField (schemaInfo : SchemaInfo) (parentType : IntrospectionType) (name : string) =
+        let metaField (fieldType : IntrospectionTypeRef) (args : IntrospectionInputVal[]) : IntrospectionField = {
+            Name = name
+            Description = ValueNone
+            Args = args
+            Type = fieldType
+            IsDeprecated = false
+            DeprecationReason = ValueNone
+        }
+        let tryNamedRef (typeName : string) =
+            schemaInfo.TryGetTypeByName typeName
+            |> ValueOption.ofOption
+            |> ValueOption.map IntrospectionTypeRef.Named
+        match name with
+        | "__schema" when isQueryType schemaInfo parentType ->
+            tryNamedRef "__Schema"
+            |> ValueOption.map (fun schemaType -> metaField (IntrospectionTypeRef.NonNull schemaType) [||])
+        | "__type" when isQueryType schemaInfo parentType -> voption {
+            let! typeType = tryNamedRef "__Type"
+            let! stringType = tryNamedRef "String"
+            let nameArgument = {
+                Name = "name"
+                Description = ValueNone
+                Type = IntrospectionTypeRef.NonNull stringType
+                DefaultValue = ValueNone
+            }
+            return metaField typeType [| nameArgument |]
+          }
+        | _ -> ValueNone
+
     let rec private getFragSelectionSetInfo
         (visitedFragments : string list)
         (fragmentTypeInfo : FragmentTypeInfo)
@@ -383,6 +421,7 @@ module Ast =
                 let introspectionField =
                     ctx.FragmentOrParentType.Fields
                     |> tryFindInArrayOption (fun f -> f.Name = field.Name)
+                    |> ValueOption.orElseWith (fun () -> tryFindMetaField ctx.Schema ctx.FragmentOrParentType field.Name)
                 let inputValues = introspectionField |> ValueOption.map (fun f -> f.Args)
                 let fieldTypeRef = introspectionField |> ValueOption.map (fun f -> f.Type)
                 let fieldPath = box field.AliasOrName :: ctx.Path
@@ -536,7 +575,13 @@ module Ast =
 
     let internal validateSelectionFieldTypes (ctx : ValidationContext) =
         onAllSelections ctx (fun selection ->
-            if metaTypeFields.ContainsKey (selection.Field.Name) then
+            // Every composite type has __typename, only the query type has the other fields of the introspection
+            let isMetaField =
+                match selection.Field.Name with
+                | "__schema"
+                | "__type" -> isQueryType ctx.Schema selection.FragmentOrParentType
+                | name -> metaTypeFields.ContainsKey name
+            if isMetaField then
                 Success
             else
                 let exists =

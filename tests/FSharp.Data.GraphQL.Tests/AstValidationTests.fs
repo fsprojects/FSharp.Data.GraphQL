@@ -1644,3 +1644,40 @@ let ``Validation should grant that defer and stream labels are string literals``
             [ box "human"; box "name" ]
             "Argument 'label' of directive 'defer' must be a string literal, not a variable."
     )
+
+[<Theory>]
+[<InlineData ("{ __schema { nope } }", "__schema/nope", "Field 'nope' is not defined in schema type '__Schema'.")>]
+[<InlineData ("{ __type(name: \"Dog\") { nope } }", "__type/nope", "Field 'nope' is not defined in schema type '__Type'.")>]
+[<InlineData ("{ __schema { queryType { name(nope: 1) } } }",
+              "__schema/queryType/name",
+              "Field 'name' of type '__Type' does not have an input named 'nope' in its definition.")>]
+[<InlineData ("{ __schema }",
+              "__schema",
+              "Field '__schema' of 'Root' type is of type kind OBJECT, and therefore should have inner fields in its selection.")>]
+[<InlineData ("{ __type { name } }",
+              "__type",
+              "Argument 'name' of field '__type' of type 'Root' is required and does not have a default value.")>]
+[<InlineData ("{ __type(name: 1) { name } }",
+              "__type",
+              "Argument field or value named 'name' can not be coerced. It does not match a valid literal representation for the type.")>]
+[<InlineData ("query Q($v: String) { __type(name: $v) { name } }",
+              "Q/__type",
+              "A variable '$v' can not be used in its reference. The type of the variable definition is not compatible with the type of its reference.")>]
+// Only the query type has these fields
+[<InlineData ("{ human { __schema { types { name } } } }", "human/__schema", "Field '__schema' is not defined in schema type 'Human'.")>]
+[<InlineData ("{ human { __type(name: \"Dog\") { name } } }", "human/__type", "Field '__type' is not defined in schema type 'Human'.")>]
+let ``Validation should check the introspection fields and what is selected below them`` (query : string, path : string, message : string) =
+    validateWholeDocument query
+    |> equals (
+        ValidationError [ (GQLProblemDetails.CreateValidationFor [ for segment in path.Split '/' -> box segment ]) message ]
+    )
+
+[<Theory>]
+[<InlineData "{ __schema { queryType { fields(includeDeprecated: true) { name args { type { ofType { name } } } } } } }">]
+[<InlineData "query Q($v: String!) { __type(name: $v) { name } }">]
+[<InlineData "{ __typename __type(name: \"Dog\") { __typename name } human { __typename } }">]
+[<InlineData "{ ... on Root { __schema { types { name } } } }">]
+[<InlineData "{ ...F } fragment F on Root { __type(name: \"Dog\") { name } }">]
+[<InlineData (FSharp.Data.GraphQL.IntrospectionQuery.Definition)>]
+let ``Validation should accept the introspection queries`` (query : string) =
+    validateWholeDocument query |> equals Success

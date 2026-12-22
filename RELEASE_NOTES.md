@@ -333,3 +333,4 @@
 * Changed the checks for options, value options, skippable values and F# lists in input coercion, execution and the `ObjectListFilter` middleware to compare types instead of the culture-sensitive prefixes of their full names: a check takes about a nanosecond instead of hundreds
 * Fixed `Helpers.unwrap` and `Helpers.objectOptionCast` throwing `NullReferenceException` for an array of options, which they took for an option
 * Removed the internal `Observable.withCompletionMarker`
+* **Breaking Change** Validation now checks `__schema`, `__type` and everything selected below them as it checks other fields, and rejects the two outside the query type. An unknown field there, such as in `{ __schema { nope } }`, used to pass validation and fail in query planning, which terminates the process in a debug build of the library, and an unknown argument there was ignored
