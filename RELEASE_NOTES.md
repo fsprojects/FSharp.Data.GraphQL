@@ -341,3 +341,4 @@
 * Fixed a single value for a list, such as `tags: "a"` for `[String]`, which the input coercion of lists takes for a list of one item: validation rejected it, execution failed to put it into a list of nullable items, and the whole list became `null` if the item type coerced the value to `null`
 * Fixed validation never ending for a variable whose default value refers to the variable itself, such as `query q($flag: Boolean = $flag)`. A default value that refers to a variable is now rejected
 * Fixed validation rejecting an input object literal without a non-null field that has a default value when the schema is known by its introspection, as in the client provider
+* **Breaking Change** Validation now rejects a variable that the operation does not define when it is inside a list or an input object literal, such as `filter: { name: $undefined }`. It was checked only as the whole value of an argument

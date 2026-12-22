@@ -1608,6 +1608,39 @@ let ``Validation should grant that all referenced variables are defined variable
         |> Validation.Ast.validateVariablesUsesDefined
     shouldPass |> equals Success
 
+[<Theory>]
+[<InlineData ("{ booleanList(booleanListArg: [true, $missing]) }", "booleanListArg", "booleanList")>]
+[<InlineData ("{ findDog(complex: { name: $missing }) { name } }", "complex", "findDog")>]
+[<InlineData ("{ findDog(complex: { owner: [[{ name: $missing }]] }) { name } }", "complex", "findDog")>]
+let ``Validation should grant that the variables inside lists and input objects are defined variables``
+    (query : string, argumentName : string, fieldName : string)
+    =
+    getContext query
+    |> Validation.Ast.validateVariablesUsesDefined
+    |> equals (
+        ValidationError [
+            GQLProblemDetails.CreateValidation
+                $"A variable '$missing' is referenced in argument '%s{argumentName}' of field with alias or name '%s{fieldName}', but that variable is not defined in the operation."
+        ]
+    )
+
+[<Fact>]
+let ``Validation should grant that the variables inside the arguments of directives are defined variables`` () =
+    getContext "query Q { dog @include(if: [$missing]) { name } }"
+    |> Validation.Ast.validateVariablesUsesDefined
+    |> equals (
+        ValidationError [
+            (GQLProblemDetails.CreateValidationFor [ "Q"; "dog" ])
+                "A variable 'missing' is referenced in an argument 'if' of directive 'include' of field with alias or name 'dog', but that variable is not defined in the operation."
+        ]
+    )
+
+[<Fact>]
+let ``Validation should accept the defined variables inside lists and input objects`` () =
+    getContext "query Q($flag: Boolean, $name: String) { booleanList(booleanListArg: [$flag]) findDog(complex: { name: $name }) { name } }"
+    |> Validation.Ast.validateVariablesUsesDefined
+    |> equals Success
+
 [<Fact>]
 let ``Validation should grant that all defined variables are used in the operation they were defined`` () =
     let query1 =

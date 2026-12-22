@@ -1499,19 +1499,41 @@ module Ast =
                         ))
             | _ -> Success)
 
+    /// <summary>
+    /// Looks for the variables that a value refers to, those that are items of its lists and fields of its input objects at any
+    /// depth as well, and gives the error that <paramref name="reportUndefined"/> creates for each one that the operation does not
+    /// define.
+    /// </summary>
+    let rec private checkVariablesDefinedInValue
+        (variableDefinitions : Set<string>)
+        (reportUndefined : string -> ValidationResult<'Err>)
+        (value : InputValue)
+        =
+        match value with
+        | VariableName varName ->
+            if variableDefinitions |> Set.contains varName then
+                Success
+            else
+                reportUndefined varName
+        | ListValue items ->
+            items
+            |> ValidationResult.collect (checkVariablesDefinedInValue variableDefinitions reportUndefined)
+        | ObjectValue fields ->
+            fields.Values
+            |> ValidationResult.collect (checkVariablesDefinedInValue variableDefinitions reportUndefined)
+        | _ -> Success
+
     let private checkVariablesDefinedInDirective (variableDefinitions : Set<string>) (path : FieldPath) (directive : Directive) =
         directive.Arguments
         |> ValidationResult.collect (fun arg ->
-            match arg.Value with
-            | VariableName varName ->
-                if variableDefinitions |> Set.contains varName then
-                    Success
-                else
-                    AstError.AsResult (
-                        $"A variable '%s{varName}' is referenced in an argument '%s{arg.Name}' of directive '%s{directive.Name}' of field with alias or name '%O{path.Head}', but that variable is not defined in the operation.",
-                        path
-                    )
-            | _ -> Success)
+            arg.Value
+            |> checkVariablesDefinedInValue variableDefinitions (fun varName ->
+                AstError.AsResult (
+                    $"A variable '%s{varName}' is referenced in an argument '%s{arg.Name}' of directive '%s{directive.Name}' of field with alias or name '%O{path.Head}', but that variable is not defined in the operation.",
+                    path
+                )
+            )
+        )
 
     let rec private checkVariablesDefinedInSelection
         (fragmentDefinitions : FragmentDefinition list)
@@ -1524,15 +1546,13 @@ module Ast =
             let variablesValid =
                 field.Arguments
                 |> ValidationResult.collect (fun arg ->
-                    match arg.Value with
-                    | VariableName varName ->
-                        if variableDefinitions |> Set.contains varName then
-                            Success
-                        else
-                            AstError.AsResult (
-                                $"A variable '$%s{varName}' is referenced in argument '%s{arg.Name}' of field with alias or name '%s{field.AliasOrName}', but that variable is not defined in the operation."
-                            )
-                    | _ -> Success)
+                    arg.Value
+                    |> checkVariablesDefinedInValue variableDefinitions (fun varName ->
+                        AstError.AsResult (
+                            $"A variable '$%s{varName}' is referenced in argument '%s{arg.Name}' of field with alias or name '%s{field.AliasOrName}', but that variable is not defined in the operation."
+                        )
+                    )
+                )
             variablesValid
             @@ (field.SelectionSet
                 |> ValidationResult.collect (checkVariablesDefinedInSelection fragmentDefinitions variableDefinitions path))
