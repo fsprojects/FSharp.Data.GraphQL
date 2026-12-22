@@ -1179,6 +1179,8 @@ let private literalsSchema : ISchema =
                     Nullable StringType,
                     [
                         Define.Input ("any", Nullable AnyLiteralScalar)
+                        Define.Input ("command", Nullable Command)
+                        Define.Input ("commands", Nullable (ListOf Command))
                         Define.Input ("decimal", Nullable DecimalScalar)
                         Define.Input ("decimals", Nullable (ListOf DecimalScalar))
                         Define.Input ("file", Nullable FileType)
@@ -1244,6 +1246,39 @@ let ``Validation should reject a single null item of a list of non-null items`` 
         ValidationError [
             (GQLProblemDetails.CreateValidationFor [ "nested"; "field" ])
                 "Argument 'decimals' value can not be coerced. It's type is non-nullable but the argument has a null value."
+        ]
+    )
+
+[<Theory>]
+[<InlineData ("command: NOPE", "command")>]
+[<InlineData ("command: sit", "command")>]
+// A member of the .NET enum that the enum type does not have
+[<InlineData ("command: CLEAN_UP_HOUSE", "command")>]
+[<InlineData ("commands: [SIT, NOPE]", "commands")>]
+[<InlineData ("commands: Sit", "commands")>]
+let ``Validation should reject a literal that is not a value of the enum type`` (argument : string, argumentName : string) =
+    validateLiteral literalsServerInfo argument
+    |> equals (literalError argumentName)
+    validateLiteral literalsClientInfo argument
+    |> equals (literalError argumentName)
+
+[<Theory>]
+[<InlineData "command: SIT">]
+[<InlineData "command: null">]
+[<InlineData "commands: [SIT, HEEL]">]
+[<InlineData "commands: JUMP">]
+let ``Validation should accept a value of the enum type`` (argument : string) =
+    validateLiteral literalsServerInfo argument |> equals Success
+    validateLiteral literalsClientInfo argument |> equals Success
+
+[<Fact>]
+let ``Validation should reject a default value of a variable that is not a value of its enum type`` () =
+    getContext """query Q($command: Command = NOPE) { findDog(complex: { name: "Fido" }) { doesKnowCommand(dogCommand: $command) } }"""
+    |> validateInputValues
+    |> equals (
+        ValidationError [
+            (GQLProblemDetails.CreateValidationFor [ "Q"; "findDog"; "doesKnowCommand" ])
+                "Argument field or value named 'dogCommand' can not be coerced. It does not match a valid literal representation for the type."
         ]
     )
 
@@ -1640,6 +1675,24 @@ let ``Validation should accept the defined variables inside lists and input obje
     getContext "query Q($flag: Boolean, $name: String) { booleanList(booleanListArg: [$flag]) findDog(complex: { name: $name }) { name } }"
     |> Validation.Ast.validateVariablesUsesDefined
     |> equals Success
+
+// An inline fragment at the root of an anonymous operation has no field before it and no name of the operation either
+[<Theory>]
+[<InlineData ("{ ... @include(if: $missing) { dog { name } } }", "")>]
+[<InlineData ("{ ... @include(if: [$missing]) { dog { name } } }", "")>]
+[<InlineData ("query Q { ... @include(if: { x: $missing }) { dog { name } } }", "Q")>]
+let ``Validation should grant that the variables of a directive of an inline fragment are defined variables``
+    (query : string, operationName : string)
+    =
+    let path : obj list = [ if operationName <> "" then box operationName ]
+    getContext query
+    |> Validation.Ast.validateVariablesUsesDefined
+    |> equals (
+        ValidationError [
+            (GQLProblemDetails.CreateValidationFor path)
+                "A variable 'missing' is referenced in an argument 'if' of directive 'include' of an inline fragment, but that variable is not defined in the operation."
+        ]
+    )
 
 [<Fact>]
 let ``Validation should grant that all defined variables are used in the operation they were defined`` () =

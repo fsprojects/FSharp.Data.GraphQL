@@ -1132,7 +1132,15 @@ module Ast =
                 | ValueSome _ -> canNotCoerce argName
                 | ValueNone ->
                     match value with
-                    | EnumValue _ when tref.Kind = TypeKind.ENUM -> Success
+                    | EnumValue name when tref.Kind = TypeKind.ENUM ->
+                        // Names are case-sensitive, so a value is written exactly as the enum type has it
+                        let isValueOfType =
+                            schemaInfo.TryGetTypeByRef tref
+                            |> ValueOption.bind _.EnumValues
+                            |> ValueOption.exists (
+                                Array.exists (fun value -> System.String.Equals (value.Name, name, System.StringComparison.Ordinal))
+                            )
+                        if isValueOfType then Success else canNotCoerce argName
                     | ObjectValue props when tref.Kind = TypeKind.INPUT_OBJECT -> checkInputObject checkVariable tref argName props
                     | _ -> canNotCoerce argName
 
@@ -1523,13 +1531,29 @@ module Ast =
             |> ValidationResult.collect (checkVariablesDefinedInValue variableDefinitions reportUndefined)
         | _ -> Success
 
-    let private checkVariablesDefinedInDirective (variableDefinitions : Set<string>) (path : FieldPath) (directive : Directive) =
+    /// What a directive is on, which the error of a variable that the directive refers to names
+    [<Struct>]
+    type private DirectiveOwner =
+        | OfField of field : string
+        | OfInlineFragment
+
+    let private checkVariablesDefinedInDirective
+        (variableDefinitions : Set<string>)
+        (path : FieldPath)
+        (owner : DirectiveOwner)
+        (directive : Directive)
+        =
         directive.Arguments
         |> ValidationResult.collect (fun arg ->
             arg.Value
             |> checkVariablesDefinedInValue variableDefinitions (fun varName ->
+                // The path cannot name the owner: it is empty for an inline fragment at the root of an anonymous operation
+                let ownerDescription =
+                    match owner with
+                    | OfField field -> $"field with alias or name '%s{field}'"
+                    | OfInlineFragment -> "an inline fragment"
                 AstError.AsResult (
-                    $"A variable '%s{varName}' is referenced in an argument '%s{arg.Name}' of directive '%s{directive.Name}' of field with alias or name '%O{path.Head}', but that variable is not defined in the operation.",
+                    $"A variable '%s{varName}' is referenced in an argument '%s{arg.Name}' of directive '%s{directive.Name}' of %s{ownerDescription}, but that variable is not defined in the operation.",
                     path
                 )
             )
@@ -1557,14 +1581,14 @@ module Ast =
             @@ (field.SelectionSet
                 |> ValidationResult.collect (checkVariablesDefinedInSelection fragmentDefinitions variableDefinitions path))
             @@ (field.Directives
-                |> ValidationResult.collect (checkVariablesDefinedInDirective variableDefinitions path))
+                |> ValidationResult.collect (checkVariablesDefinedInDirective variableDefinitions path (OfField field.AliasOrName)))
         | InlineFragment frag ->
             let variablesValid =
                 frag.SelectionSet
                 |> ValidationResult.collect (checkVariablesDefinedInSelection fragmentDefinitions variableDefinitions path)
             variablesValid
             @@ (frag.Directives
-                |> ValidationResult.collect (checkVariablesDefinedInDirective variableDefinitions path))
+                |> ValidationResult.collect (checkVariablesDefinedInDirective variableDefinitions path OfInlineFragment))
         | _ -> Success // Spreads can't have variable definitions
 
     let internal validateVariablesUsesDefined (ctx : ValidationContext) =
