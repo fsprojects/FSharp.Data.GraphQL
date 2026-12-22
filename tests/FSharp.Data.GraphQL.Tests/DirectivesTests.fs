@@ -5,6 +5,7 @@ module FSharp.Data.GraphQL.Tests.DirectivesTests
 
 open System
 open System.Collections.Immutable
+open System.Text.Json
 open Xunit
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Ast
@@ -186,10 +187,16 @@ let private argumentOfKind (kind : string) =
                 "[{ name: \"x\" }]",
                 ListValue [ filterLiteral ],
                 box [ { Name = "x" } ])
+    | "nested list of input objects" ->
+        struct (Define.Input ("value", ListOf (ListOf (filterType ()))),
+                "Filter",
+                "[[{ name: \"x\" }]]",
+                ListValue [ ListValue [ filterLiteral ] ],
+                box [ [ { Name = "x" } ] ])
     | "enum" ->
         let color = Define.Enum<int> ("Color", [ Define.EnumValue ("RED", 1) ])
         struct (Define.Input ("value", color), "Color", "RED", EnumValue "RED", box 1)
-    | _ ->
+    | "custom scalar" ->
         let code =
             Define.Scalar<string> (
                 "Code",
@@ -199,10 +206,12 @@ let private argumentOfKind (kind : string) =
                 (fun (value : obj) -> Some (string value))
             )
         struct (Define.Input ("value", code), "Code", "\"x\"", StringValue "x", box "x")
+    | other -> failwithf "Unknown kind of argument: %s" other
 
 [<Theory>]
 [<InlineData "input object">]
 [<InlineData "list of input objects">]
+[<InlineData "nested list of input objects">]
 [<InlineData "enum">]
 [<InlineData "custom scalar">]
 let ``Schema has and compiles a type that only an argument of a directive uses`` (kind : string) =
@@ -244,3 +253,25 @@ let ``Schema compiles a type of an argument of a directive that a field or the c
     Assert.Single (typeNames schema, (fun name -> name = "Filter")) |> ignore
     execute schema "{ a @tag(value: { name: \"x\" }), b(filter: { name: \"y\" }) }" [ "a", box "a"; "b", box "y" ]
     Assert.Equal (box { Name = "x" }, coerce argument (ObjectValue (Map.ofList [ "name", StringValue "x" ])))
+
+
+[<Fact>]
+let ``Schema compiles an input object that only nested lists of arguments of fields use`` () =
+    let field =
+        Define.Field (
+            "b",
+            StringType,
+            "",
+            [ Define.Input ("filters", ListOf (ListOf (filterType ()))) ],
+            fun ctx (_ : Data) -> (ctx.Arg<Filter seq list> "filters" |> List.head |> Seq.head).Name
+        )
+    let schema = schemaWithDirective (Define.Input ("value", StringType)) [] [ field ]
+    let executor = Executor (schema)
+    for query, variables in
+        [ "query ($filters: [[Filter!]!]!) { b(filters: $filters) }",
+          ImmutableDictionary<string, JsonElement>.Empty.Add ("filters", JsonDocument.Parse("[[{ \"name\": \"x\" }]]").RootElement)
+          "{ b(filters: [[{ name: \"x\" }]]) }", ImmutableDictionary<string, JsonElement>.Empty ] do
+        let result = sync <| executor.AsyncExecute (parse query, getMockInputContext, data, variables = variables)
+        ensureDirect result <| fun data errors ->
+            empty errors
+            data |> equals (upcast NameValueLookup.ofList [ "b", box "x" ])

@@ -335,6 +335,10 @@ let rec internal compileByType
         | Nullable (InputObject inputObjDef) ->
             let inner = compileByType inputObjectPath inputSource (inputDef, innerDef) getInputContext
             inputObjDef.ExecuteInput <- inner
+        // Items that are lists are compiled when a value is coerced, which is too late for an input object inside them:
+        // the schema compilation expects it to be compiled by then, and so does the coercion of a variable
+        | List _
+        | Nullable (List _) -> compileByType inputObjectPath inputSource (inputDef, innerDef) getInputContext |> ignore
         | _ -> ()
 
         let isArray = inputDef.Type.IsArray
