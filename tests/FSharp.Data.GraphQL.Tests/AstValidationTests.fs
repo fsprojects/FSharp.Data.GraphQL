@@ -1681,3 +1681,33 @@ let ``Validation should check the introspection fields and what is selected belo
 [<InlineData (FSharp.Data.GraphQL.IntrospectionQuery.Definition)>]
 let ``Validation should accept the introspection queries`` (query : string) =
     validateWholeDocument query |> equals Success
+
+
+/// Adds a directive of fields whose argument is called as the one of <c>__type</c> and has another type
+let private validateWithNamedDirective (query : string) =
+    let introspected = schema.Introspected
+    let includeDirective = introspected.Directives |> Array.find (fun directive -> directive.Name = "include")
+    let nameArgument = { includeDirective.Args[0] with Name = "name" }
+    let namedDirective = { includeDirective with Name = "named" ; Args = [| nameArgument |] }
+    Parser.parse query
+    |> Validation.Ast.validateDocument { introspected with Directives = Array.append introspected.Directives [| namedDirective |] }
+
+[<Theory>]
+[<InlineData "query Q($n: Boolean!) { __type(name: \"Dog\") @named(name: $n) { name } }">]
+[<InlineData "query Q($n: Boolean!) { human @named(name: $n) { name } }">]
+[<InlineData "query Q($n: Boolean!) { __typename @named(name: $n) }">]
+let ``Validation should compare a variable of a directive with the argument of the directive`` (query : string) =
+    validateWithNamedDirective query |> equals Success
+
+[<Theory>]
+[<InlineData ("query Q($n: String!) { __type(name: \"Dog\") @named(name: $n) { name } }", "Q/__type")>]
+[<InlineData ("query Q($n: String!) { __type(name: \"Dog\") @include(if: $n) { name } }", "Q/__type")>]
+[<InlineData ("query Q($n: String!) { __typename @include(if: $n) }", "Q/__typename")>]
+let ``Validation should reject a variable that the argument of a directive does not accept`` (query : string, path : string) =
+    validateWithNamedDirective query
+    |> equals (
+        ValidationError [
+            (GQLProblemDetails.CreateValidationFor [ for segment in path.Split '/' -> box segment ])
+                "A variable '$n' can not be used in its reference. The type of the variable definition is not compatible with the type of its reference."
+        ]
+    )

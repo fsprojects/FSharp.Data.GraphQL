@@ -694,6 +694,24 @@ module Ast =
 
     let internal validateLeafFieldSelections (ctx : ValidationContext) = onAllSelections ctx checkLeafFieldSelection
 
+    /// The definition of the directive, when the schema has one. The rule of the defined directives reports the others
+    let private tryFindDirective (schemaInfo : SchemaInfo) (directive : Directive) =
+        schemaInfo.Directives
+        |> Array.vtryFind (fun definition -> definition.Name = directive.Name)
+
+    /// Checks each of the directives that the schema defines, with its definition
+    let private onKnownDirectives
+        (schemaInfo : SchemaInfo)
+        (directives : Directive list)
+        (check : IntrospectionDirective -> Directive -> ValidationResult<GQLProblemDetails>)
+        =
+        directives
+        |> ValidationResult.collect (fun directive ->
+            match tryFindDirective schemaInfo directive with
+            | ValueSome definition -> check definition directive
+            | ValueNone -> Success
+        )
+
     let private checkFieldArgumentNames (schemaInfo : SchemaInfo) (selection : SelectionInfo) =
         let argumentsValid =
             selection.Field.Arguments
@@ -1592,6 +1610,7 @@ module Ast =
             | _ -> Success)
 
     let rec private checkVariableUsageAllowedOnSelection
+        (schemaInfo : SchemaInfo)
         (varNamesAndTypeRefs : Map<string, VariableDefinition * IntrospectionTypeRef>)
         (visitedFragments : string list)
         (selection : SelectionInfo)
@@ -1603,6 +1622,11 @@ module Ast =
                 match selection.FragmentSpreadName with
                 | ValueSome _ -> selection.FragmentSpreadName.Value :: visitedFragments
                 | ValueNone -> visitedFragments
+            let directivesValid =
+                onKnownDirectives schemaInfo selection.Field.Directives (fun directiveDef directive ->
+                    directive.Arguments
+                    |> checkVariableUsageAllowedOnArguments directiveDef.Args varNamesAndTypeRefs selection.Path
+                )
             match selection.FieldType with
             | ValueSome _ ->
                 let argumentsValid =
@@ -1610,14 +1634,10 @@ module Ast =
                     |> checkVariableUsageAllowedOnArguments selection.InputValues varNamesAndTypeRefs selection.Path
                 let selectionValid =
                     selection.SelectionSet
-                    |> ValidationResult.collect (checkVariableUsageAllowedOnSelection varNamesAndTypeRefs visitedFragments)
-                let directivesValid =
-                    selection.Field.Directives
-                    |> ValidationResult.collect (fun directive ->
-                        directive.Arguments
-                        |> checkVariableUsageAllowedOnArguments selection.InputValues varNamesAndTypeRefs selection.Path)
+                    |> ValidationResult.collect (checkVariableUsageAllowedOnSelection schemaInfo varNamesAndTypeRefs visitedFragments)
                 argumentsValid @@ selectionValid @@ directivesValid
-            | ValueNone -> Success
+            // The directives of a field that the schema does not list, such as __typename, take variables as well
+            | ValueNone -> directivesValid
 
     let internal validateVariableUsagesAllowed (ctx : ValidationContext) =
         ctx.OperationDefinitions
@@ -1630,7 +1650,7 @@ module Ast =
                 })
                 |> Map.ofList
             def.SelectionSet
-            |> ValidationResult.collect (checkVariableUsageAllowedOnSelection varNamesAndTypeRefs []))
+            |> ValidationResult.collect (checkVariableUsageAllowedOnSelection ctx.Schema varNamesAndTypeRefs []))
 
     let private isIncrementalDirective (directive : Directive) = directive.Name = "defer" || directive.Name = "stream"
 
