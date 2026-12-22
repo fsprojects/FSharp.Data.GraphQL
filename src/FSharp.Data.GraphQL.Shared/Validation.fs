@@ -788,6 +788,16 @@ module Ast =
 
     let internal validateLeafFieldSelections (ctx : ValidationContext) = onAllSelections ctx checkLeafFieldSelection
 
+    /// How an error names the operation
+    let private describeOperation (operation : OperationDefinition) =
+        match operation.Name with
+        | ValueSome name -> $"operation '%s{name}'"
+        | ValueNone -> "the operation"
+
+    /// The path of the errors about an operation itself, such as those about its directives
+    let private operationPath (operation : OperationDefinition) : FieldPath =
+        operation.Name |> ValueOption.map box |> ValueOption.toList
+
     /// The definition of the directive, when the schema has one. The rule of the defined directives reports the others
     let private tryFindDirective (schemaInfo : SchemaInfo) (directive : Directive) =
         schemaInfo.Directives
@@ -806,6 +816,77 @@ module Ast =
             | ValueNone -> Success
         )
 
+    /// <summary>
+    /// Checks the directives of a definition that are not on fields: those of the operation or of the fragment itself, of its
+    /// inline fragments and of its spreads. The directives of fields are checked along with the selections, which know their types.
+    /// </summary>
+    /// <param name="followSpread">
+    /// Gives the fragment of a spread whose directives are checked along with those of the definition, if they are to be.
+    /// </param>
+    /// <param name="check">Checks the directives of one place, with the path of its errors and the words that name it.</param>
+    /// <param name="definition">The definition to check.</param>
+    let private onDirectivesOutsideFields
+        (followSpread : string -> FragmentDefinition voption)
+        (check : FieldPath -> (unit -> string) -> Directive list -> ValidationResult<GQLProblemDetails>)
+        (definition : Definition)
+        =
+        let rec onSelections (path : FieldPath) (selectionSet : Selection list) =
+            selectionSet
+            |> ValidationResult.collect (function
+                | Field field -> onSelections (box field.AliasOrName :: path) field.SelectionSet
+                | InlineFragment fragment ->
+                    check path (fun () -> "on an inline fragment") fragment.Directives
+                    @@ onSelections path fragment.SelectionSet
+                | FragmentSpread spread ->
+                    let spreadValid = check path (fun () -> $"on fragment spread '%s{spread.Name}'") spread.Directives
+                    match followSpread spread.Name with
+                    | ValueSome fragment -> spreadValid @@ onFragment path fragment
+                    | ValueNone -> spreadValid
+            )
+
+        and onFragment (path : FieldPath) (fragment : FragmentDefinition) =
+            let describeTarget () =
+                match fragment.Name with
+                | ValueSome name -> $"on fragment '%s{name}'"
+                | ValueNone -> "on a fragment"
+            check path describeTarget fragment.Directives
+            @@ onSelections path fragment.SelectionSet
+
+        match definition with
+        | OperationDefinition operation ->
+            let path = operationPath operation
+            check path (fun () -> $"on %s{describeOperation operation}") operation.Directives
+            @@ onSelections path operation.SelectionSet
+        | FragmentDefinition fragment -> onFragment (fragment.Name |> ValueOption.map box |> ValueOption.toList) fragment
+
+    /// Checks the directives that are not on fields, in every definition of the document. Each of them is checked once
+    let private onAllDirectivesOutsideFields
+        (ctx : ValidationContext)
+        (check : FieldPath -> (unit -> string) -> Directive list -> ValidationResult<GQLProblemDetails>)
+        =
+        ctx.Document.Definitions
+        |> ValidationResult.collect (onDirectivesOutsideFields (fun _ -> ValueNone) check)
+
+    /// Checks that the definition of the directive has each of its arguments, where the errors name what the directive is on
+    let private checkDirectiveArgumentNames
+        (path : FieldPath)
+        (describeTarget : unit -> string)
+        (directiveDef : IntrospectionDirective)
+        (directive : Directive)
+        =
+        directive.Arguments
+        |> ValidationResult.collect (fun arg ->
+            match
+                directiveDef.Args
+                |> Array.vtryFind (fun argt -> argt.Name = arg.Name)
+            with
+            | ValueSome _ -> Success
+            | ValueNone ->
+                AstError.AsResult (
+                    $"Directive '%s{directiveDef.Name}' %s{describeTarget ()} does not have an argument named '%s{arg.Name}' in its definition.",
+                    path
+                ))
+
     let private checkFieldArgumentNames (schemaInfo : SchemaInfo) (selection : SelectionInfo) =
         let argumentsValid =
             selection.Field.Arguments
@@ -823,52 +904,67 @@ module Ast =
                         selection.Path
                     ))
         let directivesValid =
-            selection.Field.Directives
-            |> ValidationResult.collect (fun directive ->
-                match
-                    schemaInfo.Directives
-                    |> Array.vtryFind (fun d -> d.Name = directive.Name)
-                with
-                | ValueSome directiveType ->
-                    directive.Arguments
-                    |> ValidationResult.collect (fun arg ->
-                        match
-                            directiveType.Args
-                            |> Array.vtryFind (fun argt -> argt.Name = arg.Name)
-                        with
-                        | ValueSome _ -> Success
-                        | ValueNone ->
-                            AstError.AsResult (
-                                $"Directive '%s{directiveType.Name}' of field '%s{selection.Field.Name}' of type '%s{selection.FragmentOrParentType.Name}' does not have an argument named '%s{arg.Name}' in its definition.",
-                                selection.Path
-                            ))
-                | ValueNone -> Success)
+            onKnownDirectives schemaInfo selection.Field.Directives (fun directiveDef directive ->
+                let describeTarget () = $"of field '%s{selection.Field.Name}' of type '%s{selection.FragmentOrParentType.Name}'"
+                checkDirectiveArgumentNames selection.Path describeTarget directiveDef directive
+            )
         argumentsValid @@ directivesValid
 
-    let internal validateArgumentNames (ctx : ValidationContext) = onAllSelections ctx (checkFieldArgumentNames ctx.Schema)
+    let internal validateArgumentNames (ctx : ValidationContext) =
+        onAllDirectivesOutsideFields ctx (fun path describeTarget directives ->
+            onKnownDirectives ctx.Schema directives (checkDirectiveArgumentNames path describeTarget)
+        )
+        @@ onAllSelections ctx (checkFieldArgumentNames ctx.Schema)
 
-    let rec private validateArgumentUniquenessInSelection (selection : SelectionInfo) =
-        /// Checks that no name is used by two of the arguments, where the error names what takes them
-        let validateArgs (fieldOrDirective : string) (path : FieldPath) (args : Argument list) =
-            args
-            |> List.countBy _.Name
-            |> ValidationResult.collect (fun (name, length) ->
-                if length > 1 then
-                    AstError.AsResult (
-                        $"There are %i{length} arguments with name '%s{name}' defined in %s{fieldOrDirective}. Field arguments must be unique.",
-                        path
-                    )
-                else
-                    Success)
+    /// Checks that no argument is passed twice, where the errors name what takes the arguments
+    let private checkArgumentUniqueness (fieldOrDirective : string) (path : FieldPath) (args : Argument list) =
+        args
+        |> List.countBy _.Name
+        |> ValidationResult.collect (fun (name, length) ->
+            if length > 1 then
+                AstError.AsResult (
+                    $"There are %i{length} arguments with name '%s{name}' defined in %s{fieldOrDirective}. Field arguments must be unique.",
+                    path
+                )
+            else
+                Success)
 
+    let private checkDirectiveArgumentUniqueness (path : FieldPath) (directives : Directive list) =
+        directives
+        |> ValidationResult.collect (fun directive -> checkArgumentUniqueness $"directive '%s{directive.Name}'" path directive.Arguments)
+
+    let private validateArgumentUniquenessInSelection (selection : SelectionInfo) =
         let argsValid =
-            validateArgs $"alias or field '%s{selection.AliasOrName}'" selection.Path selection.Field.Arguments
-        let directiveArgsValid =
-            selection.Field.Directives
-            |> ValidationResult.collect (fun directive -> validateArgs $"directive '%s{directive.Name}'" selection.Path directive.Arguments)
+            checkArgumentUniqueness $"alias or field '%s{selection.AliasOrName}'" selection.Path selection.Field.Arguments
+        let directiveArgsValid = checkDirectiveArgumentUniqueness selection.Path selection.Field.Directives
         argsValid @@ directiveArgsValid
 
-    let internal validateArgumentUniqueness (ctx : ValidationContext) = onAllSelections ctx validateArgumentUniquenessInSelection
+    let internal validateArgumentUniqueness (ctx : ValidationContext) =
+        onAllDirectivesOutsideFields ctx (fun path _ directives -> checkDirectiveArgumentUniqueness path directives)
+        @@ onAllSelections ctx validateArgumentUniquenessInSelection
+
+    /// Checks that the required arguments of the directive are passed, where the errors name what the directive is on
+    let private checkRequiredDirectiveArguments
+        (path : FieldPath)
+        (describeTarget : unit -> string)
+        (directiveDef : IntrospectionDirective)
+        (directive : Directive)
+        =
+        directiveDef.Args
+        |> ValidationResult.collect (fun argDef ->
+            match argDef.Type.Kind with
+            | TypeKind.NON_NULL when argDef.DefaultValue.IsNone ->
+                match
+                    directive.Arguments
+                    |> List.vtryFind (fun arg -> arg.Name = argDef.Name)
+                with
+                | ValueSome arg when arg.Value <> NullValue -> Success
+                | _ ->
+                    AstError.AsResult (
+                        $"Argument '%s{argDef.Name}' of directive '%s{directiveDef.Name}' %s{describeTarget ()} is required and does not have a default value.",
+                        path
+                    )
+            | _ -> Success)
 
     let private checkRequiredArguments (schemaInfo : SchemaInfo) (selection : SelectionInfo) =
         let inputsValid =
@@ -888,33 +984,17 @@ module Ast =
                         )
                 | _ -> Success)
         let directivesValid =
-            selection.Field.Directives
-            |> ValidationResult.collect (fun directive ->
-                match
-                    schemaInfo.Directives
-                    |> Array.vtryFind (fun d -> d.Name = directive.Name)
-                with
-                | ValueSome directiveType ->
-                    directiveType.Args
-                    |> ValidationResult.collect (fun argDef ->
-                        match argDef.Type.Kind with
-                        | TypeKind.NON_NULL when argDef.DefaultValue.IsNone ->
-                            match
-                                directive.Arguments
-                                |> List.vtryFind (fun arg -> arg.Name = argDef.Name)
-                            with
-                            | ValueSome arg when arg.Value <> NullValue -> Success
-                            | _ ->
-                                AstError.AsResult (
-                                    $"Argument '%s{argDef.Name}' of directive '%s{directiveType.Name}' of field '%s{selection.Field.Name}' of type '%s{selection.FragmentOrParentType.Name}' is required and does not have a default value.",
-                                    selection.Path
-                                )
-                        | _ -> Success)
-                | ValueNone -> Success)
+            onKnownDirectives schemaInfo selection.Field.Directives (fun directiveDef directive ->
+                let describeTarget () = $"of field '%s{selection.Field.Name}' of type '%s{selection.FragmentOrParentType.Name}'"
+                checkRequiredDirectiveArguments selection.Path describeTarget directiveDef directive
+            )
         inputsValid @@ directivesValid
 
-    let internal validateRequiredArguments (ctx : ValidationContext) = onAllSelections ctx (checkRequiredArguments ctx.Schema)
-
+    let internal validateRequiredArguments (ctx : ValidationContext) =
+        onAllDirectivesOutsideFields ctx (fun path describeTarget directives ->
+            onKnownDirectives ctx.Schema directives (checkRequiredDirectiveArguments path describeTarget)
+        )
+        @@ onAllSelections ctx (checkRequiredArguments ctx.Schema)
     let internal validateFragmentNameUniqueness (ctx : ValidationContext) =
         let counts = Dictionary<string, int> ()
         ctx.FragmentDefinitions
@@ -1117,41 +1197,38 @@ module Ast =
 
     let internal validateFragmentSpreadIsPossible (ctx : ValidationContext) = onAllSelections ctx checkFragmentSpreadIsPossibleInSelection
 
-    let private checkInputValue (schemaInfo : SchemaInfo) (variables : VariableDefinition list voption) (selection : SelectionInfo) =
-        /// The error of a value that the type of its place does not accept
-        let canNotCoerce (argName : string) =
-            AstError.AsResult (
-                $"Argument field or value named '%s{argName}' can not be coerced. It does not match a valid literal representation for the type.",
-                selection.Path
-            )
+    let private canNotCoerce (path : FieldPath) (argName : string) =
+        AstError.AsResult (
+            $"Argument field or value named '%s{argName}' can not be coerced. It does not match a valid literal representation for the type.",
+            path
+        )
 
-        /// Checks a value against the type of its place, going into the items of lists and the fields of input objects,
-        /// and leaves each variable to the given check
-        let rec checkIsCoercible
-            (checkVariable : string -> string -> ValidationResult<GQLProblemDetails>)
-            (tref : IntrospectionTypeRef)
-            (argName : string)
-            (value : InputValue)
-            =
+    /// Checks that the value can be coerced to the type, leaving each variable that it references to the given check.
+    let private checkIsCoercible
+        (schemaInfo : SchemaInfo)
+        (path : FieldPath)
+        (checkVariable : string -> string -> ValidationResult<GQLProblemDetails>)
+        =
+        let rec check (tref : IntrospectionTypeRef) (argName : string) (value : InputValue) =
             match value with
             | NullValue when tref.Kind = TypeKind.NON_NULL ->
                 AstError.AsResult (
                     $"Argument '%s{argName}' value can not be coerced. It's type is non-nullable but the argument has a null value.",
-                    selection.Path
+                    path
                 )
             | NullValue -> Success
-            | _ when tref.Kind = TypeKind.NON_NULL -> checkIsCoercible checkVariable tref.OfType.Value argName value
+            | _ when tref.Kind = TypeKind.NON_NULL -> check tref.OfType.Value argName value
             | VariableName varName -> checkVariable argName varName
             | ListValue values when tref.Kind = TypeKind.LIST ->
                 values
-                |> ValidationResult.collect (checkIsCoercible checkVariable tref.OfType.Value argName)
+                |> ValidationResult.collect (check tref.OfType.Value argName)
             // A single value stands for a list of one item: 1 is [1] for [Int] and [[1]] for [[Int]],
             // see https://spec.graphql.org/September2025/#sec-List.Input-Coercion
-            | _ when tref.Kind = TypeKind.LIST -> checkIsCoercible checkVariable tref.OfType.Value argName value
+            | _ when tref.Kind = TypeKind.LIST -> check tref.OfType.Value argName value
             | _ ->
                 match schemaInfo.TryGetAcceptedLiterals tref with
                 | ValueSome acceptedLiterals when acceptedLiterals.HasFlag value.LiteralKind -> Success
-                | ValueSome _ -> canNotCoerce argName
+                | ValueSome _ -> canNotCoerce path argName
                 | ValueNone ->
                     match value with
                     | EnumValue name when tref.Kind = TypeKind.ENUM ->
@@ -1162,18 +1239,11 @@ module Ast =
                             |> ValueOption.exists (
                                 Array.exists (fun value -> String.Equals (value.Name, name, StringComparison.Ordinal))
                             )
-                        if isValueOfType then Success else canNotCoerce argName
-                    | ObjectValue props when tref.Kind = TypeKind.INPUT_OBJECT -> checkInputObject checkVariable tref argName props
-                    | _ -> canNotCoerce argName
+                        if isValueOfType then Success else canNotCoerce path argName
+                    | ObjectValue props when tref.Kind = TypeKind.INPUT_OBJECT -> checkInputObject tref argName props
+                    | _ -> canNotCoerce path argName
 
-        /// Checks an object literal against its input object type: the required fields are there, there are no unknown ones,
-        /// and each value can be coerced to the type of its field
-        and checkInputObject
-            (checkVariable : string -> string -> ValidationResult<GQLProblemDetails>)
-            (tref : IntrospectionTypeRef)
-            (argName : string)
-            (props : Map<string, InputValue>)
-            =
+        and checkInputObject (tref : IntrospectionTypeRef) (argName : string) (props : Map<string, InputValue>) =
             let inputFields =
                 schemaInfo.TryGetTypeByRef tref
                 |> ValueOption.bind _.InputFields
@@ -1188,7 +1258,7 @@ module Ast =
                     then
                         AstError.AsResult (
                             $"Can not coerce argument '%s{argName}'. Argument definition '%s{tref.Name.Value}' have a required field '%s{inputField.Name}', but that field does not exist in the literal value for the argument.",
-                            selection.Path
+                            path
                         )
                     else
                         Success
@@ -1202,48 +1272,68 @@ module Ast =
                 props
                 |> ValidationResult.collect (fun (KeyValue (name, value)) ->
                     match fieldTypes.TryGetValue name with
-                    | true, fieldType -> checkIsCoercible checkVariable fieldType name value
+                    | true, fieldType -> check fieldType name value
                     | false, _ ->
                         AstError.AsResult (
                             $"Can not coerce argument '%s{argName}'. The field '%s{name}' is not a valid field in the argument definition.",
-                            selection.Path
+                            path
                         )
                 )
             canCoerceFields @@ canCoerceProps
 
-        /// Checks the default value of the variable against the type of the place that the variable stands at. A default value
-        /// is a constant, so a variable in one is not followed: it would never end for a default that refers to its own
-        /// variable. validateVariableDefaultsAreConstant reports it at the definition of the variable
-        let checkVariableDefault (argName : string) (varName : string) =
-            let variableDefinition =
-                variables
-                |> ValueOption.defaultValue []
-                |> List.vtryFind (fun v -> v.VariableName = varName)
-            match variableDefinition with
-            | ValueSome { Type = variableType; DefaultValue = Some defaultValue } ->
-                match schemaInfo.TryGetInputType variableType with
-                | Some typeRef -> checkIsCoercible (fun _ _ -> Success) typeRef argName defaultValue
-                | None -> canNotCoerce argName
-            | _ -> Success
+        check
 
-        selection.Field.Arguments
+    // A default value is a constant, so a variable in one is not followed: it would never end for a default that refers to its
+    // own variable. validateVariableDefaultsAreConstant reports it at the definition of the variable
+    let private checkVariableDefault
+        (schemaInfo : SchemaInfo)
+        (variables : VariableDefinition list)
+        (path : FieldPath)
+        (argName : string)
+        (varName : string)
+        =
+        match variables |> List.vtryFind (fun v -> v.VariableName = varName) with
+        | ValueSome { Type = variableType; DefaultValue = Some defaultValue } ->
+            match schemaInfo.TryGetInputType variableType with
+            | Some typeRef -> checkIsCoercible schemaInfo path (fun _ _ -> Success) typeRef argName defaultValue
+            | None -> canNotCoerce path argName
+        | _ -> Success
+
+    /// Checks the argument values against the inputs that take them, leaving each variable that they reference to the given check.
+    let private checkArgumentValues
+        (schemaInfo : SchemaInfo)
+        (checkVariable : string -> string -> ValidationResult<GQLProblemDetails>)
+        (path : FieldPath)
+        (inputs : IntrospectionInputVal[])
+        (arguments : Argument list)
+        =
+        let checkValue = checkIsCoercible schemaInfo path checkVariable
+        arguments
         |> ValidationResult.collect (fun arg ->
-            let argumentTypeRef =
-                selection.InputValues
-                |> Array.tryPick (fun x -> if x.Name = arg.Name then Some x.Type else None)
-            match argumentTypeRef with
-            | Some argumentTypeRef -> checkIsCoercible checkVariableDefault argumentTypeRef arg.Name arg.Value
-            | None -> Success)
+            match inputs |> Array.vtryFind (fun x -> x.Name = arg.Name) with
+            | ValueSome input -> checkValue input.Type arg.Name arg.Value
+            | ValueNone -> Success
+        )
 
     let internal validateInputValues (ctx : ValidationContext) =
         ctx.Definitions
         |> ValidationResult.collect (fun def ->
-            let struct (vars, selectionSet) =
+            let struct (variables, selectionSet) =
                 match def with
-                | OperationDefinitionInfo odef -> struct (ValueSome odef.Definition.VariableDefinitions, odef.SelectionSet)
-                | FragmentDefinitionInfo fdef -> struct (ValueNone, fdef.SelectionSet)
-            selectionSet
-            |> onSelectionsAndBelow (checkInputValue ctx.Schema vars)
+                | OperationDefinitionInfo odef -> struct (odef.Definition.VariableDefinitions, odef.SelectionSet)
+                | FragmentDefinitionInfo fdef -> struct ([], fdef.SelectionSet)
+            let check (path : FieldPath) (inputs : IntrospectionInputVal[]) (arguments : Argument list) =
+                checkArgumentValues ctx.Schema (checkVariableDefault ctx.Schema variables path) path inputs arguments
+            let checkDirectives (path : FieldPath) (directives : Directive list) =
+                onKnownDirectives ctx.Schema directives (fun directiveDef directive -> check path directiveDef.Args directive.Arguments)
+            let checkSelection (selection : SelectionInfo) =
+                let argumentsValid = check selection.Path selection.InputValues selection.Field.Arguments
+                argumentsValid @@ checkDirectives selection.Path selection.Field.Directives
+            let directivesValid =
+                def.Definition
+                |> onDirectivesOutsideFields (fun _ -> ValueNone) (fun path _ directives -> checkDirectives path directives)
+            directivesValid
+            @@ (selectionSet |> onSelectionsAndBelow checkSelection)
         )
 
     let rec private getDistinctDirectiveNamesInSelection (path : FieldPath) (selection : Selection) : (FieldPath * Set<string>) list =
@@ -1818,6 +1908,10 @@ module Ast =
             | ValueNone -> directivesValid
 
     let internal validateVariableUsagesAllowed (ctx : ValidationContext) =
+        let fragments =
+            getFragmentDefinitions ctx.Document
+            |> Seq.map (fun fragment -> fragment.Name.Value, fragment)
+            |> Map.ofSeq
         ctx.OperationDefinitions
         |> ValidationResult.collect (fun def ->
             let varNamesAndTypeRefs =
@@ -1827,10 +1921,29 @@ module Ast =
                     return varDef.VariableName, (varDef, t)
                 })
                 |> Map.ofList
-            def.SelectionSet
-            |> ValidationResult.collect (checkVariableUsageAllowedOnSelection ctx.Schema varNamesAndTypeRefs [])
+            // Without variables there is nothing to report
+            if varNamesAndTypeRefs.IsEmpty then
+                Success
+            else
+                // The variables are those of the operation, so the fragments that it reaches are followed, each of them once
+                let followed = HashSet<string> (System.StringComparer.Ordinal)
+                let followSpread (name : string) =
+                    if followed.Add name then
+                        fragments |> Map.vtryFind name
+                    else
+                        ValueNone
+                let directivesValid =
+                    OperationDefinition def.Definition
+                    |> onDirectivesOutsideFields followSpread (fun path _ directives ->
+                        onKnownDirectives ctx.Schema directives (fun directiveDef directive ->
+                            directive.Arguments
+                            |> checkVariableUsageAllowedOnArguments directiveDef.Args varNamesAndTypeRefs path
+                        )
+                    )
+                directivesValid
+                @@ (def.SelectionSet
+                    |> ValidationResult.collect (checkVariableUsageAllowedOnSelection ctx.Schema varNamesAndTypeRefs []))
         )
-
     let private isIncrementalDirective (directive : Directive) = directive.Name = "defer" || directive.Name = "stream"
 
     /// <summary>

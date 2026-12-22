@@ -1412,6 +1412,145 @@ let ``Validation by the introspection should require only the non-null input fie
         ]
     )
 
+/// A schema with directives in every place of a document, one of them with an argument of each kind of type
+let private directivesSchema : ISchema =
+    let allPlaces =
+        DirectiveLocation.QUERY
+        ||| DirectiveLocation.FIELD
+        ||| DirectiveLocation.FRAGMENT_DEFINITION
+        ||| DirectiveLocation.FRAGMENT_SPREAD
+        ||| DirectiveLocation.INLINE_FRAGMENT
+    let argsDirective = {
+        Name = "args"
+        Description = ValueNone
+        Locations = allPlaces
+        Args = [|
+            Define.Input ("required", IntType)
+            Define.Input ("count", Nullable DecimalScalar)
+            Define.Input ("command", Nullable Command)
+            Define.Input ("list", Nullable (ListOf IntType))
+            Define.Input ("filter", Nullable ComplexInput)
+        |]
+    }
+    let nestedType = Define.Object<obj> ("Nested", [ Define.Field ("hello", Nullable StringType, fun _ _ -> None) ])
+    let queryType =
+        Define.Object<obj> (
+            "Query",
+            [
+                Define.Field ("hello", Nullable StringType, fun _ _ -> Some "world")
+                Define.Field ("list", ListOf StringType, fun _ _ -> Seq.empty)
+                Define.Field ("nested", Nullable nestedType, fun _ _ -> None)
+                Define.Field ("count", Nullable IntType, "", [ Define.Input ("if", Nullable IntType) ], fun _ _ -> None)
+            ]
+        )
+    let config = {
+        SchemaConfig.Default with
+            Directives = argsDirective :: SchemaConfig.Default.Directives
+            // A type that only an argument of a directive uses is not collected from the fields
+            Types = [ DecimalScalar; Command; ComplexInput ]
+    }
+    upcast Schema (queryType, config = config)
+
+let private validateDirectives query =
+    Parser.parse query |> validateDocumentAgainstSchema directivesSchema
+
+let private errorAt (path : string) message =
+    (GQLProblemDetails.CreateValidationFor [ for segment in path.Split '/' -> box segment ]) message
+
+let private literalErrorMessage argumentName =
+    $"Argument field or value named '%s{argumentName}' can not be coerced. It does not match a valid literal representation for the type."
+
+[<Theory>]
+[<InlineData ("query Q { hello @include(if: \"x\") }", "Q/hello", "if")>]
+[<InlineData ("query Q { nested { hello @skip(if: 1) } }", "Q/nested/hello", "if")>]
+[<InlineData ("query Q { ... @include(if: \"x\") { hello } }", "Q", "if")>]
+[<InlineData ("query Q { nested { ...F @include(if: \"x\") } } fragment F on Nested { hello }", "Q/nested", "if")>]
+[<InlineData ("query Q { ...F } fragment F on Query { ... @include(if: \"x\") { hello } }", "F", "if")>]
+[<InlineData ("query Q { ...F } fragment F on Query @args(required: 1, command: \"SIT\") { hello }", "F", "command")>]
+[<InlineData ("query Q @args(required: \"1\") { hello }", "Q", "required")>]
+[<InlineData ("query Q { hello @args(required: 1, count: \"1\") }", "Q/hello", "count")>]
+[<InlineData ("query Q { ... @args(required: 1, list: [1, \"2\"]) { hello } }", "Q", "list")>]
+[<InlineData ("query Q { list @stream(initialCount: \"1\") }", "Q/list", "initialCount")>]
+[<InlineData ("query Q($v: Boolean = 1) { hello @include(if: $v) }", "Q/hello", "if")>]
+[<InlineData ("query Q($v: Boolean = 1) { ... @include(if: $v) { hello } }", "Q", "if")>]
+let ``Validation should reject a literal that an argument of a directive does not accept`` (query : string, path : string, argumentName : string) =
+    validateDirectives query
+    |> equals (ValidationError [ errorAt path (literalErrorMessage argumentName) ])
+
+[<Theory>]
+[<InlineData ("query Q { ... @include { hello } }",
+              "Q",
+              "Argument 'if' of directive 'include' on an inline fragment is required and does not have a default value.")>]
+[<InlineData ("query Q { ...F @include } fragment F on Query { hello }",
+              "Q",
+              "Argument 'if' of directive 'include' on fragment spread 'F' is required and does not have a default value.")>]
+[<InlineData ("query Q { ...F } fragment F on Query @args { hello }",
+              "F",
+              "Argument 'required' of directive 'args' on fragment 'F' is required and does not have a default value.")>]
+[<InlineData ("query Q @args { hello }",
+              "Q",
+              "Argument 'required' of directive 'args' on operation 'Q' is required and does not have a default value.")>]
+[<InlineData ("query Q { ...F @include(nope: 1, if: true) } fragment F on Query { hello }",
+              "Q",
+              "Directive 'include' on fragment spread 'F' does not have an argument named 'nope' in its definition.")>]
+[<InlineData ("query Q { ... @include(if: true, if: false) { hello } }",
+              "Q",
+              "There are 2 arguments with name 'if' defined in directive 'include'. Field arguments must be unique.")>]
+[<InlineData ("query Q { ... @args(required: 1, filter: { nope: \"x\" }) { hello } }",
+              "Q",
+              "Can not coerce argument 'filter'. The field 'nope' is not a valid field in the argument definition.")>]
+let ``Validation should reject wrong arguments of a directive that is not on a field`` (query : string, path : string, message : string) =
+    validateDirectives query
+    |> equals (ValidationError [ errorAt path message ])
+
+[<Theory>]
+[<InlineData ("query Q { hello @include(if: null) }", "Q/hello", "on field")>]
+[<InlineData ("query Q { ... @include(if: null) { hello } }", "Q", "on an inline fragment")>]
+let ``Validation should reject null for a required argument of a directive`` (query : string, path : string, target : string) =
+    let target =
+        match target with
+        | "on field" -> "of field 'hello' of type 'Query'"
+        | target -> target
+    validateDirectives query
+    |> equals (
+        ValidationError [
+            errorAt path $"Argument 'if' of directive 'include' %s{target} is required and does not have a default value."
+            errorAt path "Argument 'if' value can not be coerced. It's type is non-nullable but the argument has a null value."
+        ]
+    )
+
+[<Theory>]
+[<InlineData ("query Q($v: Int!) { hello @include(if: $v) }", "Q/hello")>]
+[<InlineData ("query Q($v: Int!) { ... @include(if: $v) { hello } }", "Q")>]
+[<InlineData ("query Q($v: Int!) { ...F @include(if: $v) } fragment F on Query { hello }", "Q")>]
+[<InlineData ("query Q($v: Int!) { ...F } fragment F on Query { ...G } fragment G on Query { ... @include(if: $v) { hello } }", "Q")>]
+let ``Validation should check the type of a variable against the argument of the directive that takes it`` (query : string, path : string) =
+    validateDirectives query
+    |> equals (
+        ValidationError [
+            errorAt
+                path
+                "A variable '$v' can not be used in its reference. The type of the variable definition is not compatible with the type of its reference."
+        ]
+    )
+
+[<Theory>]
+[<InlineData "query Q @args(required: 1, count: 1.5, command: SIT, list: 1, filter: { name: \"Fido\" }) { hello }">]
+[<InlineData "query Q { ...F @include(if: true) } fragment F on Query @args(required: 1) { ... @skip(if: false) { hello } }">]
+[<InlineData "query Q($v: Boolean!) { count @include(if: $v) }">]
+[<InlineData "query Q($v: Boolean) { ... @defer(if: $v) { hello } }">]
+let ``Validation should accept the valid arguments of directives`` (query : string) =
+    validateDirectives query |> equals Success
+
+[<Fact>]
+let ``Executor should not skip a field for a number given to a boolean argument of a directive`` () =
+    // The default directives only: the executor does not compile an input type that only an argument of a directive uses
+    let queryType =
+        Define.Object<obj> ("Query", [ Define.Field ("hello", Nullable StringType, fun _ _ -> Some "world") ])
+    let executor = Executor (Schema (queryType))
+    ensureRequestError (sync <| executor.AsyncExecute ("query Q { hello @skip(if: 1) }", getMockInputContext))
+    <| fun errors -> errors |> equals [ errorAt "Q/hello" (literalErrorMessage "if") ]
+
 [<Fact>]
 let ``Validation should grant that directives are supported by the schema`` () =
     let query1 =
