@@ -1501,6 +1501,7 @@ let private literalErrorMessage argumentName =
 [<InlineData ("query Q { list @stream(initialCount: \"1\") }", "Q/list", "initialCount")>]
 [<InlineData ("query Q($v: Boolean = 1) { hello @include(if: $v) }", "Q/hello", "if")>]
 [<InlineData ("query Q($v: Boolean = 1) { ... @include(if: $v) { hello } }", "Q", "if")>]
+[<InlineData ("query Q { __schema { queryType { name @skip(if: 1) } } }", "Q/__schema/queryType/name", "if")>]
 let ``Validation should reject a literal that an argument of a directive does not accept`` (query : string, path : string, argumentName : string) =
     validateDirectives query
     |> equals (ValidationError [ errorAt path (literalErrorMessage argumentName) ])
@@ -1560,6 +1561,8 @@ let ``Validation should reject null for a required argument of a directive`` (qu
 [<InlineData ("query Q($v: Int) { search(flag: true, list: [$v]) }", "Q/search")>]
 [<InlineData ("query Q($v: Int!) { hello @args(required: 1, filter: { name: $v }) }", "Q/hello")>]
 [<InlineData ("query Q($v: Int!) { search(flag: true, filter: { name: $v }) }", "Q/search")>]
+[<InlineData ("query Q($v: Int!) { __schema { queryType { name @include(if: $v) } } }", "Q/__schema/queryType/name")>]
+[<InlineData ("query Q($v: Int!) { __typename @include(if: $v) }", "Q/__typename")>]
 let ``Validation should check the type of a variable where it is used`` (query : string, path : string) =
     validateDirectives query
     |> equals (
