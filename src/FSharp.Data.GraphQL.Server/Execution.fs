@@ -1123,10 +1123,6 @@ let private compileInputObject (inputDef : InputObjectDef) (inputContext : Input
         match inputField.TypeDef with
         | InputObject inputObjDef -> inputObjDef.ExecuteInput <- inputField.ExecuteInput
         | _ -> ())
-#if DEBUG
-    if isNull (box inputDef.ExecuteInput) then
-        System.Diagnostics.Debug.Fail ($"Input object '{inputDef.Name}' has no ExecuteInput function!")
-#endif
 
 /// Compiles the arguments of a field or of a directive
 let private compileArguments (args : InputFieldDef[]) (inputContext : InputExecutionContextProvider) =
@@ -1169,6 +1165,15 @@ let internal compileSchema (ctx : SchemaCompileContext) =
         | Object objDef -> compileObject objDef (fun fieldDef -> ctx.FieldExecuteMap.SetExecute (tName, fieldDef)) ctx.GetInputContext
         | InputObject inputDef -> compileInputObject inputDef ctx.GetInputContext
         | _ -> ())
+#if DEBUG
+    // Checked only now, as a type that comes later in the map can be the one that compiles an input object
+    ctx.Schema.TypeMap.ToSeq ()
+    |> Seq.iter (fun (_, x) ->
+        match x with
+        | InputObject inputDef when isNull (box inputDef.ExecuteInput) ->
+            System.Diagnostics.Debug.Fail ($"Input object '{inputDef.Name}' has no ExecuteInput function!")
+        | _ -> ())
+#endif
 
 let internal coerceVariables
     (variables : VarDef list)

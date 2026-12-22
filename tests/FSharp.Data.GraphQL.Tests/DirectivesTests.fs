@@ -275,3 +275,13 @@ let ``Schema compiles an input object that only nested lists of arguments of fie
         ensureDirect result <| fun data errors ->
             empty errors
             data |> equals (upcast NameValueLookup.ofList [ "b", box "x" ])
+
+
+type Holder = { Filters : Filter seq seq }
+
+[<Fact>]
+let ``Schema compiles an input object that the config lists before the one that has nested lists of it`` () =
+    let filter = filterType ()
+    let holderType = Define.InputObject<Holder> ("Holder", [ Define.Input ("filters", ListOf (ListOf filter)) ])
+    let schema = schemaWithDirective (Define.Input ("value", holderType)) [ filter; holderType ] [ fieldA ]
+    execute schema "{ a @tag(value: { filters: [[{ name: \"x\" }]] }) }" [ "a", box "a" ]

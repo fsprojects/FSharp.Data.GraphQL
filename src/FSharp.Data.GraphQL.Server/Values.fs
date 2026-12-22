@@ -673,7 +673,28 @@ and private coerceVariableInputObject (ctx : CoerceVariableInputContext, getInpu
             seq { KeyValuePair (ctx.VarDef.Name, mapped :> obj) }
             |> ImmutableDictionary.CreateRange
 
-        return! ctx.ObjectDef.ExecuteInput getInputContext (VariableName ctx.VarDef.Name) variables
+        // The executor of an input object is shared by all variables and is compiled apart from them, so the errors of its
+        // validator tell the place and the type of whatever it was compiled for
+        // An item of a list keeps the definition of the list as its original one
+        let objectDef =
+            match ctx.OriginalObjectDef with
+            | List _
+            | Nullable (List _) -> ctx.ObjectDef :> InputDef
+            | objectDef -> objectDef
+        return!
+            ctx.ObjectDef.ExecuteInput getInputContext (VariableName ctx.VarDef.Name) variables
+            |> Result.mapError (
+                List.map (fun error ->
+                    match error with
+                    | :? CoercionErrorWrapper as error when error.ErrorKind = InputObjectValidation ->
+                        { error with
+                            Path = ctx.InputObjectPath
+                            FieldErrorDetails = ValueSome { ObjectDef = objectDef; FieldDef = ValueNone }
+                        }
+                        :> IGQLError
+                    | error -> error
+                )
+            )
       }
     | JsonValueKind.Null -> Ok null
     | valueKind ->

@@ -200,7 +200,7 @@ let ``Execute handles validation of invalid input records from variables with al
     let result = sync <| schema.AsyncExecute(parse query, getMockInputContext, variables = params')
     //let expected = NameValueLookup.ofList [ "recordInputs", upcast testInputObject ]
     ensureRequestError result <| fun [ zipCodeError ; addressError ] ->
-        zipCodeError |> ensureInputObjectValidationError (Variable "record") "ZipCode must be 5 characters for US" [ box "mailingAddress" ] "InputRecord"
+        zipCodeError |> ensureInputObjectValidationError (Variable "record") "ZipCode must be 5 characters for US" [] "InputRecord!"
         addressError |> ensureInputObjectValidationError (Variable "recordNested") "HomeAddress and MailingAddress must be different" [] "InputRecordNested"
 
 let variablesWithAllNestedInputs (record1, record2, record3) =
@@ -251,7 +251,37 @@ let ``Execute handles validation of invalid input records from variables with al
     let result = sync <| schema.AsyncExecute(parse query, getMockInputContext, variables = params')
     //let expected = NameValueLookup.ofList [ "recordInputs", upcast testInputObject ]
     ensureRequestError result <| fun [ error ] ->
-        error |> ensureInputObjectValidationError (Variable "record1") "ZipCode must be 5 characters for US" [ box "mailingAddress" ] "InputRecord"
+        error |> ensureInputObjectValidationError (Variable "record1") "ZipCode must be 5 characters for US" [] "InputRecord!"
         // Because all variables are coerced together, validation of the inline object that contains variables do not happen
         // as total variables coercion failed
         //hasError "Object 'Query': field 'recordInputs': argument 'recordNested': HomeAddress and MailingAddress must be different" errors
+
+
+[<Theory>]
+[<InlineData ("[InputRecord!]!", "[ VALID, INVALID ]", "1")>]
+[<InlineData ("[[InputRecord!]!]!", "[ [ VALID, INVALID ] ]", "0,1")>]
+let ``Execute reports the place and the type of an invalid input record in a list variable``
+    (variableType : string, json : string, path : string)
+    =
+    let argumentType : InputFieldDef =
+        match variableType with
+        | "[InputRecord!]!" -> Define.Input ("records", ListOf InputRecordType)
+        | _ -> Define.Input ("records", ListOf (ListOf InputRecordType))
+    let listSchema =
+        Schema (
+            Define.Object<unit> (
+                "Query",
+                [ Define.Field ("records", StringType, "", [ argumentType ], fun _ _ -> "ok") ]
+            )
+        )
+    let json =
+        json
+            .Replace("INVALID", """{ "country": "US", "zipCode": "", "city": "Miami" }""")
+            .Replace("VALID", """{ "country": "US", "zipCode": "12345", "city": "Miami" }""")
+    let variables = ImmutableDictionary<string, JsonElement>.Empty.Add ("records", JsonDocument.Parse(json).RootElement)
+    let query = $"query ($records: %s{variableType}) {{ records(records: $records) }}"
+    let result = sync <| Executor(listSchema).AsyncExecute (parse query, getMockInputContext, variables = variables)
+    let expectedPath = [ for index in path.Split ',' -> box (int index) ]
+    ensureRequestError result <| fun [ error ] ->
+        error
+        |> ensureInputObjectValidationError (Variable "records") "ZipCode must be 5 characters for US" expectedPath "InputRecord!"
