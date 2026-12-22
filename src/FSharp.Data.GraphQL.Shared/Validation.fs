@@ -335,18 +335,6 @@ module Ast =
             |> ValueOption.map _.TypeCondition
             |> ValueOption.defaultValue x.ParentType
 
-    let private tryFindInArrayOption (finder : 'T -> bool) = ValueOption.bind (Array.vtryFind finder)
-
-    let private onAllSelections (ctx : ValidationContext) (onSelection : SelectionInfo -> ValidationResult<GQLProblemDetails>) =
-        let rec traverseSelections selection =
-            (onSelection selection)
-            @@ (selection.SelectionSet
-                |> ValidationResult.collect traverseSelections)
-        ctx.Definitions
-        |> ValidationResult.collect (fun def ->
-            def.SelectionSet
-            |> ValidationResult.collect traverseSelections)
-
     let private isQueryType (schemaInfo : SchemaInfo) (itype : IntrospectionType) =
         schemaInfo.QueryType
         |> ValueOption.exists (fun queryType -> queryType.Name = itype.Name)
@@ -384,6 +372,18 @@ module Ast =
             return metaField typeType [| nameArgument |]
           }
         | _ -> ValueNone
+
+    let private tryFindInArrayOption (finder : 'T -> bool) = ValueOption.bind (Array.vtryFind finder)
+
+    let private onAllSelections (ctx : ValidationContext) (onSelection : SelectionInfo -> ValidationResult<GQLProblemDetails>) =
+        let rec traverseSelections selection =
+            (onSelection selection)
+            @@ (selection.SelectionSet
+                |> ValidationResult.collect traverseSelections)
+        ctx.Definitions
+        |> ValidationResult.collect (fun def ->
+            def.SelectionSet
+            |> ValidationResult.collect traverseSelections)
 
     let rec private getFragSelectionSetInfo
         (visitedFragments : string list)
