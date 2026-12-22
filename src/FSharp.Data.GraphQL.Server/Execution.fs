@@ -1128,21 +1128,29 @@ let private compileInputObject (inputDef : InputObjectDef) (inputContext : Input
         System.Diagnostics.Debug.Fail ($"Input object '{inputDef.Name}' has no ExecuteInput function!")
 #endif
 
+/// Compiles the arguments of a field or of a directive
+let private compileArguments (args : InputFieldDef[]) (inputContext : InputExecutionContextProvider) =
+    args
+    |> Array.iter (fun arg ->
+        //let errMsg = $"Object '%s{objdef.Name}': field '%s{fieldDef.Name}': argument '%s{arg.Name}': "
+        // TODO: Pass arg name
+        let argTypeDef = arg.TypeDef
+        arg.ExecuteInput <- compileByType [] (Argument arg) (argTypeDef, argTypeDef) inputContext
+        match arg.TypeDef with
+        | InputObject inputObjDef -> inputObjDef.ExecuteInput <- arg.ExecuteInput
+        | _ -> ())
+
 let private compileObject (objDef : ObjectDef) (executeFields : FieldDef -> unit) (inputContext : InputExecutionContextProvider) =
     objDef.Fields
     |> Map.iter (fun _ fieldDef ->
         executeFields fieldDef
-        fieldDef.Args
-        |> Array.iter (fun arg ->
-            //let errMsg = $"Object '%s{objdef.Name}': field '%s{fieldDef.Name}': argument '%s{arg.Name}': "
-            // TODO: Pass arg name
-            let argTypeDef = arg.TypeDef
-            arg.ExecuteInput <- compileByType [] (Argument arg) (argTypeDef, argTypeDef) inputContext
-            match arg.TypeDef with
-            | InputObject inputObjDef -> inputObjDef.ExecuteInput <- arg.ExecuteInput
-            | _ -> ()))
+        compileArguments fieldDef.Args inputContext)
 
 let internal compileSchema (ctx : SchemaCompileContext) =
+    // The directives go first: an input object that only their arguments use has to be compiled by the time
+    // compileInputObject looks at it
+    ctx.Schema.Directives
+    |> Array.iter (fun directive -> compileArguments directive.Args ctx.GetInputContext)
     ctx.Schema.TypeMap.ToSeq ()
     |> Seq.iter (fun (tName, x) ->
         match x with
