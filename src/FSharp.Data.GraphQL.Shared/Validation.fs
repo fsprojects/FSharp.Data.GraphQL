@@ -1831,51 +1831,92 @@ module Ast =
             variableTypeRef.Name = locationTypeRef.Name
             && variableTypeRef.Kind = locationTypeRef.Kind
 
+    /// Checks that the variable can be used at the place of the given type, which has a default value of its own if so told
+    let private checkVariableUsageAllowed
+        (varNamesAndTypeRefs : Map<string, VariableDefinition * IntrospectionTypeRef>)
+        (path : FieldPath)
+        (locationTypeRef : IntrospectionTypeRef)
+        (hasLocationDefaultValue : bool)
+        (varName : string)
+        =
+        match varNamesAndTypeRefs.TryFind (varName) with
+        | Some (varDef, variableTypeRef) ->
+            // Built only when the usage is not allowed
+            let err () =
+                AstError.AsResult (
+                    $"A variable '$%s{varName}' can not be used in its reference. The type of the variable definition is not compatible with the type of its reference.",
+                    path
+                )
+            if
+                locationTypeRef.Kind = TypeKind.NON_NULL
+                && locationTypeRef.OfType.IsSome
+                && variableTypeRef.Kind <> TypeKind.NON_NULL
+            then
+                // A default of null is no default for a place that takes no null
+                let hasNonNullVariableDefaultValue =
+                    match varDef.DefaultValue with
+                    | Some NullValue
+                    | None -> false
+                    | Some _ -> true
+                if
+                    not hasNonNullVariableDefaultValue
+                    && not hasLocationDefaultValue
+                then
+                    err ()
+                else
+                    let nullableLocationType = locationTypeRef.OfType.Value
+                    if not (areTypesCompatible variableTypeRef nullableLocationType) then
+                        err ()
+                    else
+                        Success
+            elif not (areTypesCompatible variableTypeRef locationTypeRef) then
+                err ()
+            else
+                Success
+        | None -> Success
+
+    /// Checks that each variable in the arguments can be used where it is: as an argument, as an item of a list or as a field of
+    /// an input object, against the type of that place
     let private checkVariableUsageAllowedOnArguments
+        (schemaInfo : SchemaInfo)
         (inputs : IntrospectionInputVal[])
         (varNamesAndTypeRefs : Map<string, VariableDefinition * IntrospectionTypeRef>)
         (path : FieldPath)
         (args : Argument list)
         =
+        let rec check (locationTypeRef : IntrospectionTypeRef) (hasLocationDefaultValue : bool) (value : InputValue) =
+            match value with
+            | VariableName varName ->
+                checkVariableUsageAllowed varNamesAndTypeRefs path locationTypeRef hasLocationDefaultValue varName
+            | ListValue _
+            | ObjectValue _ -> checkHeld locationTypeRef value
+            | _ -> Success
+
+        and checkHeld (locationTypeRef : IntrospectionTypeRef) (value : InputValue) =
+            match locationTypeRef.Kind, value with
+            | TypeKind.NON_NULL, _ when locationTypeRef.OfType.IsSome -> checkHeld locationTypeRef.OfType.Value value
+            | TypeKind.LIST, ListValue items when locationTypeRef.OfType.IsSome ->
+                items
+                |> ValidationResult.collect (check locationTypeRef.OfType.Value false)
+            // A single object stands for a list of one item
+            | TypeKind.LIST, _ when locationTypeRef.OfType.IsSome -> check locationTypeRef.OfType.Value false value
+            | TypeKind.INPUT_OBJECT, ObjectValue fields ->
+                let inputFields =
+                    schemaInfo.TryGetTypeByRef locationTypeRef
+                    |> ValueOption.bind _.InputFields
+                    |> ValueOption.defaultValue [||]
+                fields
+                |> ValidationResult.collect (fun (KeyValue (name, field)) ->
+                    match inputFields |> Array.vtryFind (fun x -> x.Name = name) with
+                    | ValueSome input -> check input.Type input.DefaultValue.IsSome field
+                    | ValueNone -> Success)
+            | _ -> Success
+
         args
         |> ValidationResult.collect (fun arg ->
-            match arg.Value with
-            | VariableName varName ->
-                match varNamesAndTypeRefs.TryFind (varName) with
-                | Some (varDef, variableTypeRef) ->
-                    let err =
-                        AstError.AsResult (
-                            $"A variable '$%s{varName}' can not be used in its reference. The type of the variable definition is not compatible with the type of its reference.",
-                            path
-                        )
-                    match inputs |> Array.vtryFind (fun x -> x.Name = arg.Name) with
-                    | ValueSome input ->
-                        let locationTypeRef = input.Type
-                        if
-                            locationTypeRef.Kind = TypeKind.NON_NULL
-                            && locationTypeRef.OfType.IsSome
-                            && variableTypeRef.Kind <> TypeKind.NON_NULL
-                        then
-                            let hasNonNullVariableDefaultValue = varDef.DefaultValue.IsSome
-                            let hasLocationDefaultValue = input.DefaultValue.IsSome
-                            if
-                                not hasNonNullVariableDefaultValue
-                                && not hasLocationDefaultValue
-                            then
-                                err
-                            else
-                                let nullableLocationType = locationTypeRef.OfType.Value
-                                if not (areTypesCompatible variableTypeRef nullableLocationType) then
-                                    err
-                                else
-                                    Success
-                        elif not (areTypesCompatible variableTypeRef locationTypeRef) then
-                            err
-                        else
-                            Success
-                    | ValueNone -> Success
-                | None -> Success
-            | _ -> Success)
+            match inputs |> Array.vtryFind (fun x -> x.Name = arg.Name) with
+            | ValueSome input -> check input.Type input.DefaultValue.IsSome arg.Value
+            | ValueNone -> Success)
 
     let rec private checkVariableUsageAllowedOnSelection
         (schemaInfo : SchemaInfo)
@@ -1893,13 +1934,13 @@ module Ast =
             let directivesValid =
                 onKnownDirectives schemaInfo selection.Field.Directives (fun directiveDef directive ->
                     directive.Arguments
-                    |> checkVariableUsageAllowedOnArguments directiveDef.Args varNamesAndTypeRefs selection.Path
+                    |> checkVariableUsageAllowedOnArguments schemaInfo directiveDef.Args varNamesAndTypeRefs selection.Path
                 )
             match selection.FieldType with
             | ValueSome _ ->
                 let argumentsValid =
                     selection.Field.Arguments
-                    |> checkVariableUsageAllowedOnArguments selection.InputValues varNamesAndTypeRefs selection.Path
+                    |> checkVariableUsageAllowedOnArguments schemaInfo selection.InputValues varNamesAndTypeRefs selection.Path
                 let selectionValid =
                     selection.SelectionSet
                     |> ValidationResult.collect (checkVariableUsageAllowedOnSelection schemaInfo varNamesAndTypeRefs visitedFragments)
@@ -1937,7 +1978,7 @@ module Ast =
                     |> onDirectivesOutsideFields followSpread (fun path _ directives ->
                         onKnownDirectives ctx.Schema directives (fun directiveDef directive ->
                             directive.Arguments
-                            |> checkVariableUsageAllowedOnArguments directiveDef.Args varNamesAndTypeRefs path
+                            |> checkVariableUsageAllowedOnArguments ctx.Schema directiveDef.Args varNamesAndTypeRefs path
                         )
                     )
                 directivesValid

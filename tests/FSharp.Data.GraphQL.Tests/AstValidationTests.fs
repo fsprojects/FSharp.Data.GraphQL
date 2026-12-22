@@ -1371,9 +1371,42 @@ let ``Executors that share a validation cache should not take the results of sch
     ensureDirect (sync <| stringExecutor.AsyncExecute (query, getMockInputContext))
     <| fun _ errors -> empty errors
 
+/// What a client knows about a server that publishes an input field with a default value as non-null, as the specification has
+/// it, where this library publishes such a field as nullable
+let private publishedByAnotherServer (inputTypeName : string) (schema : ISchema) =
+    let introspection = schema.Introspected
+    let publishAsNonNull (field : Introspection.IntrospectionInputVal) =
+        match field.Type.Kind with
+        | Introspection.TypeKind.NON_NULL -> field
+        | _ -> { field with Type = Introspection.IntrospectionTypeRef.NonNull field.Type }
+    SchemaInfo.FromIntrospectionSchema {
+        introspection with
+            Types =
+                introspection.Types
+                |> Array.map (fun itype ->
+                    if itype.Name = inputTypeName then
+                        { itype with InputFields = itype.InputFields |> ValueOption.map (Array.map publishAsNonNull) }
+                    else
+                        itype
+                )
+    }
+
+[<Fact>]
+let ``Validation should let a nullable variable into a non-null input field that has a default value`` () =
+    let filterType = Define.InputObject<obj> ("Filter", [ Define.Input ("defaulted", IntType, 5) ])
+    let queryType =
+        Define.Object<obj> (
+            "Query",
+            [ Define.Field ("count", Nullable IntType, "", [ Define.Input ("filter", filterType) ], fun _ _ -> None) ]
+        )
+
+    Parser.parse "query Q($v: Int) { count(filter: { defaulted: $v }) }"
+    |> getValidationContext (publishedByAnotherServer "Filter" (Schema queryType))
+    |> validateVariableUsagesAllowed
+    |> equals Success
+
 [<Fact>]
 let ``Validation by the introspection should require only the non-null input fields without a default value`` () =
-    // This library publishes a field with a default value as nullable, other servers publish it as non-null with the default value
     let filterType =
         Define.InputObject<obj> ("Filter", [ Define.Input ("required", IntType); Define.Input ("defaulted", IntType, 5) ])
     let queryType =
@@ -1381,23 +1414,7 @@ let ``Validation by the introspection should require only the non-null input fie
             "Query",
             [ Define.Field ("count", Nullable IntType, "", [ Define.Input ("filter", filterType) ], fun _ _ -> None) ]
         )
-    let introspection = (Schema queryType :> ISchema).Introspected
-    let publishAsNonNull (field : Introspection.IntrospectionInputVal) =
-        match field.Type.Kind with
-        | Introspection.TypeKind.NON_NULL -> field
-        | _ -> { field with Type = Introspection.IntrospectionTypeRef.NonNull field.Type }
-    let otherServerInfo =
-        SchemaInfo.FromIntrospectionSchema {
-            introspection with
-                Types =
-                    introspection.Types
-                    |> Array.map (fun itype ->
-                        if itype.Name = "Filter" then
-                            { itype with InputFields = itype.InputFields |> ValueOption.map (Array.map publishAsNonNull) }
-                        else
-                            itype
-                    )
-        }
+    let otherServerInfo = publishedByAnotherServer "Filter" (Schema queryType)
     let validate query =
         Parser.parse query
         |> getValidationContext otherServerInfo
@@ -1441,6 +1458,17 @@ let private directivesSchema : ISchema =
                 Define.Field ("list", ListOf StringType, fun _ _ -> Seq.empty)
                 Define.Field ("nested", Nullable nestedType, fun _ _ -> None)
                 Define.Field ("count", Nullable IntType, "", [ Define.Input ("if", Nullable IntType) ], fun _ _ -> None)
+                Define.Field (
+                    "search",
+                    Nullable StringType,
+                    "",
+                    [
+                        Define.Input ("flag", BooleanType)
+                        Define.Input ("list", Nullable (ListOf IntType))
+                        Define.Input ("filter", Nullable ComplexInput)
+                    ],
+                    fun _ _ -> None
+                )
             ]
         )
     let config = {
@@ -1524,7 +1552,15 @@ let ``Validation should reject null for a required argument of a directive`` (qu
 [<InlineData ("query Q($v: Int!) { ... @include(if: $v) { hello } }", "Q")>]
 [<InlineData ("query Q($v: Int!) { ...F @include(if: $v) } fragment F on Query { hello }", "Q")>]
 [<InlineData ("query Q($v: Int!) { ...F } fragment F on Query { ...G } fragment G on Query { ... @include(if: $v) { hello } }", "Q")>]
-let ``Validation should check the type of a variable against the argument of the directive that takes it`` (query : string, path : string) =
+[<InlineData ("query Q($v: Boolean = null) { hello @include(if: $v) }", "Q/hello")>]
+[<InlineData ("query Q($v: Boolean = null) { ... @include(if: $v) { hello } }", "Q")>]
+[<InlineData ("query Q($v: Boolean = null) { search(flag: $v) }", "Q/search")>]
+[<InlineData ("query Q($v: String!) { hello @args(required: 1, list: [$v]) }", "Q/hello")>]
+[<InlineData ("query Q($v: String!) { ... @args(required: 1, list: [1, $v]) { hello } }", "Q")>]
+[<InlineData ("query Q($v: Int) { search(flag: true, list: [$v]) }", "Q/search")>]
+[<InlineData ("query Q($v: Int!) { hello @args(required: 1, filter: { name: $v }) }", "Q/hello")>]
+[<InlineData ("query Q($v: Int!) { search(flag: true, filter: { name: $v }) }", "Q/search")>]
+let ``Validation should check the type of a variable where it is used`` (query : string, path : string) =
     validateDirectives query
     |> equals (
         ValidationError [
@@ -1539,7 +1575,12 @@ let ``Validation should check the type of a variable against the argument of the
 [<InlineData "query Q { ...F @include(if: true) } fragment F on Query @args(required: 1) { ... @skip(if: false) { hello } }">]
 [<InlineData "query Q($v: Boolean!) { count @include(if: $v) }">]
 [<InlineData "query Q($v: Boolean) { ... @defer(if: $v) { hello } }">]
-let ``Validation should accept the valid arguments of directives`` (query : string) =
+[<InlineData "query Q($v: Boolean = false) { search(flag: $v) }">]
+[<InlineData "query Q($v: Int!) { hello @args(required: 1, list: [1, $v]) }">]
+[<InlineData "query Q($v: Int = 1) { search(flag: true, list: [$v]) }">]
+[<InlineData "query Q($v: [Int!]) { hello @args(required: 1, list: $v) }">]
+[<InlineData "query Q($v: String) { hello @args(required: 1, filter: { name: $v, owner: $v }) }">]
+let ``Validation should accept valid arguments of directives and fields`` (query : string) =
     validateDirectives query |> equals Success
 
 [<Fact>]
