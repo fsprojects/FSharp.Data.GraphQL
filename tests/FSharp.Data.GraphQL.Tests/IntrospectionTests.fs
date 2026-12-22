@@ -42,7 +42,7 @@ let inputFieldQuery = """{
 """
 
 [<Fact>]
-let ``Input field must be marked as nullable when defaultValue is provided`` () =
+let ``Input field must keep its non-null type when defaultValue is provided`` () =
     let root = Define.Object("Query", [
         Define.Field("onlyField", StringType, "The only field", [
             Define.Input("inInt", IntType, defaultValue = 1)
@@ -60,16 +60,16 @@ let ``Input field must be marked as nullable when defaultValue is provided`` () 
                         NameValueLookup.ofList [
                             "name", upcast "inInt"
                             "type", upcast NameValueLookup.ofList [
-                                "kind", upcast "SCALAR"
-                                "name", upcast "Int"
+                                "kind", upcast "NON_NULL"
+                                "name", null
                             ]
                             "defaultValue", upcast "1"
                         ]
                         NameValueLookup.ofList [
                             "name", upcast "inString"
                             "type", upcast NameValueLookup.ofList [
-                                "kind", upcast "SCALAR"
-                                "name", upcast "String"
+                                "kind", upcast "NON_NULL"
+                                "name", null
                             ]
                             "defaultValue", upcast "\"this is a default value\""
                         ]
@@ -1003,9 +1003,12 @@ let ``Introspection executes an introspection query`` () =
                                                    "name", upcast "includeDeprecated"
                                                    "description", null
                                                    "type", upcast NameValueLookup.ofList [
-                                                     "kind", upcast "SCALAR"
-                                                     "name", upcast "Boolean"
-                                                     "ofType", null]
+                                                     "kind", upcast "NON_NULL"
+                                                     "name", null
+                                                     "ofType", upcast NameValueLookup.ofList [
+                                                         "kind", upcast "SCALAR"
+                                                         "name", upcast "Boolean"
+                                                         "ofType", null]]
                                                    "defaultValue", upcast "false"];]
                                       "type", upcast NameValueLookup.ofList [
                                               "kind", upcast "LIST"
@@ -1027,9 +1030,12 @@ let ``Introspection executes an introspection query`` () =
                                                    "name", upcast "includeDeprecated"
                                                    "description", null
                                                    "type", upcast NameValueLookup.ofList [
-                                                     "kind", upcast "SCALAR"
-                                                     "name", upcast "Boolean"
-                                                     "ofType", null]
+                                                     "kind", upcast "NON_NULL"
+                                                     "name", null
+                                                     "ofType", upcast NameValueLookup.ofList [
+                                                         "kind", upcast "SCALAR"
+                                                         "name", upcast "Boolean"
+                                                         "ofType", null]]
                                                    "defaultValue", upcast "false"];]
                                       "type", upcast NameValueLookup.ofList [
                                               "kind", upcast "LIST"
@@ -1491,9 +1497,12 @@ let ``Introspection executes an introspection query`` () =
                                 "name", upcast "if"
                                 "description", upcast "Deferred or streamed only when true."
                                 "type", upcast NameValueLookup.ofList [
-                                    "kind", upcast "SCALAR"
-                                    "name", upcast "Boolean"
-                                    "ofType", null]
+                                    "kind", upcast "NON_NULL"
+                                    "name", null
+                                    "ofType", upcast NameValueLookup.ofList [
+                                        "kind", upcast "SCALAR"
+                                        "name", upcast "Boolean"
+                                        "ofType", null]]
                                 "defaultValue", upcast "true"]
                             upcast NameValueLookup.ofList [
                                 "name", upcast "label"
@@ -1512,9 +1521,12 @@ let ``Introspection executes an introspection query`` () =
                                 "name", upcast "if"
                                 "description", upcast "Deferred or streamed only when true."
                                 "type", upcast NameValueLookup.ofList [
-                                    "kind", upcast "SCALAR"
-                                    "name", upcast "Boolean"
-                                    "ofType", null]
+                                    "kind", upcast "NON_NULL"
+                                    "name", null
+                                    "ofType", upcast NameValueLookup.ofList [
+                                        "kind", upcast "SCALAR"
+                                        "name", upcast "Boolean"
+                                        "ofType", null]]
                                 "defaultValue", upcast "true"]
                             upcast NameValueLookup.ofList [
                                 "name", upcast "label"
@@ -1585,15 +1597,15 @@ let ``Defer and stream directives expose the spec arguments`` () =
             |> Seq.cast<System.Collections.Generic.IDictionary<string, obj>>
             |> Seq.map (fun directive -> string directive["name"], directive["args"])
             |> Map.ofSeq
-        // An argument with a default value is exposed as nullable, as this library does for every input with a default
+        // An argument with a default value keeps its type, so `if` is `Boolean! = true` and `initialCount` is `Int = 0`
         NameValueLookup.ofList [ "args", directives["defer"] ]
-        |> equals (NameValueLookup.ofList [ "args", upcast [ arg "if" (box "true") (scalar "Boolean"); arg "label" null (scalar "String") ] ])
+        |> equals (NameValueLookup.ofList [ "args", upcast [ arg "if" (box "true") (nonNull "Boolean"); arg "label" null (scalar "String") ] ])
         NameValueLookup.ofList [ "args", directives["stream"] ]
         |> equals (
             NameValueLookup.ofList [
                 "args",
                 upcast [
-                    arg "if" (box "true") (scalar "Boolean")
+                    arg "if" (box "true") (nonNull "Boolean")
                     arg "label" null (scalar "String")
                     arg "initialCount" (box "0") (scalar "Int")
                 ]

@@ -634,8 +634,13 @@ module internal Provider =
                 |> makeOption
             | _ when uploadInputTypeName.IsSome && field.Type.Name.IsSome && uploadInputTypeName.Value = field.Type.Name.Value && field.Type.Kind <> TypeKind.INPUT_OBJECT ->
                 uploadTypeIsNotScalarOrInputObject uploadInputTypeName.Value
-            | TypeKind.NON_NULL when field.Type.Name.IsNone && field.Type.OfType.IsSome -> ofInputFieldType field |> resolveInputFieldMetadata |> unwrapOption
-            | TypeKind.LIST when field.Type.Name.IsNone && field.Type.OfType.IsSome ->  ofInputFieldType field |> resolveInputFieldMetadata |> makeArrayOption
+            | TypeKind.NON_NULL when field.Type.Name.IsNone && field.Type.OfType.IsSome ->
+                let metadata = ofInputFieldType field |> resolveInputFieldMetadata
+                // The server takes the default value for a field that is not sent, so the field is optional although it is not nullable
+                if field.DefaultValue.IsSome then metadata else unwrapOption metadata
+            | TypeKind.LIST when field.Type.Name.IsNone && field.Type.OfType.IsSome ->
+                // The default value is the one of the list, so it does not make the items optional
+                { ofInputFieldType field with DefaultValue = ValueNone } |> resolveInputFieldMetadata |> makeArrayOption
             | (TypeKind.OBJECT | TypeKind.INTERFACE | TypeKind.INPUT_OBJECT | TypeKind.UNION | TypeKind.ENUM) as kind when field.Type.Name.IsSome ->
                 let itype = getSchemaType field.Type
                 let providedType =
