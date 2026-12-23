@@ -24,7 +24,7 @@ open FSharp.Data.GraphQL.Types.Introspection
 /// full, together with a secret seed chosen once per process.
 /// </para>
 /// <para>
-/// <c>System.HashCode</c> has a random seed too, but it takes values by their own 32-bit hash codes, which are the same
+/// <see cref="T:System.HashCode"/> has a random seed too, but it takes values by their own 32-bit hash codes, which are the same
 /// for these two literals, and .NET Standard 2.0, which the client provider is built for, does not have it.
 /// </para>
 /// <para>
