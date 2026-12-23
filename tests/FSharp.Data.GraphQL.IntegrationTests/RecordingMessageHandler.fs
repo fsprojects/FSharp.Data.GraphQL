@@ -38,6 +38,13 @@ type RecordingMessageHandler
 
     let requests = ResizeArray<RecordedRequest> ()
 
+    // A client that follows a redirect sends the same request again after changing it, so the headers are copied
+    let copyHeaders (headers : HttpRequestHeaders) =
+        let copy = (new HttpRequestMessage ()).Headers
+        for header in headers do
+            copy.TryAddWithoutValidation (header.Key, header.Value) |> ignore
+        copy
+
     /// The requests in the order in which they were sent
     member _.Requests : IReadOnlyList<RecordedRequest> = requests
 
@@ -65,7 +72,12 @@ type RecordingMessageHandler
         | content ->
             let! value = content.ReadAsStringAsync cancellationToken
             parts.Add (MultipartRequestParts.Operations, value)
-        requests.Add { Method = request.Method; RequestUri = request.RequestUri; Headers = request.Headers; Parts = parts }
+        requests.Add {
+            Method = request.Method
+            RequestUri = request.RequestUri
+            Headers = copyHeaders request.Headers
+            Parts = parts
+        }
 
         match this.Redirect request with
         | ValueSome struct (statusCode, location) ->

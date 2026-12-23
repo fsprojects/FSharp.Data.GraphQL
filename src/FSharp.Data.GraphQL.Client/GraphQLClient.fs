@@ -6,7 +6,6 @@ namespace FSharp.Data.GraphQL
 open System
 open System.Collections.Generic
 open System.Collections.Immutable
-open System.Net
 open System.Net.Http
 open System.Text
 open System.Threading
@@ -69,105 +68,6 @@ module GraphQLClient =
         then
             requestMessage.Headers.Add (CsrfPreventionHeaders.GraphQLPreflight, "1")
 
-    /// <summary>
-    /// The number of redirects followed for one request: the default of <see cref="HttpClientHandler.MaxAutomaticRedirections"/>.
-    /// </summary>
-    [<Literal>]
-    let private MaxRedirections = 50
-
-    /// <summary>
-    /// 308 Permanent Redirect, which <see cref="HttpStatusCode"/> has no member for in netstandard2.0.
-    /// </summary>
-    let private PermanentRedirect = enum<HttpStatusCode> 308
-
-    let private isRedirect (statusCode : HttpStatusCode) =
-        match statusCode with
-        | HttpStatusCode.MultipleChoices
-        | HttpStatusCode.Moved
-        | HttpStatusCode.Found
-        | HttpStatusCode.SeeOther
-        | HttpStatusCode.TemporaryRedirect -> true
-        | _ -> statusCode = PermanentRedirect
-
-    /// <summary>
-    /// The method of the request that follows a redirect: the one of the redirected request, except that a <c>POST</c> becomes
-    /// a <c>GET</c> after <c>300</c>, <c>301</c>, <c>302</c> and <c>303</c>, as it does in an <see cref="HttpClient"/> that
-    /// follows redirects itself.
-    /// </summary>
-    let private getRedirectedMethod (statusCode : HttpStatusCode) (httpMethod : HttpMethod) =
-        match statusCode with
-        | HttpStatusCode.MultipleChoices
-        | HttpStatusCode.Moved
-        | HttpStatusCode.Found when httpMethod = HttpMethod.Post -> HttpMethod.Get
-        | HttpStatusCode.SeeOther when httpMethod <> HttpMethod.Get && httpMethod <> HttpMethod.Head -> HttpMethod.Get
-        | _ -> httpMethod
-
-    /// <summary>
-    /// The address a response redirects to, unless the client must not follow it: a response that is not a redirect, a
-    /// redirect without an address, an address of another protocol than HTTP, and a downgrade from HTTPS to HTTP, which an
-    /// <see cref="HttpClient"/> that follows redirects itself does not follow either.
-    /// </summary>
-    let private tryGetRedirectUri (request : HttpRequestMessage) (response : HttpResponseMessage) : Uri voption =
-        match response.Headers.Location, request.RequestUri with
-        | null, _
-        | _, null -> ValueNone
-        | location, requestUri when isRedirect response.StatusCode && requestUri.IsAbsoluteUri ->
-            // The address may be relative to the one of the request
-            let target = if location.IsAbsoluteUri then location else new Uri (requestUri, location)
-            let isHttps = target.Scheme = Uri.UriSchemeHttps
-            let isHttp = target.Scheme = Uri.UriSchemeHttp
-            let isDowngrade = requestUri.Scheme = Uri.UriSchemeHttps && isHttp
-            if isHttps || (isHttp && not isDowngrade) then ValueSome target else ValueNone
-        | _ -> ValueNone
-
-    /// Whether two addresses have the same scheme, host and port, so that a header meant for the first one is meant for the second.
-    let private isSameOrigin (first : Uri) (second : Uri) =
-        Uri.Compare (first, second, UriComponents.SchemeAndServer, UriFormat.UriEscaped, StringComparison.OrdinalIgnoreCase) = 0
-
-    /// <summary>
-    /// Creates the request that follows a redirect of <paramref name="previous"/> to <paramref name="target"/>.
-    /// </summary>
-    /// <remarks>
-    /// The request goes to another origin with none of the headers of <paramref name="previous"/> but
-    /// <see cref="CsrfPreventionHeaders.GraphQLPreflight"/>, which carries no secret and which the server of that origin may
-    /// require as well. Every other header is the caller's, such as an API key, and was meant for the first origin only.
-    /// </remarks>
-    let private createRedirectedRequest (previous : HttpRequestMessage) (statusCode : HttpStatusCode) (target : Uri) =
-        let httpMethod = getRedirectedMethod statusCode previous.Method
-        let redirected = new HttpRequestMessage (httpMethod, target)
-        // The body goes along with a request of the same method only. It is sent again, so a stream that cannot be rewound
-        // fails the way it does when an HttpClient follows the redirect itself. The previous request gives the body up,
-        // because disposing of it would dispose of the body as well
-        if httpMethod = previous.Method then
-            redirected.Content <- previous.Content
-            previous.Content <- null
-        let keepsHeaders = isSameOrigin previous.RequestUri target
-        for header in previous.Headers do
-            if keepsHeaders || String.Equals (header.Key, CsrfPreventionHeaders.GraphQLPreflight, StringComparison.OrdinalIgnoreCase) then
-                redirected.Headers.TryAddWithoutValidation (header.Key, header.Value) |> ignore
-        redirected
-
-    /// <summary>
-    /// Sends a request and follows its redirects, returning the response that is not a redirect, or the last one when the
-    /// client must not follow it.
-    /// </summary>
-    /// <remarks>
-    /// The invoker of a connection that follows redirects itself forwards every header of the request to the server it is
-    /// redirected to, such as an API key of the caller, which is why <see cref="GraphQLClientConnection"/> creates one that does
-    /// not. A redirect then comes back here, where the headers of the caller go to the same origin only.
-    /// </remarks>
-    let private sendFollowingRedirectsAsync ct (connection : GraphQLClientConnection) (request : HttpRequestMessage) =
-        let rec send (request : HttpRequestMessage) (redirectsLeft : int) : Task<HttpResponseMessage> = task {
-            let! response = connection.Invoker.SendAsync (request, ct)
-            match tryGetRedirectUri request response with
-            | ValueSome target when redirectsLeft > 0 ->
-                use redirected = createRedirectedRequest request response.StatusCode target
-                response.Dispose ()
-                return! send redirected (redirectsLeft - 1)
-            | _ -> return response
-        }
-        send request MaxRedirections
-
     let private postAsync ct (connection : GraphQLClientConnection) (serverUrl : string) (httpHeaders : seq<string * string>) (content : HttpContent) = task {
         use requestMessage = new HttpRequestMessage (HttpMethod.Post, serverUrl)
         requestMessage.Content <- content
@@ -176,7 +76,7 @@ module GraphQLClient =
         match content with
         | :? MultipartContent -> addPreflightHeader connection requestMessage
         | _ -> ()
-        return! sendFollowingRedirectsAsync ct connection requestMessage |> ensureSuccessCode
+        return! connection.Invoker.SendAsync (requestMessage, ct) |> ensureSuccessCode
     }
 
     let private getAsync ct (connection : GraphQLClientConnection) (serverUrl : string) (httpHeaders : seq<string * string>) = task {
@@ -184,7 +84,7 @@ module GraphQLClient =
         // The caller's headers go first, so that a preflight header among them is kept
         addHeaders httpHeaders requestMessage
         addPreflightHeader connection requestMessage
-        return! sendFollowingRedirectsAsync ct connection requestMessage |> ensureSuccessCode
+        return! connection.Invoker.SendAsync (requestMessage, ct) |> ensureSuccessCode
     }
 
     /// Sends a request to a GraphQL server asynchronously.

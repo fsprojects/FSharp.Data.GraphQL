@@ -11,19 +11,17 @@ open System.Net.Http
 /// </summary>
 /// <remarks>
 /// <para>
-/// <see cref="GraphQLClient"/> follows a redirect of a server itself and sends the custom HTTP headers of a request, such as an
-/// API key, only to the origin (scheme, host and port) they were meant for, never to another one. That works only when the
-/// <see cref="HttpMessageInvoker"/> of the connection returns a redirect instead of following it.
+/// A connection created without an invoker keeps the custom HTTP headers of a request, such as an API key, from a server of
+/// another origin (scheme, host and port) than the one the request is sent to: its <see cref="HttpClient"/> follows a redirect
+/// there without them. It follows <c>307</c> and <c>308</c> redirects, and <c>300</c> to <c>303</c> ones of a <c>GET</c>
+/// request only, because they turn a <c>POST</c> request into a <c>GET</c> one without its query. In a browser the redirects
+/// are left to the browser.
 /// </para>
 /// <para>
-/// The invoker that the connection creates for itself returns it. Create the <see cref="HttpClient"/> of the caller with
-/// <c>AllowAutoRedirect = false</c> as well, for example through <c>new HttpClientHandler (AllowAutoRedirect = false)</c> or
-/// <c>new SocketsHttpHandler (AllowAutoRedirect = false)</c>: an invoker that follows redirects forwards every header of the
-/// request but <c>Authorization</c> to the server it redirects to.
-/// </para>
-/// <para>
-/// A default header of an <see cref="HttpClient"/> goes with every request it sends, redirected or not, so it reaches the
-/// server of a redirect whichever origin that is. Keep an API key out of it, and pass it with the headers of the request.
+/// A connection built on an <see cref="HttpClient"/>, an <see cref="HttpMessageInvoker"/> or an <see cref="IHttpClientFactory"/>
+/// of the caller keeps the redirect policy of that invoker. By default an <see cref="HttpClient"/> forwards every header of a
+/// request but <c>Authorization</c> to the server it is redirected to, so create it with <c>AllowAutoRedirect = false</c>, which
+/// makes a redirected request fail, when the headers must not reach another server.
 /// </para>
 /// </remarks>
 [<AllowNullLiteral>]
@@ -47,10 +45,9 @@ type GraphQLClientConnection(invoker : HttpMessageInvoker, ownsInvoker : bool) =
     /// This instance is owned by the <see cref="GraphQLClientConnection"/>, being disposed when the connection is disposed.
     /// </summary>
     /// <remarks>
-    /// The <see cref="HttpClient"/> does not follow redirects by itself, because it would send every header of a request to the
-    /// server it is redirected to, whichever one that is: <see cref="GraphQLClient"/> follows them instead.
+    /// The <see cref="HttpClient"/> follows redirects without sending the headers of a request to another origin.
     /// </remarks>
-    new() = new GraphQLClientConnection(new HttpClient(new HttpClientHandler(AllowAutoRedirect = false)), true)
+    new() = new GraphQLClientConnection(RedirectHandler.CreateHttpClient(), true)
 
     /// The System.Net.Http.HttpMessageInvoker used by this connection.
     member _.Invoker = invoker
