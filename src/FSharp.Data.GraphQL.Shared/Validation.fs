@@ -335,15 +335,28 @@ module Ast =
             |> ValueOption.map _.TypeCondition
             |> ValueOption.defaultValue x.ParentType
 
+    /// Whether the type is the root type of queries, the only one that has __schema and __type
     let private isQueryType (schemaInfo : SchemaInfo) (itype : IntrospectionType) =
         schemaInfo.QueryType
         |> ValueOption.exists (fun queryType -> queryType.Name = itype.Name)
 
     /// <summary>
-    /// The fields that the query type has without declaring them, so that the introspection does not list them,
+    /// <para>
+    /// The definition of <c>__schema</c> or <c>__type</c> on the query type. The type has these fields without declaring them,
+    /// so the introspection does not list them,
     /// see <see href="https://spec.graphql.org/October2021/#sec-Schema-Introspection"/>.
+    /// </para>
+    /// <para>
+    /// Without a definition such a field has no type and no arguments in the selection information, so no rule sees what is
+    /// selected below it or passed to it. <c>__typename</c> is not here: every composite type has it, and it takes nothing
+    /// and has nothing below it.
+    /// </para>
+    /// <para>
+    /// There is none for another name or another parent type, and none when the schema lacks a type of the definition.
+    /// </para>
     /// </summary>
     let private tryFindMetaField (schemaInfo : SchemaInfo) (parentType : IntrospectionType) (name : string) =
+        /// A field of the introspection with the asked name, described the way the schema describes its own fields
         let metaField (fieldType : IntrospectionTypeRef) (args : IntrospectionInputVal[]) : IntrospectionField = {
             Name = name
             Description = ValueNone
@@ -352,14 +365,17 @@ module Ast =
             IsDeprecated = false
             DeprecationReason = ValueNone
         }
+        /// A reference to the type of the given name, when the schema has it
         let tryNamedRef (typeName : string) =
             schemaInfo.TryGetTypeByName typeName
             |> ValueOption.ofOption
             |> ValueOption.map IntrospectionTypeRef.Named
         match name with
+        // __schema: __Schema!
         | "__schema" when isQueryType schemaInfo parentType ->
             tryNamedRef "__Schema"
             |> ValueOption.map (fun schemaType -> metaField (IntrospectionTypeRef.NonNull schemaType) [||])
+        // __type (name: String!): __Type, which is nullable, as there may be no type of that name
         | "__type" when isQueryType schemaInfo parentType -> voption {
             let! typeType = tryNamedRef "__Type"
             let! stringType = tryNamedRef "String"
