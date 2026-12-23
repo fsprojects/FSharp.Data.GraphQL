@@ -344,7 +344,7 @@ module Ast =
     /// <para>
     /// The definition of <c>__schema</c> or <c>__type</c> on the query type. The type has these fields without declaring them,
     /// so the introspection does not list them,
-    /// see <see href="https://spec.graphql.org/October2021/#sec-Schema-Introspection"/>.
+    /// see <see href="https://spec.graphql.org/September2025/#sec-Schema-Introspection"/>.
     /// </para>
     /// <para>
     /// Without a definition such a field has no type and no arguments in the selection information, so no rule sees what is
@@ -1668,7 +1668,8 @@ module Ast =
                 })
                 |> Map.ofList
             def.SelectionSet
-            |> ValidationResult.collect (checkVariableUsageAllowedOnSelection ctx.Schema varNamesAndTypeRefs []))
+            |> ValidationResult.collect (checkVariableUsageAllowedOnSelection ctx.Schema varNamesAndTypeRefs [])
+        )
 
     let private isIncrementalDirective (directive : Directive) = directive.Name = "defer" || directive.Name = "stream"
 
