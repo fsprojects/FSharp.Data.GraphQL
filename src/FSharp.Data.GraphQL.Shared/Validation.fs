@@ -335,6 +335,62 @@ module Ast =
             |> ValueOption.map _.TypeCondition
             |> ValueOption.defaultValue x.ParentType
 
+    /// Whether the type is the root type of queries, the only one that has __schema and __type
+    let private isQueryType (schemaInfo : SchemaInfo) (itype : IntrospectionType) =
+        schemaInfo.QueryType
+        |> ValueOption.exists (fun queryType -> queryType.Name = itype.Name)
+
+    /// <summary>
+    /// <para>
+    /// The definition of <c>__schema</c> or <c>__type</c> on the query type. The type has these fields without declaring them,
+    /// so the introspection does not list them,
+    /// see <see href="https://spec.graphql.org/September2025/#sec-Schema-Introspection"/>.
+    /// </para>
+    /// <para>
+    /// Without a definition such a field has no type and no arguments in the selection information, so no rule sees what is
+    /// selected below it or passed to it. <c>__typename</c> is not here: every composite type has it, and it takes nothing
+    /// and has nothing below it.
+    /// </para>
+    /// <para>
+    /// There is none for another name or another parent type, and none when the schema lacks a type of the definition.
+    /// </para>
+    /// </summary>
+    let private tryFindMetaField (schemaInfo : SchemaInfo) (parentType : IntrospectionType) (name : string) =
+        /// A field of the introspection with the asked name, described the way the schema describes its own fields
+        let metaField (fieldType : IntrospectionTypeRef) (args : IntrospectionInputVal[]) : IntrospectionField = {
+            Name = name
+            Description = ValueNone
+            Args = args
+            Type = fieldType
+            IsDeprecated = false
+            DeprecationReason = ValueNone
+        }
+
+        /// A reference to the type of the given name, when the schema has it
+        let tryNamedRef (typeName : string) =
+            schemaInfo.TryGetTypeByName typeName
+            |> ValueOption.ofOption
+            |> ValueOption.map IntrospectionTypeRef.Named
+
+        match name with
+        // __schema: __Schema!
+        | "__schema" when isQueryType schemaInfo parentType ->
+            tryNamedRef "__Schema"
+            |> ValueOption.map (fun schemaType -> metaField (IntrospectionTypeRef.NonNull schemaType) [||])
+        // __type (name: String!): __Type, which is nullable, as there may be no type of that name
+        | "__type" when isQueryType schemaInfo parentType -> voption {
+            let! typeType = tryNamedRef "__Type"
+            let! stringType = tryNamedRef "String"
+            let nameArgument = {
+                Name = "name"
+                Description = ValueNone
+                Type = IntrospectionTypeRef.NonNull stringType
+                DefaultValue = ValueNone
+            }
+            return metaField typeType [| nameArgument |]
+          }
+        | _ -> ValueNone
+
     let private tryFindInArrayOption (finder : 'T -> bool) = ValueOption.bind (Array.vtryFind finder)
 
     let private onAllSelections (ctx : ValidationContext) (onSelection : SelectionInfo -> ValidationResult<GQLProblemDetails>) =
@@ -383,6 +439,7 @@ module Ast =
                 let introspectionField =
                     ctx.FragmentOrParentType.Fields
                     |> tryFindInArrayOption (fun f -> f.Name = field.Name)
+                    |> ValueOption.orElseWith (fun () -> tryFindMetaField ctx.Schema ctx.FragmentOrParentType field.Name)
                 let inputValues = introspectionField |> ValueOption.map (fun f -> f.Args)
                 let fieldTypeRef = introspectionField |> ValueOption.map (fun f -> f.Type)
                 let fieldPath = box field.AliasOrName :: ctx.Path
@@ -536,7 +593,13 @@ module Ast =
 
     let internal validateSelectionFieldTypes (ctx : ValidationContext) =
         onAllSelections ctx (fun selection ->
-            if metaTypeFields.ContainsKey (selection.Field.Name) then
+            // Every composite type has __typename, only the query type has the other fields of the introspection
+            let isMetaField =
+                match selection.Field.Name with
+                | "__schema"
+                | "__type" -> isQueryType ctx.Schema selection.FragmentOrParentType
+                | name -> metaTypeFields.ContainsKey name
+            if isMetaField then
                 Success
             else
                 let exists =
@@ -648,6 +711,24 @@ module Ast =
         | ValueNone -> Success
 
     let internal validateLeafFieldSelections (ctx : ValidationContext) = onAllSelections ctx checkLeafFieldSelection
+
+    /// The definition of the directive, when the schema has one. The rule of the defined directives reports the others
+    let private tryFindDirective (schemaInfo : SchemaInfo) (directive : Directive) =
+        schemaInfo.Directives
+        |> Array.vtryFind (fun definition -> definition.Name = directive.Name)
+
+    /// Checks each of the directives that the schema defines, with its definition
+    let private onKnownDirectives
+        (schemaInfo : SchemaInfo)
+        (directives : Directive list)
+        (check : IntrospectionDirective -> Directive -> ValidationResult<GQLProblemDetails>)
+        =
+        directives
+        |> ValidationResult.collect (fun directive ->
+            match tryFindDirective schemaInfo directive with
+            | ValueSome definition -> check definition directive
+            | ValueNone -> Success
+        )
 
     let private checkFieldArgumentNames (schemaInfo : SchemaInfo) (selection : SelectionInfo) =
         let argumentsValid =
@@ -1547,6 +1628,7 @@ module Ast =
             | _ -> Success)
 
     let rec private checkVariableUsageAllowedOnSelection
+        (schemaInfo : SchemaInfo)
         (varNamesAndTypeRefs : Map<string, VariableDefinition * IntrospectionTypeRef>)
         (visitedFragments : string list)
         (selection : SelectionInfo)
@@ -1558,6 +1640,11 @@ module Ast =
                 match selection.FragmentSpreadName with
                 | ValueSome _ -> selection.FragmentSpreadName.Value :: visitedFragments
                 | ValueNone -> visitedFragments
+            let directivesValid =
+                onKnownDirectives schemaInfo selection.Field.Directives (fun directiveDef directive ->
+                    directive.Arguments
+                    |> checkVariableUsageAllowedOnArguments directiveDef.Args varNamesAndTypeRefs selection.Path
+                )
             match selection.FieldType with
             | ValueSome _ ->
                 let argumentsValid =
@@ -1565,14 +1652,10 @@ module Ast =
                     |> checkVariableUsageAllowedOnArguments selection.InputValues varNamesAndTypeRefs selection.Path
                 let selectionValid =
                     selection.SelectionSet
-                    |> ValidationResult.collect (checkVariableUsageAllowedOnSelection varNamesAndTypeRefs visitedFragments)
-                let directivesValid =
-                    selection.Field.Directives
-                    |> ValidationResult.collect (fun directive ->
-                        directive.Arguments
-                        |> checkVariableUsageAllowedOnArguments selection.InputValues varNamesAndTypeRefs selection.Path)
+                    |> ValidationResult.collect (checkVariableUsageAllowedOnSelection schemaInfo varNamesAndTypeRefs visitedFragments)
                 argumentsValid @@ selectionValid @@ directivesValid
-            | ValueNone -> Success
+            // The directives of a field that the schema does not list, such as __typename, take variables as well
+            | ValueNone -> directivesValid
 
     let internal validateVariableUsagesAllowed (ctx : ValidationContext) =
         ctx.OperationDefinitions
@@ -1585,7 +1668,8 @@ module Ast =
                 })
                 |> Map.ofList
             def.SelectionSet
-            |> ValidationResult.collect (checkVariableUsageAllowedOnSelection varNamesAndTypeRefs []))
+            |> ValidationResult.collect (checkVariableUsageAllowedOnSelection ctx.Schema varNamesAndTypeRefs [])
+        )
 
     let private isIncrementalDirective (directive : Directive) = directive.Name = "defer" || directive.Name = "stream"
 
