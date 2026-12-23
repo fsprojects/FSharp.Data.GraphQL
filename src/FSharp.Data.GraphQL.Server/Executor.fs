@@ -104,7 +104,7 @@ type Executor<'Root>(schema: ISchema<'Root>, middlewares : IExecutorMiddleware s
     // key of a validation result, executors that share a cache could take the results of each other's schemas
     let acceptedLiteralsId =
         let mutable hashCode = HashCode ()
-        for name, namedDef in schema.TypeMap.ToSeq () do
+        for KeyValue (name, namedDef) in schema.TypeMap.Entries do
             match namedDef with
             | :? ScalarDef as scalar ->
                 hashCode.Add name

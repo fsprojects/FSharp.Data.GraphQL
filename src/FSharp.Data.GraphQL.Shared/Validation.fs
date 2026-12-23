@@ -3,6 +3,7 @@
 
 namespace FSharp.Data.GraphQL.Validation
 
+open System
 open System.Collections.Generic
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Ast
@@ -642,7 +643,7 @@ module Ast =
                 if fieldNames.Length <= 1 then
                     Success
                 else
-                    let fieldNamesAsString = System.String.Join (", ", fieldNames)
+                    let fieldNamesAsString = String.Join (", ", fieldNames)
                     match def.Name with
                     | ValueSome operationName ->
                         AstError.AsResult
@@ -1138,7 +1139,7 @@ module Ast =
                             schemaInfo.TryGetTypeByRef tref
                             |> ValueOption.bind _.EnumValues
                             |> ValueOption.exists (
-                                Array.exists (fun value -> System.String.Equals (value.Name, name, System.StringComparison.Ordinal))
+                                Array.exists (fun value -> String.Equals (value.Name, name, StringComparison.Ordinal))
                             )
                         if isValueOfType then Success else canNotCoerce argName
                     | ObjectValue props when tref.Kind = TypeKind.INPUT_OBJECT -> checkInputObject checkVariable tref argName props

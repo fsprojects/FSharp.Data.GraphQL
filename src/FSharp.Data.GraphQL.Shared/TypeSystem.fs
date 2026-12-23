@@ -2271,6 +2271,9 @@ and TypeMap () =
         let overwrite = defaultArg overwrite false
         defs |> Seq.iter (fun def -> this.AddType (def, overwrite))
 
+    /// The entries of the map itself, which are enumerated without allocating a tuple for each of them, unlike those of ToSeq
+    member internal _.Entries = map
+
     /// Converts this type map to a sequence of string * NamedDef values, with the first item being the key.
     member _.ToSeq (?includeDefaultTypes : bool) =
         let includeDefaultTypes = defaultArg includeDefaultTypes true
