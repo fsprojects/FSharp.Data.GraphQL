@@ -152,7 +152,7 @@ type CallableArg =
 type ArgApplication = Expression -> CallableArg -> Expression
 
 let private extractStringValueIfOption =
-    let _, _, (getValue : obj -> obj) = ReflectionHelper.optionOfType typeof<string>
+    let getValue : obj -> obj = (ReflectionHelper.optionOfType typeof<string>).GetValue
     getValue >> string
 
 let private sourceAndMethods track =
@@ -165,7 +165,7 @@ let private extractValueIfOption callable =
     let optionType = typeof<option<_>>.GetGenericTypeDefinition()
     let argType = callable.Argument.Value.GetType()
     if argType.IsGenericType && argType.GetGenericTypeDefinition() = optionType then
-        let _, _, (getValue : obj -> obj) = ReflectionHelper.optionOfType argType.GenericTypeArguments[0]
+        let getValue : obj -> obj = (ReflectionHelper.optionOfType argType.GenericTypeArguments[0]).GetValue
         callable.Argument.Value |> getValue
     else
         callable.Argument.Value

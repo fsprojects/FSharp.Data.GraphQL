@@ -5,6 +5,7 @@
 module internal FSharp.Data.GraphQL.Values
 
 open System
+open System.Collections
 open System.Collections.Generic
 open System.Collections.Immutable
 open System.Diagnostics
@@ -18,13 +19,15 @@ open FSharp.Data.GraphQL.Types
 open FSharp.Data.GraphQL.Types.Patterns
 open FSharp.Data.GraphQL.Validation
 
-/// The value that a type has for nothing: `ValueNone` for a value option, the default for another value type, and null for
-/// an option, whose `None` is null, and for any other reference type.
+/// <summary>
+/// The value that a type has for nothing: <see cref="ValueNone"/> for a value option, the default for another value type,
+/// and <see langword="null"/> for an option, whose <see cref="None"/> is <see langword="null"/>, and for any other
+/// reference type.
+/// </summary>
 let private wrapOptionalNone (outputType : Type) (inputType : Type) =
     if inputType.Name <> outputType.Name then
         if ReflectionHelper.isValueOptionType outputType then
-            let _, valueNone, _ = ReflectionHelper.valueOptionOfType outputType.GenericTypeArguments[0]
-            valueNone
+            (ReflectionHelper.valueOptionOfType outputType.GenericTypeArguments[0]).None
         elif outputType.IsValueType then
             Activator.CreateInstance (outputType)
         else
@@ -71,16 +74,14 @@ let normalizeOptional (outputType : Type) value =
                 && expectedOutputType.IsAssignableFrom inputType
                 && not (ReflectionHelper.isValueOptionType inputType)
             then
-                let some, _, _ = ReflectionHelper.optionOfType expectedOutputType
-                some value
+                (ReflectionHelper.optionOfType expectedOutputType).Some value
             // 'T -> voption<'T>: 3 -> ValueSome 3. An option is not wrapped into a value option, for the same reason
             elif
                 ReflectionHelper.isValueOptionType outputType
                 && expectedOutputType.IsAssignableFrom inputType
                 && not (ReflectionHelper.isOptionType inputType)
             then
-                let valueSome, _, _ = ReflectionHelper.valueOptionOfType expectedOutputType
-                valueSome value
+                (ReflectionHelper.valueOptionOfType expectedOutputType).Some value
             else
                 // The 'T of the type of the value, which only an option or a value option uses below
                 let actualInputType = inputType.GenericTypeArguments.FirstOrDefault ()
@@ -89,15 +90,14 @@ let normalizeOptional (outputType : Type) value =
                     ReflectionHelper.isOptionType inputType
                     && outputType.IsAssignableFrom actualInputType
                 then
-                    let _, _, getValue = ReflectionHelper.optionOfType actualInputType
-                    getValue value
+                    (ReflectionHelper.optionOfType actualInputType).GetValue value
                 // voption<'T> -> 'T: ValueSome 3 -> 3, ValueNone -> null. ValueNone is a structure, so it is not null when boxed
                 elif
                     ReflectionHelper.isValueOptionType inputType
                     && outputType.IsAssignableFrom actualInputType
                 then
-                    let _, valueNone, getValue = ReflectionHelper.valueOptionOfType actualInputType
-                    if value = valueNone then null else getValue value
+                    let actual = ReflectionHelper.valueOptionOfType actualInputType
+                    if value = actual.None then null else actual.GetValue value
                 // option<'T> -> voption<'T>: Some 3 -> ValueSome 3. A variable holds the items of its nullable list as options,
                 // while the list of the definition that they are copied into may have value options for items
                 elif
@@ -105,9 +105,8 @@ let normalizeOptional (outputType : Type) value =
                     && ReflectionHelper.isValueOptionType outputType
                     && expectedOutputType.IsAssignableFrom actualInputType
                 then
-                    let _, _, getValue = ReflectionHelper.optionOfType actualInputType
-                    let valueSome, _, _ = ReflectionHelper.valueOptionOfType expectedOutputType
-                    valueSome (getValue value)
+                    let actual = ReflectionHelper.optionOfType actualInputType
+                    (ReflectionHelper.valueOptionOfType expectedOutputType).Some (actual.GetValue value)
                 // voption<'T> -> option<'T>: ValueSome 3 -> Some 3, ValueNone -> None, which is null. A default value may be
                 // a value option, while the parameter that gets it is an option
                 elif
@@ -115,9 +114,11 @@ let normalizeOptional (outputType : Type) value =
                     && ReflectionHelper.isOptionType outputType
                     && expectedOutputType.IsAssignableFrom actualInputType
                 then
-                    let some, _, _ = ReflectionHelper.optionOfType expectedOutputType
-                    let _, valueNone, getValue = ReflectionHelper.valueOptionOfType actualInputType
-                    if value = valueNone then null else some (getValue value)
+                    let actual = ReflectionHelper.valueOptionOfType actualInputType
+                    if value = actual.None then
+                        null
+                    else
+                        (ReflectionHelper.optionOfType expectedOutputType).Some (actual.GetValue value)
                 // The types do not differ in the option, such as int and string
                 else
                     value
@@ -239,9 +240,9 @@ let private tryGetCollectionItemType (typeDef : InputDef) : voption<Type> =
 /// of the value tells. Only a scalar whose values have the collection type of the definition itself cannot be told from a list.
 /// </remarks>
 [<return : Struct>]
-let private (|ListItems|_|) (collectionType : Type) (value : obj) : voption<System.Collections.IEnumerable> =
+let private (|ListItems|_|) (collectionType : Type) (value : obj) : voption<IEnumerable> =
     match value with
-    | :? System.Collections.IEnumerable as items when
+    | :? IEnumerable as items when
         ReflectionHelper.isListType (items.GetType ())
         || collectionType.IsInstanceOfType items
         ->
@@ -279,7 +280,7 @@ let private createItemNormalizer (itemDef : InputDef) : obj -> Result<obj, IGQLE
 /// <see cref="T:System.Collections.Generic.IEnumerable`1"/> is covariant: a list of options is a sequence of objects as well,
 /// though each of its objects still has to be unwrapped.
 /// </remarks>
-let private createItemTypeCheck (itemType : Type) : System.Collections.IEnumerable -> bool =
+let private createItemTypeCheck (itemType : Type) : IEnumerable -> bool =
     let itemsType = ReflectionHelper.getItemsType itemType
     // An array type is sealed, but arrays are covariant too
     let isCastEnough = itemType.IsSealed && not itemType.IsArray
@@ -308,10 +309,10 @@ let rec private createListConverter
     (collectionType : Type)
     (create : obj -> obj)
     (itemDef : InputDef)
-    : System.Collections.IEnumerable -> Result<obj, IGQLError list> =
+    : IEnumerable -> Result<obj, IGQLError list> =
     let hasItemsOfDefinition = createItemTypeCheck itemDef.Type
     let convertItem = createItemConverter itemDef
-    let buildCollection (items : System.Collections.ICollection) =
+    let buildCollection (items : ICollection) =
         items |> ReflectionHelper.createItemArray itemDef.Type |> collectItems create
     fun items ->
         if not (hasItemsOfDefinition items) then
@@ -366,7 +367,7 @@ let private createCollectionConverter (fieldDef : InputDef) (parameterType : Typ
             fun value ->
                 // The default value of a nullable list is an option, which the parameter gets wrapped again afterwards
                 match Helpers.unwrap value with
-                | :? System.Collections.IEnumerable as items when not (targetType.IsInstanceOfType items) -> create items
+                | :? IEnumerable as items when not (targetType.IsInstanceOfType items) -> create items
                 | value -> value
         )
         |> ValueOption.defaultValue id
@@ -619,7 +620,7 @@ let rec internal compileByType
         let itemType = innerDef.Type
         let createCollection = createListCollection inputDef itemType
         // The collection type of the list may refuse its items
-        let buildCollection (items : System.Collections.ICollection) =
+        let buildCollection (items : ICollection) =
             items |> ReflectionHelper.createItemArray itemType |> collectItems createCollection
         // A variable is coerced by its own type, so its list is converted into the collection type of this one
         let collectionType = inputDef.Type
@@ -713,13 +714,13 @@ type CoerceVariableInputContext = {
 /// Creates the function that wraps an item of a nullable list into the option, or into the value option, that the
 /// definition of the list has for its items. The functions that make the wrappers are looked up once for a list, not for each item.
 let private createNullableItemWrapper (itemType : Type) : obj -> obj =
-    let some, none, _ =
+    let wrapper =
         let valueType = itemType.GenericTypeArguments[0]
         if ReflectionHelper.isValueOptionType itemType then
             ReflectionHelper.valueOptionOfType valueType
         else
             ReflectionHelper.optionOfType valueType
-    fun item -> if item = null then none else some item
+    fun item -> if item = null then wrapper.None else wrapper.Some item
 
 /// The value of a field that the JSON object of a variable does not have.
 let private nullElement = JsonDocument.Parse("null").RootElement
@@ -828,7 +829,7 @@ let rec internal coerceVariableValue (ctx : CoerceVariableContext, inputContext 
                     createNullableItemWrapper innerDef.Type
                 else
                     id
-            let createItemArray (items : System.Collections.ICollection) = ReflectionHelper.createItemArray innerDef.Type items
+            let createItemArray (items : ICollection) = ReflectionHelper.createItemArray innerDef.Type items
 
             let! items =
                 if ctx.Input.ValueKind = JsonValueKind.Array then

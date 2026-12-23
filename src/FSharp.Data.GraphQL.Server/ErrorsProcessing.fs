@@ -7,6 +7,7 @@ open System
 open System.Collections.Generic
 open System.Collections.Immutable
 open System.Collections.ObjectModel
+open System.Linq
 open FsToolkit.ErrorHandling
 
 let getObjectErrors (object: IReadOnlyDictionary<string, Result<'t, IGQLError>>) =
@@ -109,7 +110,10 @@ let getSeqValuesList (items: Result<'t, IGQLError list> seq) =
 /// Gets the values of the results, or the errors of all of them if any of them is an error, as splitSeqErrorsListOnce does.
 /// The values are in the list that they are collected into, for those that copy them into a collection of their own anyway.
 let internal collectSeqValues (items: Result<'t, IGQLError list> seq) : Result<ResizeArray<'t>, IGQLError list> =
-    let values = ResizeArray<'t> ()
+    // The count of a collection is the capacity of the values. A lazy sequence would have to be enumerated to be counted, so
+    // its capacity is zero, which the values grow from
+    let _, capacity = items.TryGetNonEnumeratedCount ()
+    let values = ResizeArray<'t> capacity
     let errors = ResizeArray<IGQLError> ()
     // Not told by the number of errors: an item that fails without any would disappear from the values
     let mutable failed = false

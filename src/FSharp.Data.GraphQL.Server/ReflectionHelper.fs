@@ -4,6 +4,7 @@
 namespace FSharp.Data.GraphQL
 
 open System
+open System.Collections
 open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Collections.Immutable
@@ -194,7 +195,7 @@ module internal ReflectionHelper =
 
     /// Puts the items of a type, which are held as objects, into an array of that type. It copies all of them at once,
     /// as setting them one by one checks the type of the array for each item.
-    let createItemArray (itemType : Type) (items : System.Collections.ICollection) : obj =
+    let createItemArray (itemType : Type) (items : ICollection) : obj =
         let array = Array.CreateInstance (itemType, items.Count)
         items.CopyTo (array, 0)
         array
@@ -291,7 +292,7 @@ module internal ReflectionHelper =
         tryBind (fun () -> collectionType.GetConstructor [| getItemsType itemType |])
         // A constructor that takes any object, such as one to synchronize on, accepts the items too, but not as the items
         |> ValueOption.filter (fun constructor ->
-            constructor.GetParameters().[0].ParameterType.IsAssignableTo typeof<System.Collections.IEnumerable>
+            constructor.GetParameters().[0].ParameterType.IsAssignableTo typeof<IEnumerable>
         )
         |> ValueOption.map (fun constructor -> fun items -> constructor.Invoke [| items |])
 

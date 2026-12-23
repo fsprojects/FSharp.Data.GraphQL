@@ -154,7 +154,8 @@ let private anyType =
             match input with
             | InputParameterValue.Variable element -> Ok (box (element.GetString ()))
             | InputParameterValue.InlineConstant (Ast.StringValue value) -> Ok (box value)
-            | _ -> Error "Only strings are values of Any" : Result<obj, string>),
+            | _ -> Error "Only strings are values of Any" : Result<obj, string>
+        ),
         Some
     )
 

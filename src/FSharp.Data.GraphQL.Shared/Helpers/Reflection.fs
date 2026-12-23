@@ -24,8 +24,7 @@ module internal ReflectionHelper =
 
     let private optionGenericTypeInfo = typedefof<_ option>.GetTypeInfo()
     /// <summary>
-    /// Returns pair of function constructors for `some(value)` and `none`
-    /// used to create option of type <paramref name="t"/> given at runtime.
+    /// Returns the functions that make an option of the type given at runtime and take the value out of one.
     /// </summary>
     /// <param name="t">Type used for result option constructors as type param</param>
     let optionOfType t =
@@ -55,12 +54,11 @@ module internal ReflectionHelper =
                     then x.GetValue(input)
                     else input
                 else input
-        (some, none, value)
+        struct {| Some = some; None = none; GetValue = value |}
 
     let private valueOptionGenericTypeInfo = typedefof<_ voption>.GetTypeInfo()
     /// <summary>
-    /// Returns pair of function constructors for `some(value)` and `none`
-    /// used to create option of type <paramref name="t"/> given at runtime.
+    /// Returns the functions that make a value option of the type given at runtime and take the value out of one.
     /// </summary>
     /// <param name="t">Type used for result option constructors as type param</param>
     let valueOptionOfType t =
@@ -90,7 +88,7 @@ module internal ReflectionHelper =
                     then x.GetValue(input)
                     else input
                 else input
-        (some, none, value)
+        struct {| Some = some; None = none; GetValue = value |}
 
     /// <summary>
     /// Returns pair of function constructors for `include(value)` and `skip`

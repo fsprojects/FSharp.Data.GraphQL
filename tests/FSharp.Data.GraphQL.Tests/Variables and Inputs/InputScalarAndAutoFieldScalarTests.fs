@@ -280,7 +280,8 @@ let private FailingScalar =
                         member _.Message = scalarFailure.Message
                         member _.Exception = scalarFailure }
                     :> IGQLError
-                ]),
+                ]
+            ),
         coerceOutput = (fun _ -> None)
     )
 
