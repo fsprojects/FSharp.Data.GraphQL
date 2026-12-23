@@ -892,7 +892,8 @@ module Ast =
                 AstError.AsResult (
                     $"Directive '%s{directiveDef.Name}' %s{describeTarget ()} does not have an argument named '%s{arg.Name}' in its definition.",
                     path
-                ))
+                )
+        )
 
     let private checkFieldArgumentNames (schemaInfo : SchemaInfo) (selection : SelectionInfo) =
         let argumentsValid =
@@ -983,7 +984,8 @@ module Ast =
                         $"Argument '%s{argDef.Name}' of directive '%s{directiveDef.Name}' %s{describeTarget ()} is required and does not have a default value.",
                         path
                     )
-            | _ -> Success)
+            | _ -> Success
+        )
 
     let private checkRequiredArguments (schemaInfo : SchemaInfo) (selection : SelectionInfo) =
         let inputsValid =
@@ -1945,14 +1947,16 @@ module Ast =
                 |> ValidationResult.collect (fun (KeyValue (name, field)) ->
                     match inputFields |> Array.vtryFind (fun x -> x.Name = name) with
                     | ValueSome input -> check input.Type input.DefaultValue.IsSome field
-                    | ValueNone -> Success)
+                    | ValueNone -> Success
+                )
             | _ -> Success
 
         args
         |> ValidationResult.collect (fun arg ->
             match inputs |> Array.vtryFind (fun x -> x.Name = arg.Name) with
             | ValueSome input -> check input.Type input.DefaultValue.IsSome arg.Value
-            | ValueNone -> Success)
+            | ValueNone -> Success
+        )
 
     let rec private checkVariableUsageAllowedOnSelection
         (schemaInfo : SchemaInfo)
