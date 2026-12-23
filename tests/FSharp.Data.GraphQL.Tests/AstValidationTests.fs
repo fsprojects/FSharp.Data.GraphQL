@@ -1625,7 +1625,7 @@ let ``Validation should treat a non-null input with a default value as optional 
     validate "{ count }" |> equals Success
     validate "{ count(filter: { required: 1 }, limit: 1) }" |> equals Success
     // The default value of the position makes a variable of the nullable type valid,
-    // see https://spec.graphql.org/October2021/#sec-All-Variable-Usages-are-Allowed
+    // see https://spec.graphql.org/September2025/#sec-All-Variable-Usages-Are-Allowed
     validate "query q($limit: Int) { count(limit: $limit) }" |> equals Success
 
     validate "{ count(filter: { defaulted: 1 }) }"
