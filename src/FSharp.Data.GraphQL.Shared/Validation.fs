@@ -6,6 +6,7 @@ namespace FSharp.Data.GraphQL.Validation
 open System
 open System.Collections.Frozen
 open System.Collections.Generic
+open System.Linq
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Ast
 open FSharp.Data.GraphQL.Extensions
@@ -926,16 +927,26 @@ module Ast =
 
     /// Checks that no argument is passed twice, where the errors name what takes the arguments
     let private checkArgumentUniqueness (fieldOrDirective : string) (path : FieldPath) (args : Argument list) =
-        args
-        |> List.countBy _.Name
-        |> ValidationResult.collect (fun (name, length) ->
-            if length > 1 then
-                AstError.AsResult (
-                    $"There are %i{length} arguments with name '%s{name}' defined in %s{fieldOrDirective}. Field arguments must be unique.",
-                    path
-                )
+        match args with
+        // Nothing can repeat, so nothing is built for most of the fields and directives of a document
+        | []
+        | [ _ ] -> Success
+        | _ ->
+            let names = HashSet<string> (StringComparer.Ordinal)
+            if args |> List.forall (fun arg -> names.Add arg.Name) then
+                Success
             else
-                Success)
+                // The arguments are grouped for the errors only
+                args.ToLookup ((fun arg -> arg.Name), StringComparer.Ordinal)
+                |> ValidationResult.collect (fun arguments ->
+                    match arguments.Count () with
+                    | 1 -> Success
+                    | length ->
+                        AstError.AsResult (
+                            $"There are %i{length} arguments with name '%s{arguments.Key}' defined in %s{fieldOrDirective}. Field arguments must be unique.",
+                            path
+                        )
+                )
 
     let private checkDirectiveArgumentUniqueness (path : FieldPath) (directives : Directive list) =
         directives
@@ -1974,10 +1985,13 @@ module Ast =
             | ValueNone -> directivesValid
 
     let internal validateVariableUsagesAllowed (ctx : ValidationContext) =
-        let fragments =
-            getFragmentDefinitions ctx.Document
-            |> Seq.map (fun fragment -> fragment.Name.Value, fragment)
-            |> Map.ofSeq
+        let fragmentDefinitions = getFragmentDefinitions ctx.Document
+        // At most one entry per definition, so the dictionary never has to grow. The first definition of a name is the one that a
+        // spread gets, as everywhere that a fragment is looked up
+        let fragments = Dictionary<string, FragmentDefinition> (fragmentDefinitions.Length, StringComparer.Ordinal)
+        for fragment in fragmentDefinitions do
+            if not (fragments.ContainsKey fragment.Name.Value) then
+                fragments.Add (fragment.Name.Value, fragment)
         ctx.OperationDefinitions
         |> ValidationResult.collect (fun def ->
             let varNamesAndTypeRefs =
@@ -1997,7 +2011,9 @@ module Ast =
                 /// The fragment of a spread that has not been followed for this operation yet
                 let followSpread (name : string) =
                     if followed.Add name then
-                        fragments |> Map.vtryFind name
+                        match fragments.TryGetValue name with
+                        | true, fragment -> ValueSome fragment
+                        | false, _ -> ValueNone
                     else
                         ValueNone
 
