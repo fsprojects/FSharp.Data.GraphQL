@@ -830,6 +830,8 @@ module Ast =
         (check : FieldPath -> (unit -> string) -> Directive list -> ValidationResult<GQLProblemDetails>)
         (definition : Definition)
         =
+        /// Checks the directives of the inline fragments and spreads at every depth of the selections. Those of the fields are
+        /// not checked here
         let rec onSelections (path : FieldPath) (selectionSet : Selection list) =
             selectionSet
             |> ValidationResult.collect (function
@@ -844,7 +846,10 @@ module Ast =
                     | ValueNone -> spreadValid
             )
 
+        /// Checks the directives of the fragment itself and those below it. The errors have the path of the place that reached
+        /// the fragment: of the spread that was followed, or of the definition
         and onFragment (path : FieldPath) (fragment : FragmentDefinition) =
+            /// How an error names the fragment that the directive is on
             let describeTarget () =
                 match fragment.Name with
                 | ValueSome name -> $"on fragment '%s{name}'"
@@ -905,6 +910,7 @@ module Ast =
                     ))
         let directivesValid =
             onKnownDirectives schemaInfo selection.Field.Directives (fun directiveDef directive ->
+                /// How an error names the field that the directive is on
                 let describeTarget () = $"of field '%s{selection.Field.Name}' of type '%s{selection.FragmentOrParentType.Name}'"
                 checkDirectiveArgumentNames selection.Path describeTarget directiveDef directive
             )
@@ -985,6 +991,7 @@ module Ast =
                 | _ -> Success)
         let directivesValid =
             onKnownDirectives schemaInfo selection.Field.Directives (fun directiveDef directive ->
+                /// How an error names the field that the directive is on
                 let describeTarget () = $"of field '%s{selection.Field.Name}' of type '%s{selection.FragmentOrParentType.Name}'"
                 checkRequiredDirectiveArguments selection.Path describeTarget directiveDef directive
             )
@@ -995,6 +1002,7 @@ module Ast =
             onKnownDirectives ctx.Schema directives (checkRequiredDirectiveArguments path describeTarget)
         )
         @@ onAllSelections ctx (checkRequiredArguments ctx.Schema)
+
     let internal validateFragmentNameUniqueness (ctx : ValidationContext) =
         let counts = Dictionary<string, int> ()
         ctx.FragmentDefinitions
@@ -1197,7 +1205,7 @@ module Ast =
 
     let internal validateFragmentSpreadIsPossible (ctx : ValidationContext) = onAllSelections ctx checkFragmentSpreadIsPossibleInSelection
 
-    let private canNotCoerce (path : FieldPath) (argName : string) =
+    let private canNotCoerceError (path : FieldPath) (argName : string) =
         AstError.AsResult (
             $"Argument field or value named '%s{argName}' can not be coerced. It does not match a valid literal representation for the type.",
             path
@@ -1209,6 +1217,7 @@ module Ast =
         (path : FieldPath)
         (checkVariable : string -> string -> ValidationResult<GQLProblemDetails>)
         =
+        /// Checks one value against the type of its place, going into the items of lists and the fields of input objects
         let rec check (tref : IntrospectionTypeRef) (argName : string) (value : InputValue) =
             match value with
             | NullValue when tref.Kind = TypeKind.NON_NULL ->
@@ -1228,7 +1237,7 @@ module Ast =
             | _ ->
                 match schemaInfo.TryGetAcceptedLiterals tref with
                 | ValueSome acceptedLiterals when acceptedLiterals.HasFlag value.LiteralKind -> Success
-                | ValueSome _ -> canNotCoerce path argName
+                | ValueSome _ -> canNotCoerceError path argName
                 | ValueNone ->
                     match value with
                     | EnumValue name when tref.Kind = TypeKind.ENUM ->
@@ -1239,10 +1248,12 @@ module Ast =
                             |> ValueOption.exists (
                                 Array.exists (fun value -> String.Equals (value.Name, name, StringComparison.Ordinal))
                             )
-                        if isValueOfType then Success else canNotCoerce path argName
+                        if isValueOfType then Success else canNotCoerceError path argName
                     | ObjectValue props when tref.Kind = TypeKind.INPUT_OBJECT -> checkInputObject tref argName props
-                    | _ -> canNotCoerce path argName
+                    | _ -> canNotCoerceError path argName
 
+        /// Checks an object literal against its input object type: the required fields are there, there are no unknown ones,
+        /// and each value can be coerced to the type of its field
         and checkInputObject (tref : IntrospectionTypeRef) (argName : string) (props : Map<string, InputValue>) =
             let inputFields =
                 schemaInfo.TryGetTypeByRef tref
@@ -1296,7 +1307,7 @@ module Ast =
         | ValueSome { Type = variableType; DefaultValue = Some defaultValue } ->
             match schemaInfo.TryGetInputType variableType with
             | Some typeRef -> checkIsCoercible schemaInfo path (fun _ _ -> Success) typeRef argName defaultValue
-            | None -> canNotCoerce path argName
+            | None -> canNotCoerceError path argName
         | _ -> Success
 
     /// Checks the argument values against the inputs that take them, leaving each variable that they reference to the given check.
@@ -1322,10 +1333,13 @@ module Ast =
                 match def with
                 | OperationDefinitionInfo odef -> struct (odef.Definition.VariableDefinitions, odef.SelectionSet)
                 | FragmentDefinitionInfo fdef -> struct ([], fdef.SelectionSet)
+            /// Checks arguments against their inputs, where a variable stands for the default value of its definition
             let check (path : FieldPath) (inputs : IntrospectionInputVal[]) (arguments : Argument list) =
                 checkArgumentValues ctx.Schema (checkVariableDefault ctx.Schema variables path) path inputs arguments
+            /// Checks the argument values of each of the directives that the schema defines
             let checkDirectives (path : FieldPath) (directives : Directive list) =
                 onKnownDirectives ctx.Schema directives (fun directiveDef directive -> check path directiveDef.Args directive.Arguments)
+            /// Checks the argument values of a field and of its directives
             let checkSelection (selection : SelectionInfo) =
                 let argumentsValid = check selection.Path selection.InputValues selection.Field.Arguments
                 argumentsValid @@ checkDirectives selection.Path selection.Field.Directives
@@ -1841,7 +1855,7 @@ module Ast =
         =
         match varNamesAndTypeRefs.TryFind (varName) with
         | Some (varDef, variableTypeRef) ->
-            // Built only when the usage is not allowed
+            /// The error of a usage that is not allowed, built only when there is one
             let err () =
                 AstError.AsResult (
                     $"A variable '$%s{varName}' can not be used in its reference. The type of the variable definition is not compatible with the type of its reference.",
@@ -1884,6 +1898,7 @@ module Ast =
         (path : FieldPath)
         (args : Argument list)
         =
+        /// Checks the variable that stands at a place, or looks for variables in the list or object literal that stands there
         let rec check (locationTypeRef : IntrospectionTypeRef) (hasLocationDefaultValue : bool) (value : InputValue) =
             match value with
             | VariableName varName ->
@@ -1892,6 +1907,8 @@ module Ast =
             | ObjectValue _ -> checkHeld locationTypeRef value
             | _ -> Success
 
+        /// Checks what a list or an object literal holds against the types of the items of the list or of the fields of the
+        /// input object. A literal at a place of another type is left to the rule of input values
         and checkHeld (locationTypeRef : IntrospectionTypeRef) (value : InputValue) =
             match locationTypeRef.Kind, value with
             | TypeKind.NON_NULL, _ when locationTypeRef.OfType.IsSome -> checkHeld locationTypeRef.OfType.Value value
@@ -1967,7 +1984,8 @@ module Ast =
                 Success
             else
                 // The variables are those of the operation, so the fragments that it reaches are followed, each of them once
-                let followed = HashSet<string> (System.StringComparer.Ordinal)
+                let followed = HashSet<string> (StringComparer.Ordinal)
+                /// The fragment of a spread that has not been followed for this operation yet
                 let followSpread (name : string) =
                     if followed.Add name then
                         fragments |> Map.vtryFind name
