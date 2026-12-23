@@ -1523,8 +1523,10 @@ module Ast =
                     | ValueNone, false ->
                         AstError.AsResult (
                             $"A variable '$%s{var.VariableName}' has a default value that refers to a variable. A default value must be a constant."
-                        ))
-            | _ -> Success)
+                        )
+                )
+            | _ -> Success
+        )
 
     /// <summary>
     /// Looks for the variables that a value refers to, those that are items of its lists and fields of its input objects at any

@@ -260,7 +260,7 @@ let ``Planning must handle inline fragment with non-matching type condition in u
     // THE PROBLEM:
     // ============
     // When an inline fragment's type condition does NOT match any type in the union,
-    // the validation rejects the document, see https://spec.graphql.org/October2021/#sec-Fragment-spread-is-possible.
+    // the validation rejects the document, see https://spec.graphql.org/September2025/#sec-Fragment-Spread-Is-Possible.
     // The planner must not depend on that: for it the fragment simply never matches.
     //
     // Example: Querying for Robot fields on a Person|Animal union

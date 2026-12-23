@@ -11,6 +11,7 @@ open FSharp.Data.GraphQL.Types
 open FSharp.Data.GraphQL.Execution
 open FSharp.Data.GraphQL.Ast
 open FSharp.Data.GraphQL.Validation
+open FSharp.Data.GraphQL.Validation.Ast
 open FSharp.Data.GraphQL.Parser
 open FSharp.Data.GraphQL.Planning
 
@@ -98,7 +99,7 @@ type Executor<'Root>(schema: ISchema<'Root>, middlewares : IExecutorMiddleware s
         runMiddlewares _.PostCompileSchema (upcast schema) ignore
         match Validation.Types.validateTypeMap schema.TypeMap with
         | Success -> ()
-        | ValidationError errors -> raise (GQLMessageException (System.String.Join("\n", errors)))
+        | ValidationError errors -> raise (GQLMessageException (String.Join("\n", errors)))
 
     // Validation depends on the literals that the types declare, but the introspection does not tell them. Without them in the
     // key of a validation result, executors that share a cache could take the results of each other's schemas
@@ -177,7 +178,7 @@ type Executor<'Root>(schema: ISchema<'Root>, middlewares : IExecutorMiddleware s
                 do!
                     let schemaId = HashCode.Combine (schema.Introspected.GetHashCode(), acceptedLiteralsId)
                     let key = { DocumentId = documentId; SchemaId = schemaId }
-                    let producer = fun () -> Validation.Ast.validateDocumentAgainstSchema schema ast
+                    let producer = fun () -> validateDocumentAgainstSchema schema ast
                     validationCache.GetOrAdd producer key
                 let planningCtx =
                     { Schema = schema
