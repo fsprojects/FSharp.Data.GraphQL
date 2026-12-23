@@ -248,13 +248,13 @@ module Cursor =
     /// </summary>
     /// <param name="cursor">The cursor string to decode (expected to be a Global ID).</param>
     /// <returns>
-    /// The decoded offset, or <c>ValueNone</c> if the cursor is malformed: it is not a Global ID with the
+    /// The decoded offset, or <see cref="ValueNone"/> if the cursor is malformed: it is not a Global ID with the
     /// <see cref="Prefix"/> type name, or its local ID is not a non-negative <see cref="T:System.Int32"/>
     /// written in ASCII decimal digits only, without a sign, whitespace or separators.
     /// </returns>
     /// <remarks>
     /// The cursor usually comes from the client, so this function never throws on malformed input.
-    /// A resolver can report <c>ValueNone</c> to the client as a GraphQL error by raising
+    /// A resolver can report <see cref="ValueNone"/> to the client as a GraphQL error by raising
     /// <see cref="T:FSharp.Data.GraphQL.GQLMessageException"/>.
     /// </remarks>
     /// <seealso cref="toOffset"/>
