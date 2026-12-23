@@ -58,10 +58,11 @@ let ensureInputCoercionError (errorSource : ErrorSource) (message : string) (``t
             equals name (unbox extensions[CustomErrorFields.ArgumentName])
             equals ``type`` (unbox extensions[CustomErrorFields.ArgumentType])
 
-/// Checks the path of the error of an input object, unless no path is expected
+/// Checks the path of the error of an input object. An empty one means that the error must not have a path
 let private ensureInputObjectPath (expected : FieldPath) (extensions : IReadOnlyDictionary<string, obj>) =
-    if not expected.IsEmpty then
-        equals expected (unbox extensions[CustomErrorFields.Path])
+    match extensions.TryGetValue CustomErrorFields.Path with
+    | true, actual -> equals expected (unbox actual)
+    | false, _ -> equals expected []
 
 let ensureInputObjectFieldCoercionError
     (errorSource : ErrorSource)
