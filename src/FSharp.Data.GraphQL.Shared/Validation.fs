@@ -4,6 +4,7 @@
 namespace FSharp.Data.GraphQL.Validation
 
 open System
+open System.Collections.Frozen
 open System.Collections.Generic
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Ast
@@ -168,15 +169,16 @@ module Ast =
     /// The literals that the scalars of the GraphQL specification accept. Unlike those of a custom scalar, they are known for
     /// any schema, by the names of the scalars alone.
     let private specifiedScalarLiterals =
-        seq<ScalarDef> {
-            IntType
-            FloatType
-            StringType
-            BooleanType
-            IDType
-        }
-        |> Seq.map (fun scalar -> scalar.Name, scalar.AcceptedLiterals)
-        |> Map.ofSeq
+        let scalars =
+            seq<ScalarDef> {
+                IntType
+                FloatType
+                StringType
+                BooleanType
+                IDType
+            }
+        // Built once and read for each literal of a schema that is known by its introspection only
+        scalars.ToFrozenDictionary ((fun scalar -> scalar.Name), (fun scalar -> scalar.AcceptedLiterals), StringComparer.Ordinal)
 
     type SchemaInfo = {
         SchemaTypes : Map<string, IntrospectionType>
@@ -209,7 +211,11 @@ module Ast =
             // Without the definition of a custom scalar only its server can tell which literals it accepts
             | ValueNone, TypeKind.SCALAR ->
                 tref.Name
-                |> ValueOption.bind (specifiedScalarLiterals.TryFind >> ValueOption.ofOption)
+                |> ValueOption.bind (fun name ->
+                    match specifiedScalarLiterals.TryGetValue name with
+                    | true, literals -> ValueSome literals
+                    | false, _ -> ValueNone
+                )
                 |> ValueOption.defaultValue InputLiteralKinds.Any
                 |> ValueSome
             // An input object has at least one field, so a type without fields is a custom input type, such as ObjectListFilter
@@ -1190,17 +1196,16 @@ module Ast =
             let canCoerceProps =
                 // Looked up by name for each field of the literal, so that an object with all the fields of a large type is not
                 // compared with the square of their number
-                let fieldTypes =
-                    inputFields
-                    |> Seq.map (fun inputField -> inputField.Name, inputField.Type)
-                    |> Map.ofSeq
+                let fieldTypes = Dictionary<string, IntrospectionTypeRef> (inputFields.Length, StringComparer.Ordinal)
+                for inputField in inputFields do
+                    fieldTypes[inputField.Name] <- inputField.Type
                 props
-                |> ValidationResult.collect (fun kvp ->
-                    match fieldTypes |> Map.vtryFind kvp.Key with
-                    | ValueSome fieldType -> checkIsCoercible checkVariable fieldType kvp.Key kvp.Value
-                    | ValueNone ->
+                |> ValidationResult.collect (fun (KeyValue (name, value)) ->
+                    match fieldTypes.TryGetValue name with
+                    | true, fieldType -> checkIsCoercible checkVariable fieldType name value
+                    | false, _ ->
                         AstError.AsResult (
-                            $"Can not coerce argument '%s{argName}'. The field '%s{kvp.Key}' is not a valid field in the argument definition.",
+                            $"Can not coerce argument '%s{argName}'. The field '%s{name}' is not a valid field in the argument definition.",
                             selection.Path
                         )
                 )
