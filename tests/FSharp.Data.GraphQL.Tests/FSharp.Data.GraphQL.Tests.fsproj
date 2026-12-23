@@ -66,6 +66,7 @@
     <Compile Include="ParserTests\SyntaxErrorTests.fs" />
     <Compile Include="SchemaTests.fs" />
     <Compile Include="IntrospectionTests.fs" />
+    <Compile Include="ValueLiteralsTests.fs" />
     <Compile Include="PlanningTests.fs" />
     <Compile Include="PropertyTrackerTests.fs" />
     <Compile Include="ExecutionTests.fs" />
@@ -176,7 +177,6 @@
     <Compile Include="ValidationCacheTests\SharedValidationTests.fs" />
     <Compile Include="ValidationCacheTests\ExecutorTests.fs" />
     <Compile Include="AssemblyInfo.fs" />
-    <Compile Include="ValueLiteralsTests.fs" />
   </ItemGroup>
 
   <ItemGroup>
