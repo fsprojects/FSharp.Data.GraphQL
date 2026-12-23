@@ -136,6 +136,10 @@ let ``An option that a scalar gives must be put into the option that holds it an
     Assert.Equal ("Some 3", convert typeof<option<int>> (Some (Some 3)))
     Assert.Equal ("ValueSome 3", convert typeof<voption<int>> (ValueSome (ValueSome 3)))
 
+    // The option that holds it may be of the other kind
+    Assert.Equal ("ValueSome (Some 3)", convert typeof<voption<option<int>>> (Some 3))
+    Assert.Equal ("Some (ValueSome 3)", convert typeof<option<voption<int>>> (ValueSome 3))
+
     // Nothing is none, however many options the output type has
     Assert.Null (Values.normalizeOptional typeof<option<option<int>>> null)
 
@@ -447,15 +451,25 @@ let ``Single literal must be normalized into the nullable items of its collectio
     executeOn schema "{ numbers(values: 3) }" "{}"
     |> ensureData expected
 
-/// Its values are options themselves, such as a number that may be unknown, so the option of its nullable definition holds an
-/// option. Its values are written as texts, as the literal of a custom scalar is a text
-let private maybeNumberType : ScalarDefinition<option<int>> =
-    let coerceInput (value : InputParameterValue) : Result<option<int>, IGQLError list> =
+/// A scalar whose values are options of numbers themselves. Its numbers are written as texts, as the literal of a custom
+/// scalar is a text
+let private defineNumberOption<'Value> (name : string) (wrap : int -> 'Value) : ScalarDefinition<'Value> =
+    let coerceInput (value : InputParameterValue) : Result<'Value, IGQLError list> =
         match value with
-        | InputParameterValue.InlineConstant (Ast.StringValue text) -> Ok (Some (int text))
-        | InputParameterValue.Variable element -> Ok (Some (int (element.GetString ())))
+        | InputParameterValue.InlineConstant (Ast.StringValue text) -> Ok (wrap (int text))
+        | InputParameterValue.Variable element -> Ok (wrap (int (element.GetString ())))
         | _ -> Error []
-    Define.Scalar ("MaybeNumber", coerceInput, tryUnbox<option<int>>)
+    Define.Scalar (name, coerceInput, tryUnbox<'Value>)
+
+/// Its values are options themselves, such as a number that may be unknown, so the option of its nullable definition holds an
+/// option
+let private maybeNumberType = defineNumberOption "MaybeNumber" Some
+
+let private describeNumberOption =
+    function
+    | Some (Some number) -> $"Some(Some(%i{number}))"
+    | Some None -> "Some(None)"
+    | None -> "None"
 
 let private maybeNumberSchema =
     lazy
@@ -472,12 +486,7 @@ let private maybeNumberSchema =
                 ],
                 fun ctx _ ->
                     ctx.Arg<list<option<option<int>>>> "values"
-                    |> Seq.map (
-                        function
-                        | Some (Some number) -> $"Some(Some(%i{number}))"
-                        | Some None -> "Some(None)"
-                        | None -> "None"
-                    )
+                    |> Seq.map describeNumberOption
                     |> String.concat ", "
             )
         ]
@@ -489,4 +498,81 @@ let ``Nullable items of a scalar that is an option itself must be wrapped into t
     executeOn maybeNumberSchema.Value """{ numbers(values: ["3", null, "2"]) }""" "{}"
     |> ensureData expected
     executeOn maybeNumberSchema.Value "query Numbers($values: [MaybeNumber]!) { numbers(values: $values) }" """{ "values": ["3", null, "2"] }"""
+    |> ensureData expected
+
+/// Like MaybeNumber, but its values are value options
+let private maybeValueNumberType = defineNumberOption "MaybeValueNumber" ValueSome
+
+/// The items of each list are of the other kind of option than the values of their scalar
+let private otherKindSchema =
+    lazy
+        createSchema [
+            Define.Field (
+                "valueOptions",
+                StringType,
+                "",
+                [
+                    Define.Input (
+                        "values",
+                        (ListOf (StructNullable maybeNumberType) : ListOfDef<voption<option<int>>, list<voption<option<int>>>>)
+                    )
+                ],
+                fun ctx _ -> $"""%A{ctx.Arg<list<voption<option<int>>>> "values"}"""
+            )
+            Define.Field (
+                "options",
+                StringType,
+                "",
+                [
+                    Define.Input (
+                        "values",
+                        (ListOf (Nullable maybeValueNumberType) : ListOfDef<option<voption<int>>, list<option<voption<int>>>>)
+                    )
+                ],
+                fun ctx _ -> $"""%A{ctx.Arg<list<option<voption<int>>>> "values"}"""
+            )
+        ]
+
+[<Fact>]
+let ``Nullable items of a scalar that is an option must be wrapped into the options of the other kind`` () =
+    for struct (field, scalar, items, mandatoryItems) in
+        [|
+            struct ("valueOptions",
+                    "MaybeNumber",
+                    "[ValueSome (Some 3); ValueNone; ValueSome (Some 2)]",
+                    "[ValueSome (Some 3); ValueSome (Some 2)]")
+            struct ("options",
+                    "MaybeValueNumber",
+                    "[Some (ValueSome 3); None; Some (ValueSome 2)]",
+                    "[Some (ValueSome 3); Some (ValueSome 2)]")
+        |] do
+        let expected = NameValueLookup.ofList [ field, upcast items ]
+
+        executeOn otherKindSchema.Value $"""{{ %s{field}(values: ["3", null, "2"]) }}""" "{}"
+        |> ensureData expected
+        executeOn otherKindSchema.Value $"query Numbers($values: [%s{scalar}]!) {{ %s{field}(values: $values) }}" """{ "values": ["3", null, "2"] }"""
+        |> ensureData expected
+        // A variable with mandatory items holds the values of the scalar themselves, which are put into the options as well
+        executeOn otherKindSchema.Value $"query Numbers($values: [%s{scalar}!]!) {{ %s{field}(values: $values) }}" """{ "values": ["3", "2"] }"""
+        |> ensureData (NameValueLookup.ofList [ field, upcast mandatoryItems ])
+
+type NestedNumberInput = { Number : option<option<int>> }
+
+/// Its values are options of options, where Some None, written as 0, is not the same as None
+let private nestedNumberType =
+    defineNumberOption "NestedNumber" (fun number -> if number = 0 then Some None else Some (Some number))
+
+let private nestedNumberSchema =
+    lazy
+        let inputType =
+            Define.InputObject<NestedNumberInput> ("NestedNumberInput", [ Define.Input ("number", nestedNumberType) ])
+        createSchema [ inputField "nested" inputType (fun input -> describeNumberOption input.Number) ]
+
+[<Fact>]
+let ``A value of a scalar that is an option of an option must reach the parameter of its input object as it is`` () =
+    let expected = NameValueLookup.ofList [ "nested", upcast "Some(None)" ]
+
+    executeOn nestedNumberSchema.Value """{ nested(input: { number: "0" }) }""" "{}"
+    |> ensureData expected
+    executeOn nestedNumberSchema.Value "query Nested($input: NestedNumberInput!) { nested(input: $input) }" """{ "input": { "number": "0" } }"""
     |> ensureData expected

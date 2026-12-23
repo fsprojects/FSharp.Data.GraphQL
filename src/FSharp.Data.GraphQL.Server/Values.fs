@@ -68,18 +68,21 @@ let normalizeOptional (outputType : Type) value =
             let expectedOutputType = outputType.GenericTypeArguments.FirstOrDefault ()
             // 'T -> option<'T>: 3 -> Some 3, and Some 3 -> Some (Some 3) for an option that a scalar gives. An option of the other
             // kind is not a plain value to put into one, though it is a value of the type obj as well: it is changed into the
-            // option of this kind by the conversions below
+            // option of this kind by the conversions below. It is put into one only when it is of the very type that the output
+            // holds, as the values of a scalar of an option type are: ValueSome 3 -> Some (ValueSome 3)
             if
                 ReflectionHelper.isOptionType outputType
                 && expectedOutputType.IsAssignableFrom inputType
-                && not (ReflectionHelper.isValueOptionType inputType)
+                && (Type.(=) (expectedOutputType, inputType)
+                    || not (ReflectionHelper.isValueOptionType inputType))
             then
                 (ReflectionHelper.optionOfType expectedOutputType).Some value
-            // 'T -> voption<'T>: 3 -> ValueSome 3. An option is not wrapped into a value option, for the same reason
+            // 'T -> voption<'T>: 3 -> ValueSome 3. An option is wrapped into a value option in the same cases only
             elif
                 ReflectionHelper.isValueOptionType outputType
                 && expectedOutputType.IsAssignableFrom inputType
-                && not (ReflectionHelper.isOptionType inputType)
+                && (Type.(=) (expectedOutputType, inputType)
+                    || not (ReflectionHelper.isOptionType inputType))
             then
                 (ReflectionHelper.valueOptionOfType expectedOutputType).Some value
             else
@@ -347,19 +350,24 @@ and private createItemConverter (itemDef : InputDef) : obj -> Result<obj, IGQLEr
 
 /// Creates the function that copies the collection a GraphQL list field builds into the collection type
 /// of the constructor parameter that the field is bound to, when the parameter has another collection type.
-/// The value of a field that is an option is taken out of the option, which the parameter gets wrapped into again afterwards.
+/// The value of a field that is an option is taken out of the option, which the parameter gets wrapped into again afterwards,
+/// unless the parameter takes the value as it is.
 let private createCollectionConverter (fieldDef : InputDef) (parameterType : Type) : obj -> obj =
-    let targetType =
-        let valueType =
-            if ReflectionHelper.isSkippableType parameterType then
-                parameterType.GenericTypeArguments[0]
-            else
-                parameterType
-        ReflectionHelper.unwrapOptions valueType
+    // The type of the value of the parameter, which a skippable parameter holds
+    let valueType =
+        if ReflectionHelper.isSkippableType parameterType then
+            parameterType.GenericTypeArguments[0]
+        else
+            parameterType
+    let targetType = ReflectionHelper.unwrapOptions valueType
     if targetType.IsAssignableFrom (ReflectionHelper.unwrapOptions fieldDef.Type) then
         // The default value of an optional field is an option of the type of the field, which a parameter that is an option
-        // of another type, such as an interface that the collection implements, does not take as it is
-        if ReflectionHelper.isTypeOptional fieldDef.Type then Helpers.unwrap else id
+        // of another type, such as an interface that the collection implements, does not take as it is. What the parameter
+        // takes is left alone: a value of a scalar of an option type, such as Some None, would lose its outer option
+        if ReflectionHelper.isTypeOptional fieldDef.Type then
+            fun value -> if valueType.IsInstanceOfType value then value else Helpers.unwrap value
+        else
+            id
     else
         tryGetCollectionItemType fieldDef
         |> ValueOption.bind (ReflectionHelper.tryCreateCollectionFactory targetType)
