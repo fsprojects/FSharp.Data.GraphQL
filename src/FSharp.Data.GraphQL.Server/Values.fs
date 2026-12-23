@@ -674,7 +674,7 @@ and private coerceVariableInputObject (ctx : CoerceVariableInputContext, getInpu
             |> ImmutableDictionary.CreateRange
 
         // The executor of an input object is shared by all variables and is compiled apart from them, so the errors of its
-        // validator tell the place and the type of whatever it was compiled for
+        // validator tell the variable, the place and the type of whatever it was compiled for
         // An item of a list keeps the definition of the list as its original one
         let objectDef =
             match ctx.OriginalObjectDef with
@@ -688,6 +688,7 @@ and private coerceVariableInputObject (ctx : CoerceVariableInputContext, getInpu
                     match error with
                     | :? CoercionErrorWrapper as error when error.ErrorKind = InputObjectValidation ->
                         { error with
+                            InputSource = InputSource.Variable ctx.VarDef
                             Path = ctx.InputObjectPath
                             FieldErrorDetails = ValueSome { ObjectDef = objectDef; FieldDef = ValueNone }
                         }

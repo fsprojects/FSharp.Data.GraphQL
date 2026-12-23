@@ -285,3 +285,36 @@ let ``Execute reports the place and the type of an invalid input record in a lis
     ensureRequestError result <| fun [ error ] ->
         error
         |> ensureInputObjectValidationError (Variable "records") "ZipCode must be 5 characters for US" expectedPath "InputRecord!"
+
+[<Fact>]
+let ``Execute names the variable of the request after the default of another one compiled the input object`` () =
+    // A type of its own, as the default compiles the executor that the definition of the input object holds
+    let recordType =
+        Define.InputObject<InputRecord> (
+            "InputRecord",
+            [ Define.Input ("country", StringType); Define.Input ("zipCode", StringType); Define.Input ("city", StringType) ],
+            fun inputRecord ->
+                if inputRecord.ZipCode.Length = 5 then
+                    Success
+                else
+                    ValidationError <| createSingleError "ZipCode must be 5 characters"
+        )
+    let executor =
+        Executor (
+            Schema (
+                Define.Object<unit> (
+                    "Query",
+                    [ Define.Field ("records", StringType, "", [ Define.Input ("records", ListOf recordType) ], fun _ _ -> "ok") ]
+                )
+            )
+        )
+    let withDefault = "query ($first: [InputRecord!]! = []) { records(records: $first) }"
+    ensureDirect (sync <| executor.AsyncExecute (parse withDefault, getMockInputContext)) <| fun _ errors -> empty errors
+
+    let records = JsonDocument.Parse("""[ { "country": "US", "zipCode": "", "city": "Miami" } ]""").RootElement
+    let variables = ImmutableDictionary<string, JsonElement>.Empty.Add ("second", records)
+    let query = "query ($second: [InputRecord!]!) { records(records: $second) }"
+    let result = sync <| executor.AsyncExecute (parse query, getMockInputContext, variables = variables)
+    ensureRequestError result <| fun [ error ] ->
+        error
+        |> ensureInputObjectValidationError (Variable "second") "ZipCode must be 5 characters" [ box 0 ] "InputRecord!"
