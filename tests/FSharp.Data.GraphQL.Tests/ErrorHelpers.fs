@@ -4,6 +4,7 @@
 module internal ErrorHelpers
 
 open System
+open System.Collections.Generic
 open System.Text.Json.Serialization
 open FSharp.Data.GraphQL
 
@@ -57,6 +58,11 @@ let ensureInputCoercionError (errorSource : ErrorSource) (message : string) (``t
             equals name (unbox extensions[CustomErrorFields.ArgumentName])
             equals ``type`` (unbox extensions[CustomErrorFields.ArgumentType])
 
+/// Checks the path of the error of an input object, unless no path is expected
+let private ensureInputObjectPath (expected : FieldPath) (extensions : IReadOnlyDictionary<string, obj>) =
+    if not expected.IsEmpty then
+        equals expected (unbox extensions[CustomErrorFields.Path])
+
 let ensureInputObjectFieldCoercionError
     (errorSource : ErrorSource)
     (message : string)
@@ -73,8 +79,7 @@ let ensureInputObjectFieldCoercionError
         match errorSource with
         | Variable name -> equals name (unbox extensions[CustomErrorFields.VariableName])
         | Argument name -> equals name (unbox extensions[CustomErrorFields.ArgumentName])
-        if not inputObjectPath.IsEmpty then
-            equals inputObjectPath (unbox extensions[CustomErrorFields.Path])
+        ensureInputObjectPath inputObjectPath extensions
         equals objectType (unbox extensions[CustomErrorFields.ObjectType])
         equals fieldType (unbox extensions[CustomErrorFields.FieldType])
 
@@ -93,6 +98,5 @@ let ensureInputObjectValidationError
         match errorSource with
         | Variable name -> equals name (unbox extensions[CustomErrorFields.VariableName])
         | Argument name -> equals name (unbox extensions[CustomErrorFields.ArgumentName])
-        if not inputObjectPath.IsEmpty then
-            equals inputObjectPath (unbox extensions[CustomErrorFields.Path])
+        ensureInputObjectPath inputObjectPath extensions
         equals objectType (unbox extensions[CustomErrorFields.ObjectType])
