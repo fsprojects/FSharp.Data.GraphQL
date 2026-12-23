@@ -454,6 +454,7 @@ module Ast =
 
     /// Applies the check to the selections of one definition and to all the selections below them.
     let private onSelectionsAndBelow (onSelection : SelectionInfo -> ValidationResult<GQLProblemDetails>) (selectionSet : SelectionInfo list) =
+        /// Applies the check to the selection and to everything that is selected below it
         let rec traverseSelections selection =
             (onSelection selection)
             @@ (selection.SelectionSet
@@ -626,6 +627,7 @@ module Ast =
 
     let internal validateSubscriptionSingleRootField (ctx : ValidationContext) =
         let fragmentDefinitions = getFragmentDefinitions ctx.Document
+        /// The names of the fields that the selections ask for on the root type, looking into their fragments
         let rec getFieldNames (selectionSet : Selection list) =
             ([], selectionSet)
             ||> List.fold (fun acc ->
@@ -750,6 +752,8 @@ module Ast =
         |> ValidationResult.collect (fun def -> fieldsInSetCanMerge def.SelectionSet)
 
     let rec private checkLeafFieldSelection (selection : SelectionInfo) =
+        /// Checks that the field selects something below it if its type is composite, and nothing if it is a leaf,
+        /// looking through the list and non-null wrappers
         let rec validateByKind (fieldType : IntrospectionTypeRef) (selectionSetLength : int) =
             match fieldType.Kind with
             | TypeKind.NON_NULL
@@ -834,6 +838,7 @@ module Ast =
     let internal validateArgumentNames (ctx : ValidationContext) = onAllSelections ctx (checkFieldArgumentNames ctx.Schema)
 
     let rec private validateArgumentUniquenessInSelection (selection : SelectionInfo) =
+        /// Checks that no name is used by two of the arguments, where the error names what takes them
         let validateArgs (fieldOrDirective : string) (path : FieldPath) (args : Argument list) =
             args
             |> List.countBy _.Name
@@ -987,6 +992,7 @@ module Ast =
     let internal validateFragmentsOnCompositeTypes (ctx : ValidationContext) = onAllSelections ctx checkFragmentOnCompositeType
 
     let internal validateFragmentsMustBeUsed (ctx : ValidationContext) =
+        /// The names of the fragments that the selection spreads, at any depth, added to the given ones
         let rec getSpreadNames (acc : Set<string>) =
             function
             | Field field ->
@@ -1100,12 +1106,15 @@ module Ast =
     let internal validateFragmentSpreadIsPossible (ctx : ValidationContext) = onAllSelections ctx checkFragmentSpreadIsPossibleInSelection
 
     let private checkInputValue (schemaInfo : SchemaInfo) (variables : VariableDefinition list voption) (selection : SelectionInfo) =
+        /// The error of a value that the type of its place does not accept
         let canNotCoerce (argName : string) =
             AstError.AsResult (
                 $"Argument field or value named '%s{argName}' can not be coerced. It does not match a valid literal representation for the type.",
                 selection.Path
             )
 
+        /// Checks a value against the type of its place, going into the items of lists and the fields of input objects,
+        /// and leaves each variable to the given check
         let rec checkIsCoercible
             (checkVariable : string -> string -> ValidationResult<GQLProblemDetails>)
             (tref : IntrospectionTypeRef)
@@ -1145,6 +1154,8 @@ module Ast =
                     | ObjectValue props when tref.Kind = TypeKind.INPUT_OBJECT -> checkInputObject checkVariable tref argName props
                     | _ -> canNotCoerce argName
 
+        /// Checks an object literal against its input object type: the required fields are there, there are no unknown ones,
+        /// and each value can be coerced to the type of its field
         and checkInputObject
             (checkVariable : string -> string -> ValidationResult<GQLProblemDetails>)
             (tref : IntrospectionTypeRef)
@@ -1189,8 +1200,9 @@ module Ast =
                 )
             canCoerceFields @@ canCoerceProps
 
-        // A default value is a constant, so a variable in one is not followed: it would never end for a default that refers to its
-        // own variable. validateVariableDefaultsAreConstant reports it at the definition of the variable
+        /// Checks the default value of the variable against the type of the place that the variable stands at. A default value
+        /// is a constant, so a variable in one is not followed: it would never end for a default that refers to its own
+        /// variable. validateVariableDefaultsAreConstant reports it at the definition of the variable
         let checkVariableDefault (argName : string) (varName : string) =
             let variableDefinition =
                 variables
@@ -1607,6 +1619,7 @@ module Ast =
             | _ -> Success)
 
     let private argumentsContains (name : string) (args : Argument list) =
+        /// Whether one of the values is the variable or holds it, in lists and input objects at any depth
         let rec go xs =
             xs
             |> List.exists (function
@@ -1825,6 +1838,7 @@ module Ast =
         (path : FieldPath)
         (selectionSet : Selection list)
         : (FieldPath * Directive) list =
+        /// The @defer and @stream among the directives, each with the path of the place that has them
         let usagesOf (directives : Directive list) (path : FieldPath) =
             directives
             |> List.filter isIncrementalDirective
@@ -1858,6 +1872,7 @@ module Ast =
         (visitedFragments : string list)
         (selectionSet : Selection list)
         : seq<struct (FieldPath * Directive)> =
+        /// The @defer and @stream among the directives, each with the path of the place that has them
         let usagesOf (directives : Directive list) (path : FieldPath) =
             directives
             |> Seq.filter isIncrementalDirective
@@ -1885,6 +1900,7 @@ module Ast =
     /// (<see href="https://github.com/graphql/graphql-spec/pull/1110">Stream Directives Are Used On List Fields</see>).
     /// </summary>
     let internal validateStreamDirectiveOnListFields (ctx : ValidationContext) =
+        /// Whether the type is a list, non-null or not
         let rec isList (typeRef : IntrospectionTypeRef) =
             match typeRef.Kind with
             | TypeKind.LIST -> true
@@ -1959,6 +1975,7 @@ module Ast =
     /// </summary>
     let internal validateDeferStreamDirectiveLabels (ctx : ValidationContext) =
         let fragmentDefinitions = getFragmentDefinitions ctx.Document
+        /// The value of the label argument of the directive, when it has one
         let labelOf (directive : Directive) =
             directive.Arguments
             |> List.vtryFind (fun argument -> argument.Name = "label")
