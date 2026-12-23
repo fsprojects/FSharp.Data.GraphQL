@@ -402,7 +402,7 @@ let ``Body that is not compressed the way it declares is answered with 400`` (co
 
 [<Fact>]
 let ``Multipart request with a map that is not JSON is answered with 400`` () : Task = task {
-    let body = multipartBody (clientStyleParts ("""{"0": ["variables.file"], """ + Marker))
+    let body = multipartBody (clientStyleParts $$"""{"0": ["variables.file"], {{Marker}}""")
 
     let! response = postTextAsync MultipartContentType body
 
@@ -935,7 +935,7 @@ let ``JSON body that is null or has a null query is answered with 400`` (body : 
 let ``GraphQL syntax error is answered with 400 quoting at most a short excerpt of the query`` () : Task = task {
     // The parser error quotes the line around the error position, which here is a single very long line
     let longTail = String.replicate 100 Marker
-    let body = requestBody ("{ hero(id: \"1000\") { id ! " + longTail + " } }")
+    let body = requestBody $$"""{ hero(id: "1000") { id ! {{longTail}} } }"""
 
     let! response = postTextAsync MediaTypeNames.Application.Json body
 
