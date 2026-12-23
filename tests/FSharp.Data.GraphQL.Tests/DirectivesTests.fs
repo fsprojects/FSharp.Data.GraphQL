@@ -284,4 +284,8 @@ let ``Schema compiles an input object that the config lists before the one that 
     let filter = filterType ()
     let holderType = Define.InputObject<Holder> ("Holder", [ Define.Input ("filters", ListOf (ListOf filter)) ])
     let schema = schemaWithDirective (Define.Input ("value", holderType)) [ filter; holderType ] [ fieldA ]
+    // An executor compiles the schema. Coercing a value compiles the lists that it goes through, so only a look before
+    // that tells that the compilation of the schema reached the input object
+    Executor (schema) |> ignore
+    Assert.NotNull (box filter.ExecuteInput)
     execute schema "{ a @tag(value: { filters: [[{ name: \"x\" }]] }) }" [ "a", box "a" ]
