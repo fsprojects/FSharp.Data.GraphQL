@@ -102,7 +102,7 @@ type GraphQLOptions<'Root> = {
     /// The protection of the HTTP endpoint against cross-site request forgery, <see cref="CsrfPreventionOptions.Default"/>
     /// unless configured otherwise.
     /// <para>
-    /// <c>ValueNone</c> turns it off, which is safe only when a page of another site gains nothing by sending requests
+    /// <see cref="ValueNone"/> turns it off, which is safe only when a page of another site gains nothing by sending requests
     /// through the browser of a user: the server must neither authenticate requests by anything that a browser attaches by
     /// itself, such as cookies, HTTP authentication or a TLS client certificate, nor rely on where it can be reached from,
     /// such as the local machine, an internal network or a list of allowed IP addresses.

@@ -34,8 +34,9 @@ module private DeferredEventLogging =
 /// </summary>
 /// <remarks>
 /// The method of a request is not checked, as Apollo Server does not check it either: a middleware overriding the method
-/// from a form field, such as the one <c>UseHttpMethodOverride</c> adds, turns a form a browser posts to another site
-/// without a preflight into a request with any method.
+/// from a form field, such as the one
+/// <see cref="Microsoft.AspNetCore.Builder.HttpMethodOverrideExtensions.UseHttpMethodOverride"/> adds, turns a form a
+/// browser posts to another site without a preflight into a request with any method.
 /// </remarks>
 module internal CsrfPrevention =
 
@@ -481,7 +482,7 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
     /// <c>Content-Type</c>, with one that is not a valid media type, or with <c>application/x-www-form-urlencoded</c>,
     /// <c>multipart/form-data</c> or <c>text/plain</c>, whatever its method, that carries none of the
     /// <see cref="CsrfPreventionOptions.RequestHeaders"/> with a non-empty value. Nothing is rejected when
-    /// <see cref="GraphQLOptions{Root}.CsrfPrevention"/> is <c>ValueNone</c>.
+    /// <see cref="GraphQLOptions{Root}.CsrfPrevention"/> is <see cref="ValueNone"/>.
     /// <para>
     /// A CORS preflight carries no operation, so it is not to be executed either, whatever the options.
     /// </para>
@@ -491,7 +492,7 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
     /// does not call the base implementation should call this first too.
     /// </remarks>
     /// <returns>
-    /// <c>Ok</c> when the request may be executed, or <c>Error</c> with the response to answer it with instead:
+    /// <see cref="Ok"/> when the request may be executed, or <see cref="Error"/> with the response to answer it with instead:
     /// <c>204 No Content</c> for a CORS preflight, or a <c>400 Bad Request</c> GraphQL response whose error explains how
     /// to get through for a blocked request.
     /// </returns>
