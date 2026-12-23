@@ -202,7 +202,8 @@ let private argumentOfKind (kind : string) =
                 "Code",
                 (function
                  | InlineConstant (StringValue value) -> (Ok value : Result<string, string>)
-                 | _ -> Error "A code is a string"),
+                 | _ -> Error "A code is a string"
+                ),
                 (fun (value : obj) -> Some (string value))
             )
         struct (Define.Input ("value", code), "Code", "\"x\"", StringValue "x", box "x")

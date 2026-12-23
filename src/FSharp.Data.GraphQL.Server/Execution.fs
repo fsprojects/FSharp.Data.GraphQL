@@ -1134,13 +1134,15 @@ let private compileArguments (args : InputFieldDef[]) (inputContext : InputExecu
         arg.ExecuteInput <- compileByType [] (Argument arg) (argTypeDef, argTypeDef) inputContext
         match arg.TypeDef with
         | InputObject inputObjDef -> inputObjDef.ExecuteInput <- arg.ExecuteInput
-        | _ -> ())
+        | _ -> ()
+    )
 
 let private compileObject (objDef : ObjectDef) (executeFields : FieldDef -> unit) (inputContext : InputExecutionContextProvider) =
     objDef.Fields
     |> Map.iter (fun _ fieldDef ->
         executeFields fieldDef
-        compileArguments fieldDef.Args inputContext)
+        compileArguments fieldDef.Args inputContext
+    )
 
 let internal compileSchema (ctx : SchemaCompileContext) =
     // The directives go first: an input object that only their arguments use has to be compiled by the time
@@ -1171,8 +1173,9 @@ let internal compileSchema (ctx : SchemaCompileContext) =
     |> Seq.iter (fun (_, x) ->
         match x with
         | InputObject inputDef when isNull (box inputDef.ExecuteInput) ->
-            System.Diagnostics.Debug.Fail ($"Input object '{inputDef.Name}' has no ExecuteInput function!")
-        | _ -> ())
+            Debug.Fail ($"Input object '{inputDef.Name}' has no ExecuteInput function!")
+        | _ -> ()
+    )
 #endif
 
 let internal coerceVariables
