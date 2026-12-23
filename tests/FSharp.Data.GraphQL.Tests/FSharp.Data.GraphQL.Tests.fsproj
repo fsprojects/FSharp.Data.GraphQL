@@ -120,7 +120,10 @@
     <Compile Include="AspNetCore/InvalidMessageTests.fs" />
     <Compile Include="AspNetCore/SerializationTests.fs" />
     <Compile Include="AspNetCore/RequestHandlerExtensibilityTests.fs" />
-    <Compile Include="AspNetCore/CsrfPreventionTests.fs" />
+    <Compile Include="AspNetCore/CsrfPreventionTests/Common.fs" />
+    <Compile Include="AspNetCore/CsrfPreventionTests/ContentTypeTests.fs" />
+    <Compile Include="AspNetCore/CsrfPreventionTests/PreflightHeaderTests.fs" />
+    <Compile Include="AspNetCore/CsrfPreventionTests/RequestMethodTests.fs" />
     <Compile Include="AspNetCore/IncrementalDeliveryTests.fs" />
     <Compile Include="AspNetCore/IncrementalDeliveryEndToEndTests.fs" />
     <Compile Include="AspNetCore/SubscriptionWorkerTests.fs" />
