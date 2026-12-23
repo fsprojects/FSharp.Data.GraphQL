@@ -335,6 +335,10 @@ let rec internal compileByType
         | Nullable (InputObject inputObjDef) ->
             let inner = compileByType inputObjectPath inputSource (inputDef, innerDef) getInputContext
             inputObjDef.ExecuteInput <- inner
+        // Items that are lists are compiled when a value is coerced, which is too late for an input object inside them:
+        // the schema compilation expects it to be compiled by then, and so does the coercion of a variable
+        | List _
+        | Nullable (List _) -> compileByType inputObjectPath inputSource (inputDef, innerDef) getInputContext |> ignore
         | _ -> ()
 
         let isArray = inputDef.Type.IsArray
@@ -669,7 +673,29 @@ and private coerceVariableInputObject (ctx : CoerceVariableInputContext, getInpu
             seq { KeyValuePair (ctx.VarDef.Name, mapped :> obj) }
             |> ImmutableDictionary.CreateRange
 
-        return! ctx.ObjectDef.ExecuteInput getInputContext (VariableName ctx.VarDef.Name) variables
+        // The executor of an input object is shared by all variables and is compiled apart from them, so the errors of its
+        // validator tell the variable, the place and the type of whatever it was compiled for.
+        // An item of a list keeps the definition of the list as its original one
+        let objectDef =
+            match ctx.OriginalObjectDef with
+            | List _
+            | Nullable (List _) -> ctx.ObjectDef :> InputDef
+            | objectDef -> objectDef
+        return!
+            ctx.ObjectDef.ExecuteInput getInputContext (VariableName ctx.VarDef.Name) variables
+            |> Result.mapError (
+                List.map (fun error ->
+                    match error with
+                    | :? CoercionErrorWrapper as error when error.ErrorKind = InputObjectValidation ->
+                        { error with
+                            InputSource = InputSource.Variable ctx.VarDef
+                            Path = ctx.InputObjectPath
+                            FieldErrorDetails = ValueSome { ObjectDef = objectDef; FieldDef = ValueNone }
+                        }
+                        :> IGQLError
+                    | error -> error
+                )
+            )
       }
     | JsonValueKind.Null -> Ok null
     | valueKind ->

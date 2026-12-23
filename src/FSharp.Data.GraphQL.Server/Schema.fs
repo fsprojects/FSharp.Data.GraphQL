@@ -188,9 +188,28 @@ type Schema<'Root> (query: ObjectDef<'Root>, [<Struct>] ?mutation: ObjectDef<'Ro
               __Schema
               query ]
 
-        let m = mutation |> function ValueSome (Named n) -> [n] | _ -> []
-        let s = subscription |> function ValueSome (Named n) -> [n] | _ -> []
-        seq { initialTypes; s; m; schemaConfig.Types } |> Seq.collect id |> TypeMap.FromSeq
+        // A type that only the arguments of directives use is not reached from the fields, but the introspection and the
+        // compilation of the schema need it. These types come last, as the type map keeps the first type of a name
+        let directiveArgumentTypes =
+            schemaConfig.Directives
+            |> Seq.collect _.Args
+            |> Seq.vchoose (fun arg ->
+                match arg.TypeDef :> TypeDef with
+                | Named namedDef -> ValueSome namedDef
+                | _ -> ValueNone
+            )
+        seq {
+            yield! initialTypes
+            match subscription with
+            | ValueSome def -> yield def
+            | ValueNone -> ()
+            match mutation with
+            | ValueSome def -> yield def
+            | ValueNone -> ()
+            yield! schemaConfig.Types
+            yield! directiveArgumentTypes
+        }
+        |> TypeMap.FromSeq
 
     let getImplementations (typeMap : TypeMap) =
         typeMap.ToSeq()
