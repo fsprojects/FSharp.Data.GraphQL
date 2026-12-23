@@ -1215,7 +1215,7 @@ let private literalError argumentName =
             $"Argument field or value named '%s{argumentName}' can not be coerced. It does not match a valid literal representation for the type."
     ]
 
-// See the examples of https://spec.graphql.org/October2021/#sec-List.Input-Coercion
+// See the examples of https://spec.graphql.org/September2025/#sec-List.Input-Coercion
 [<Theory>]
 [<InlineData "ints: [1, 2, 3]">]
 [<InlineData "ints: 1">]

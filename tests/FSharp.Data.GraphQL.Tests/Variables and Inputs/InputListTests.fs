@@ -37,7 +37,7 @@ let paramsWithValueInput input =
         .Parse(variablesWithInput "input" input)
         .RootElement.Deserialize<ImmutableDictionary<string, JsonElement>> (serializerOptions)
 
-// See https://spec.graphql.org/October2021/#sec-List.Input-Coercion
+// See https://spec.graphql.org/September2025/#sec-List.Input-Coercion
 [<Theory>]
 [<InlineData ("list", "\"A\"", "[\"A\"]")>]
 [<InlineData ("nnList", "\"A\"", "[\"A\"]")>]

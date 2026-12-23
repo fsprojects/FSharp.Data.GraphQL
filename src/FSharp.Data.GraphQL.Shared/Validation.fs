@@ -1140,7 +1140,7 @@ module Ast =
                 values
                 |> ValidationResult.collect (checkIsCoercible checkVariable tref.OfType.Value argName)
             // A single value stands for a list of one item: 1 is [1] for [Int] and [[1]] for [[Int]],
-            // see https://spec.graphql.org/October2021/#sec-List.Input-Coercion
+            // see https://spec.graphql.org/September2025/#sec-List.Input-Coercion
             | _ when tref.Kind = TypeKind.LIST -> checkIsCoercible checkVariable tref.OfType.Value argName value
             | _ ->
                 match schemaInfo.TryGetAcceptedLiterals tref with
