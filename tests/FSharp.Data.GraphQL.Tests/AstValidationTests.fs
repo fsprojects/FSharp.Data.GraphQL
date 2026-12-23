@@ -628,15 +628,22 @@ let ``Validation should grant that arguments passed to fields and directives are
         """fragment invalidArgName on Dog {
         isHousetrained(atOtherHomes: true) @include(if : true, if: false)
 }"""
+    // Only the name that repeats is reported, not the one that stands between its two uses
+    let query3 =
+        """fragment partlyDuplicatedArgs on Dog {
+  isHousetrained(atOtherHomes: true, other: true, atOtherHomes: false)
+}"""
     let expectedFailureResult =
         ValidationError [
             (GQLProblemDetails.CreateValidationFor [ "duplicatedArgs"; "doesKnowCommand" ])
                 "There are 2 arguments with name 'dogCommand' defined in alias or field 'doesKnowCommand'. Field arguments must be unique."
             (GQLProblemDetails.CreateValidationFor [ "invalidArgName"; "isHousetrained" ])
                 "There are 2 arguments with name 'if' defined in directive 'include'. Field arguments must be unique."
+            (GQLProblemDetails.CreateValidationFor [ "partlyDuplicatedArgs"; "isHousetrained" ])
+                "There are 2 arguments with name 'atOtherHomes' defined in alias or field 'isHousetrained'. Field arguments must be unique."
         ]
     let shouldFail =
-        [ query1; query2 ]
+        [ query1; query2; query3 ]
         |> List.map (getContext >> validateArgumentUniqueness)
         |> List.reduce (@@)
     shouldFail |> equals expectedFailureResult
