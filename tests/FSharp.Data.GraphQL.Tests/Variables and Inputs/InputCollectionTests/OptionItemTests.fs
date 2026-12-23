@@ -2,7 +2,6 @@
 module FSharp.Data.GraphQL.Tests.InputCollectionTests.OptionItemTests
 
 open System
-open System.Collections
 open System.Collections.Immutable
 open System.Text.Json.Serialization
 open Xunit
@@ -387,8 +386,7 @@ let private ensureListsBuilt (flavor : ListFlavor) =
     |> ensureSameAsLiteral (expectedLists flavor items)
 
 let private ensureSingleValueBuilt (flavor : ListFlavor) =
-    // A single value is not valid in place of a list in a literal, so the literal of the list of one item is the one to equal
-    describeInputs flavor.Executor.Value listInputs "{ items: [3] }" """{ "items": 3 }"""
+    describeInputs flavor.Executor.Value listInputs "{ items: 3 }" """{ "items": 3 }"""
     |> ensureSameAsLiteral (expectedLists flavor flavor.Three)
 
 let private ensureNoListsBuilt (flavor : ListFlavor) =
@@ -404,7 +402,7 @@ let private ensureNestedListsBuilt (flavor : ListFlavor) =
     |> ensureSameAsLiteral nested
 
     // A single value is the only item of the only list
-    describeInputs flavor.Executor.Value nestedInputs "{ items: [[3]] }" """{ "items": 3 }"""
+    describeInputs flavor.Executor.Value nestedInputs "{ items: 3 }" """{ "items": 3 }"""
     |> ensureSameAsLiteral $"nested: List`1: List`1: %s{flavor.Three}"
 
     describeInputs flavor.Executor.Value nestedInputs "{ items: null }" """{ "items": null }"""
@@ -434,14 +432,20 @@ let ``Lists of options of a variable object must still be built as the lists of 
 
 [<Fact>]
 let ``Single literal must be normalized into the nullable items of its collection`` () =
-    // Validation rejects a single value in place of a list, so the compiled input is run without it
-    let listDef = (ListOf (Nullable IntType) : ListOfDef<option<int>, ResizeArray<option<int>>>) :> InputDef
-    let executeInput = Values.compileByType (listDef, listDef) getMockInputContext
+    let schema =
+        createSchema [
+            Define.Field (
+                "numbers",
+                StringType,
+                "",
+                [ Define.Input ("values", (ListOf (Nullable IntType) : ListOfDef<option<int>, ResizeArray<option<int>>>)) ],
+                fun ctx _ -> ctx.Arg<ResizeArray<option<int>>> "values" |> describeOptions
+            )
+        ]
+    let expected = NameValueLookup.ofList [ "numbers", upcast "List`1: Some(3)" ]
 
-    match executeInput getMockInputContext (Ast.IntValue 3L) ImmutableDictionary.Empty with
-    | Ok (:? IEnumerable as collection) -> equals "List`1: Some(3)" (describe collection)
-    | Ok value -> fail $"Expected a collection but got '%A{value}'"
-    | Error errors -> fail $"Expected a collection but got\n%A{errors}"
+    executeOn schema "{ numbers(values: 3) }" "{}"
+    |> ensureData expected
 
 /// Its values are options themselves, such as a number that may be unknown, so the option of its nullable definition holds an
 /// option. Its values are written as texts, as the literal of a custom scalar is a text
