@@ -365,11 +365,13 @@ module Ast =
             IsDeprecated = false
             DeprecationReason = ValueNone
         }
+
         /// A reference to the type of the given name, when the schema has it
         let tryNamedRef (typeName : string) =
             schemaInfo.TryGetTypeByName typeName
             |> ValueOption.ofOption
             |> ValueOption.map IntrospectionTypeRef.Named
+
         match name with
         // __schema: __Schema!
         | "__schema" when isQueryType schemaInfo parentType ->
