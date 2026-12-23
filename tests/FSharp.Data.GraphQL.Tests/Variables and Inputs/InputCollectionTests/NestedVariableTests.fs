@@ -1,5 +1,6 @@
-/// The variables that are items of a literal list or fields of a literal input object. Validation does not compare their types
-/// with the types of the places that they are used in, so a wrong value has to be rejected when the request is executed
+/// The variables that are items of a literal list or fields of a literal input object. A variable may be of another type than
+/// its place takes: the specification rejects such a document at validation, but a validation cache of the server can let any
+/// document through, so the coercion has to take or reject the value of the variable by itself
 module FSharp.Data.GraphQL.Tests.InputCollectionTests.NestedVariableTests
 
 open System
@@ -8,6 +9,7 @@ open Xunit
 
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Types
+open FSharp.Data.GraphQL.Validation
 open ErrorHelpers
 
 type Numbers<'Collection> = { Items : 'Collection }
@@ -85,6 +87,11 @@ let private schema =
 
 let private execute (query : string) (variables : string) = executeOn schema query variables
 
+/// Runs the request without validating its document, for the documents that use a variable in a place of another type
+let private executeWithoutValidation =
+    let acceptAll = { new IValidationResultCache with member _.GetOrAdd _ _ = Success }
+    executeWith (Executor (schema, Seq.empty, validationCache = ValueSome acceptAll))
+
 let private numbersFields = [| "list"; "array"; "converted" |]
 let private objectsFields = [| "objects"; "objectList"; "convertedObjects" |]
 
@@ -103,16 +110,16 @@ let private ensureRejected (source : ErrorSource) (path : FieldPath) (message : 
         |> ensureCoercionErrorAt source path message
 
 [<Fact>]
-let ``Variable list of nullable items must be accepted by a list of mandatory items unless one of them is null`` () =
+let ``Variable list of nullable items must be coerced into a list of mandatory items unless one of them is null`` () =
     for field in numbersFields do
         let query = $"query Numbers($items: [Int]!) {{ %s{field}(input: {{ items: $items }}) }}"
 
-        ensureDirect (execute query """{ "items": [3, 1] }""")
+        ensureDirect (executeWithoutValidation query """{ "items": [3, 1] }""")
         <| fun data errors ->
             empty errors
             Assert.EndsWith (": 3, 1", string data[field], StringComparison.Ordinal)
 
-        execute query """{ "items": [3, null] }"""
+        executeWithoutValidation query """{ "items": [3, null] }"""
         |> ensureRejected (Argument "input") [ "items"; 1 ] (nullItemMessage "Int!")
 
 [<Fact>]
@@ -120,31 +127,31 @@ let ``Nullable items of a variable list must be unwrapped for a list of mandator
     for field in objectsFields do
         let query = $"query Objects($items: [Any]!) {{ %s{field}(input: {{ items: $items }}) }}"
 
-        ensureDirect (execute query """{ "items": ["a", 1] }""")
+        ensureDirect (executeWithoutValidation query """{ "items": ["a", 1] }""")
         <| fun data errors ->
             empty errors
             // An option would be written as `Some(a)`
             Assert.EndsWith (": a, 1", string data[field], StringComparison.Ordinal)
 
-        execute query """{ "items": ["a", null] }"""
+        executeWithoutValidation query """{ "items": ["a", null] }"""
         |> ensureRejected (Argument "input") [ "items"; 1 ] (nullItemMessage "Any!")
 
 [<Fact>]
 let ``Nullable items of the nested lists of a variable must be unwrapped for lists of mandatory objects`` () =
     let query = "query Objects($rows: [[Any]!]!) { objectRows(input: { items: $rows }) }"
 
-    ensureDirect (execute query """{ "rows": [["a", 1], []] }""")
+    ensureDirect (executeWithoutValidation query """{ "rows": [["a", 1], []] }""")
     <| fun data errors ->
         empty errors
         Assert.EndsWith (": [a; 1], []", string data["objectRows"], StringComparison.Ordinal)
 
-    execute query """{ "rows": [["a"], ["b", null]] }"""
+    executeWithoutValidation query """{ "rows": [["a"], ["b", null]] }"""
     |> ensureRejected (Argument "input") [ "items"; 1; 1 ] (nullItemMessage "Any!")
 
 [<Fact>]
 let ``Variable list of items of another type must be rejected by a list`` () =
     for field in numbersFields do
-        execute $"query Numbers($items: [String!]!) {{ %s{field}(input: {{ items: $items }}) }}" """{ "items": ["a"] }"""
+        executeWithoutValidation $"query Numbers($items: [String!]!) {{ %s{field}(input: {{ items: $items }}) }}" """{ "items": ["a"] }"""
         |> ensureRejected (Argument "input") [ "items"; 0 ] otherItemMessage
 
 [<Fact>]
@@ -152,10 +159,12 @@ let ``Variable that is not a list must be rejected by a list`` () =
     // A string is a sequence of characters, but not a list
     for struct (variableType, value) in [| struct ("Int!", "3"); struct ("String!", "\"ab\"") |] do
         for field in numbersFields do
-            execute $"query Numbers($items: %s{variableType}) {{ %s{field}(input: {{ items: $items }}) }}" $"""{{ "items": %s{value} }}"""
+            executeWithoutValidation
+                $"query Numbers($items: %s{variableType}) {{ %s{field}(input: {{ items: $items }}) }}"
+                $"""{{ "items": %s{value} }}"""
             |> ensureRejected (Argument "input") [ "items" ] "A variable '$items' is not a list"
 
-        execute $"query Numbers($row: %s{variableType}) {{ jagged(values: [[1], $row]) }}" $"""{{ "row": %s{value} }}"""
+        executeWithoutValidation $"query Numbers($row: %s{variableType}) {{ jagged(values: [[1], $row]) }}" $"""{{ "row": %s{value} }}"""
         |> ensureRejected (Argument "values") [ 1 ] "A variable '$row' is not a list"
 
 [<Fact>]
@@ -168,40 +177,40 @@ let ``Variable of a scalar that is a collection must be rejected by a list`` () 
         Assert.Equal ("List`1: 3, 1", string data["series"])
 
     for field in numbersFields do
-        execute $"query Numbers($items: Series!) {{ %s{field}(input: {{ items: $items }}) }}" series
+        executeWithoutValidation $"query Numbers($items: Series!) {{ %s{field}(input: {{ items: $items }}) }}" series
         |> ensureRejected (Argument "input") [ "items" ] "A variable '$items' is not a list"
 
-    execute "query Numbers($items: Series!) { jagged(values: [[1], $items]) }" series
+    executeWithoutValidation "query Numbers($items: Series!) { jagged(values: [[1], $items]) }" series
     |> ensureRejected (Argument "values") [ 1 ] "A variable '$items' is not a list"
 
 [<Fact>]
 let ``Variable that is not declared must be rejected by a list`` () =
-    // Validation does not look for variables inside a literal
+    // The specification rejects the document at validation too, and the coercion does not rely on that
     for field in numbersFields do
-        execute $"{{ %s{field}(input: {{ items: $items }}) }}" "{}"
+        executeWithoutValidation $"{{ %s{field}(input: {{ items: $items }}) }}" "{}"
         |> ensureRejected (Argument "input") [ "items" ] "A variable '$items' not found"
 
 [<Fact>]
 let ``Null variable must be rejected as a mandatory field of a literal input object`` () =
     for variables in [| """{ "value": null }"""; "{}" |] do
         for field in numbersFields do
-            execute $"query Numbers($value: [Int!]) {{ %s{field}(input: {{ items: $value }}) }}" variables
+            executeWithoutValidation $"query Numbers($value: [Int!]) {{ %s{field}(input: {{ items: $value }}) }}" variables
             |> ensureRejected (Argument "input") [ "items" ] (nullFieldMessage "items" "[Int!]!")
 
-        execute "query Bounds($value: Int) { bounds(input: { low: $value, high: { value: 2 } }) }" variables
+        executeWithoutValidation "query Bounds($value: Int) { bounds(input: { low: $value, high: { value: 2 } }) }" variables
         |> ensureRejected (Argument "input") [ "low" ] (nullFieldMessage "low" "Int!")
-        execute "query Bounds($value: Int) { bounds(input: { low: 1, high: { value: $value } }) }" variables
+        executeWithoutValidation "query Bounds($value: Int) { bounds(input: { low: 1, high: { value: $value } }) }" variables
         |> ensureRejected (Argument "input") [ "high"; "value" ] (nullFieldMessage "value" "Int!")
-        execute "query Bounds($value: Bound) { bounds(input: { low: 1, high: $value }) }" variables
+        executeWithoutValidation "query Bounds($value: Bound) { bounds(input: { low: 1, high: $value }) }" variables
         |> ensureRejected (Argument "input") [ "high" ] (nullFieldMessage "high" "Bound!")
 
 [<Fact>]
 let ``Null variable must be rejected as a mandatory item of a literal list`` () =
     for variables in [| """{ "item": null }"""; "{}" |] do
-        execute "query Numbers($item: Int) { numbers(values: [1, $item]) }" variables
+        executeWithoutValidation "query Numbers($item: Int) { numbers(values: [1, $item]) }" variables
         |> ensureRejected (Argument "values") [ 1 ] (nullItemMessage "Int!")
 
-        execute "query Numbers($item: [Int!]) { jagged(values: [[1], $item]) }" variables
+        executeWithoutValidation "query Numbers($item: [Int!]) { jagged(values: [[1], $item]) }" variables
         |> ensureRejected (Argument "values") [ 1 ] (nullItemMessage "[Int!]!")
 
 [<Fact>]
@@ -218,8 +227,8 @@ let ``Null variable must be a missing item of a literal list of nullable items``
 
 [<Fact>]
 let ``Wrong item of a variable list in a literal list must be reported with the indexes in both`` () =
-    execute "query Numbers($row: [Int]!) { jagged(values: [[1], $row]) }" """{ "row": [3, 2, null] }"""
+    executeWithoutValidation "query Numbers($row: [Int]!) { jagged(values: [[1], $row]) }" """{ "row": [3, 2, null] }"""
     |> ensureRejected (Argument "values") [ 1; 2 ] (nullItemMessage "Int!")
 
-    execute "query Numbers($row: [String!]!) { jagged(values: [[1], $row]) }" """{ "row": ["a"] }"""
+    executeWithoutValidation "query Numbers($row: [String!]!) { jagged(values: [[1], $row]) }" """{ "row": ["a"] }"""
     |> ensureRejected (Argument "values") [ 1; 0 ] otherItemMessage
