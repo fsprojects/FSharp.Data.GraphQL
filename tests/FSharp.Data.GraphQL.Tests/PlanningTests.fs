@@ -310,7 +310,7 @@ let ``Planning must handle inline fragment with non-matching type condition in u
     }"""
 
     // TEST ASSERTION:
-    // The planning must succeed – a non-matching fragment only selects nothing
+    // The planning must succeed – a non-matching fragment only selects nothing.
     // Bug would cause: "Expected an Abstraction!" runtime error during planning
     let plan = schemaProcessor.CreateExecutionPlanOrFail(query)
 
@@ -425,7 +425,7 @@ let ``Planning must return ResolveAbstraction even when all fragments are non-ma
     // With only non-matching fragments, the planner has zero fields to plan.
     // This is the MOST EXTREME case of the bug.
     //
-    // Expected behavior of the planner: a plan that returns an empty result set
+    // Expected behavior of the planner: a plan that returns an empty result set.
     // Bug behavior: Runtime crash during planning with "Expected an Abstraction!"
     //
     // WHY THIS HAPPENS:
@@ -459,7 +459,7 @@ let ``Planning must return ResolveAbstraction even when all fragments are non-ma
     }"""
 
     // TEST ASSERTION:
-    // The planning must succeed – an empty selection is not an error for it
+    // The planning must succeed – an empty selection is not an error for it.
     // Bug would cause: Runtime crash "Expected an Abstraction!" during planning
     let plan = schemaProcessor.CreateExecutionPlanOrFail(query)
 
@@ -471,6 +471,6 @@ let ``Planning must return ResolveAbstraction even when all fragments are non-ma
     // Must successfully extract abstraction info
     let (ResolveAbstraction(innerFields)) = info.Kind
 
-    // Result: Empty map – no matching types
+    // Result: Empty map – no matching types.
     // This is CORRECT for the planner – the query just matches nothing
     innerFields |> Map.isEmpty |> equals true
