@@ -1,5 +1,6 @@
 namespace FSharp.Data.GraphQL
 
+open System
 open System.Collections.Concurrent
 open System.Collections.Immutable
 open System.Runtime.InteropServices
@@ -10,6 +11,7 @@ open FSharp.Data.GraphQL.Types
 open FSharp.Data.GraphQL.Execution
 open FSharp.Data.GraphQL.Ast
 open FSharp.Data.GraphQL.Validation
+open FSharp.Data.GraphQL.Validation.Ast
 open FSharp.Data.GraphQL.Parser
 open FSharp.Data.GraphQL.Planning
 
@@ -97,7 +99,22 @@ type Executor<'Root>(schema: ISchema<'Root>, middlewares : IExecutorMiddleware s
         runMiddlewares _.PostCompileSchema (upcast schema) ignore
         match Validation.Types.validateTypeMap schema.TypeMap with
         | Success -> ()
-        | ValidationError errors -> raise (GQLMessageException (System.String.Join("\n", errors)))
+        | ValidationError errors -> raise (GQLMessageException (String.Join("\n", errors)))
+
+    // Validation depends on the literals that the types declare, but the introspection does not tell them. Without them in the
+    // key of a validation result, executors that share a cache could take the results of each other's schemas
+    let acceptedLiteralsId =
+        let mutable hashCode = HashCode ()
+        for KeyValue (name, namedDef) in schema.TypeMap.Entries do
+            match namedDef with
+            | :? ScalarDef as scalar ->
+                hashCode.Add name
+                hashCode.Add scalar.AcceptedLiterals
+            | :? InputCustomDef as customInput ->
+                hashCode.Add name
+                hashCode.Add customInput.AcceptedLiterals
+            | _ -> ()
+        hashCode.ToHashCode ()
 
     let eval (executionPlan: ExecutionPlan, data: 'Root voption, variables: ImmutableDictionary<string, JsonElement>, getInputContext : InputExecutionContextProvider): Async<GQLExecutionResult> =
         let documentId = executionPlan.DocumentId
@@ -159,9 +176,9 @@ type Executor<'Root>(schema: ISchema<'Root>, middlewares : IExecutorMiddleware s
                             ErrorKind.Validation
                         )]
                 do!
-                    let schemaId = schema.Introspected.GetHashCode()
+                    let schemaId = HashCode.Combine (schema.Introspected.GetHashCode(), acceptedLiteralsId)
                     let key = { DocumentId = documentId; SchemaId = schemaId }
-                    let producer = fun () -> Validation.Ast.validateDocument schema.Introspected ast
+                    let producer = fun () -> validateDocumentAgainstSchema schema ast
                     validationCache.GetOrAdd producer key
                 let planningCtx =
                     { Schema = schema

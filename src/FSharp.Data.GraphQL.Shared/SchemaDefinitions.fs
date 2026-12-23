@@ -477,7 +477,8 @@ module SchemaDefinitions =
               ValueSome
                   "The `Int` scalar type represents non-fractional signed whole numeric values. Int can represent values between -(2^31) and 2^31 - 1."
           CoerceInput = coerceIntInput
-          CoerceOutput = coerceIntValue }
+          CoerceOutput = coerceIntValue
+          AcceptedLiterals = InputLiteralKinds.Int }
 
     /// GraphQL type of long
     let LongType : ScalarDefinition<int64> =
@@ -486,14 +487,16 @@ module SchemaDefinitions =
               ValueSome
                   "The `Long` scalar type represents non-fractional signed whole numeric values. Long can represent values between -(2^63) and 2^63 - 1."
           CoerceInput = coerceLongInput
-          CoerceOutput = coerceLongValue }
+          CoerceOutput = coerceLongValue
+          AcceptedLiterals = InputLiteralKinds.Int }
 
     /// GraphQL type of boolean
     let BooleanType : ScalarDefinition<bool> =
         { Name = "Boolean"
           Description = ValueSome "The `Boolean` scalar type represents `true` or `false`."
           CoerceInput = coerceBoolInput
-          CoerceOutput = coerceBoolValue }
+          CoerceOutput = coerceBoolValue
+          AcceptedLiterals = InputLiteralKinds.Boolean }
 
     /// GraphQL type of float
     let FloatType : ScalarDefinition<double> =
@@ -502,7 +505,8 @@ module SchemaDefinitions =
               ValueSome
                   "The `Float` scalar type represents signed double-precision fractional values as specified by [IEEE 754](http://en.wikipedia.org/wiki/IEEE_floating_point)."
           CoerceInput = coerceFloatInput
-          CoerceOutput = coerceFloatValue }
+          CoerceOutput = coerceFloatValue
+          AcceptedLiterals = InputLiteralKinds.Int ||| InputLiteralKinds.Float }
 
     /// GraphQL type of string
     let StringType : ScalarDefinition<string> =
@@ -511,7 +515,8 @@ module SchemaDefinitions =
               ValueSome
                   "The `String` scalar type represents textual data, represented as UTF-8 character sequences. The `String` type is most often used by GraphQL to represent free-form human-readable text."
           CoerceInput = coerceStringInput
-          CoerceOutput = coerceStringValue }
+          CoerceOutput = coerceStringValue
+          AcceptedLiterals = InputLiteralKinds.String }
 
     /// GraphQL type for custom identifier
     let IDType : ScalarDefinition<string> =
@@ -520,7 +525,8 @@ module SchemaDefinitions =
               ValueSome
                   "The `ID` scalar type represents a unique identifier, often used to refetch an object or as key for a cache. The `ID` type appears in a JSON response as a String; however, it is not intended to be human-readable. When expected as an input type, any string (such as `\"4\"`) or integer (such as `4`) input value will be accepted as an ID."
           CoerceInput = coerceIdInput
-          CoerceOutput = coerceIdValue }
+          CoerceOutput = coerceIdValue
+          AcceptedLiterals = InputLiteralKinds.String ||| InputLiteralKinds.Int }
 
     let ObjType : ScalarDefinition<obj> = {
             Name = "Object"
@@ -529,6 +535,7 @@ module SchemaDefinitions =
                   "The `Object` scalar type represents textual data, represented as UTF-8 character sequences. The `String` type is most often used by GraphQL to represent free-form human-readable text."
             CoerceInput = (fun o -> Ok (o))
             CoerceOutput = (fun o -> Some (o))
+            AcceptedLiterals = InputLiteralKinds.Any
         }
 
     /// GraphQL type for System.Uri
@@ -538,7 +545,8 @@ module SchemaDefinitions =
               ValueSome
                   "The `URI` scalar type represents a string resource identifier compatible with URI standard. The `URI` type appears in a JSON response as a String."
           CoerceInput = coerceUriInput
-          CoerceOutput = coerceUriValue }
+          CoerceOutput = coerceUriValue
+          AcceptedLiterals = InputLiteralKinds.String }
 
     /// GraphQL type for System.DateTimeOffset
     let DateTimeOffsetType : ScalarDefinition<DateTimeOffset> =
@@ -547,7 +555,8 @@ module SchemaDefinitions =
               ValueSome
                   "The `DateTimeOffset` scalar type represents a Date value with Time component. The `DateTimeOffset` type appears in a JSON response as a String representation compatible with ISO-8601 format."
           CoerceInput = coerceDateTimeOffsetInput
-          CoerceOutput = coerceDateTimeOffsetValue }
+          CoerceOutput = coerceDateTimeOffsetValue
+          AcceptedLiterals = InputLiteralKinds.String }
 
     /// GraphQL type for System.DateOnly
     let DateOnlyType : ScalarDefinition<DateOnly> =
@@ -556,7 +565,8 @@ module SchemaDefinitions =
               ValueSome
                   "The `DateOnly` scalar type represents a Date value without Time component. The `DateOnly` type appears in a JSON response as a `String` representation of full-date value as specified by [IETF 3339](https://www.ietf.org/rfc/rfc3339.txt)."
           CoerceInput = coerceDateOnlyInput
-          CoerceOutput = coerceDateOnlyValue }
+          CoerceOutput = coerceDateOnlyValue
+          AcceptedLiterals = InputLiteralKinds.String }
 
     /// GraphQL type for System.TimeOnly
     let TimeOnlyType : ScalarDefinition<TimeOnly> =
@@ -565,7 +575,8 @@ module SchemaDefinitions =
               ValueSome
                   "The `TimeOnly` scalar type represents a Time value without Date component. The `TimeOnly` type appears in a JSON response as a `String` representation of full-time value as specified by [IETF 3339](https://www.ietf.org/rfc/rfc3339.txt)."
           CoerceInput = coerceTimeOnlyInput
-          CoerceOutput = coerceTimeOnlyValue }
+          CoerceOutput = coerceTimeOnlyValue
+          AcceptedLiterals = InputLiteralKinds.String }
 
     /// GraphQL type for System.Guid
     let GuidType : ScalarDefinition<Guid> =
@@ -574,7 +585,8 @@ module SchemaDefinitions =
               ValueSome
                   "The `Guid` scalar type represents a Globally Unique Identifier value. It's a 128-bit long byte key, that can be serialized to string."
           CoerceInput = coerceGuidInput
-          CoerceOutput = coerceGuidValue }
+          CoerceOutput = coerceGuidValue
+          AcceptedLiterals = InputLiteralKinds.String }
 
     /// Defines a file that is uploaded with a request
     let FileType : InputCustomDefinition<FileData> = {
@@ -607,6 +619,7 @@ module SchemaDefinitions =
                     match (json |> InputValue.OfJsonElement) with
                     | StringValue str -> getFileData str
                     | _ -> IGQLError.createResultErrorList "Only a variable with a string value can be used as a file name.")
+        AcceptedLiterals = InputLiteralKinds.String
     }
 
     /// <summary>
@@ -719,12 +732,18 @@ module SchemaDefinitions =
         /// <param name="coerceInput">Function used to resolve .NET object from GraphQL query AST or variable.</param>
         /// <param name="coerceOutput">Function used to cross cast to .NET types.</param>
         /// <param name="description">Optional scalar description. Usefull for generating documentation.</param>
+        /// <param name="acceptedLiterals">
+        /// Kinds of literals that <paramref name="coerceInput"/> can accept. The validation rejects a document with a literal of
+        /// another kind, before anything is executed. By default a literal of any kind is left to <paramref name="coerceInput"/>.
+        /// </param>
         static member Scalar(name : string, coerceInput : InputParameterValue -> Result<'T, string>,
-                             coerceOutput : obj -> 'T option, [<Struct>] ?description : string) : ScalarDefinition<'T> =
+                             coerceOutput : obj -> 'T option, [<Struct>] ?description : string,
+                             [<Struct>] ?acceptedLiterals : InputLiteralKinds) : ScalarDefinition<'T> =
             { Name = name
               Description = description
               CoerceInput = coerceInput >> Result.mapError (fun msg -> { new IGQLError with member _.Message = msg } |> List.singleton)
-              CoerceOutput = coerceOutput }
+              CoerceOutput = coerceOutput
+              AcceptedLiterals = defaultValueArg acceptedLiterals InputLiteralKinds.Any }
 
         /// <summary>
         /// Creates GraphQL type definition for user defined scalar.
@@ -733,12 +752,18 @@ module SchemaDefinitions =
         /// <param name="coerceInput">Function used to resolve .NET object from GraphQL query AST or variable.</param>
         /// <param name="coerceOutput">Function used to cross cast to .NET types.</param>
         /// <param name="description">Optional scalar description. Usefull for generating documentation.</param>
+        /// <param name="acceptedLiterals">
+        /// Kinds of literals that <paramref name="coerceInput"/> can accept. The validation rejects a document with a literal of
+        /// another kind, before anything is executed. By default a literal of any kind is left to <paramref name="coerceInput"/>.
+        /// </param>
         static member Scalar(name : string, coerceInput : InputParameterValue -> Result<'T, string list>,
-                             coerceOutput : obj -> 'T option, [<Struct>] ?description : string) : ScalarDefinition<'T> =
+                             coerceOutput : obj -> 'T option, [<Struct>] ?description : string,
+                             [<Struct>] ?acceptedLiterals : InputLiteralKinds) : ScalarDefinition<'T> =
             { Name = name
               Description = description
               CoerceInput = coerceInput >> Result.mapError (List.map (fun msg -> { new IGQLError with member _.Message = msg }))
-              CoerceOutput = coerceOutput }
+              CoerceOutput = coerceOutput
+              AcceptedLiterals = defaultValueArg acceptedLiterals InputLiteralKinds.Any }
 
         /// <summary>
         /// Creates GraphQL type definition for user defined scalar.
@@ -747,12 +772,18 @@ module SchemaDefinitions =
         /// <param name="coerceInput">Function used to resolve .NET object from GraphQL query AST or variable.</param>
         /// <param name="coerceOutput">Function used to cross cast to .NET types.</param>
         /// <param name="description">Optional scalar description. Usefull for generating documentation.</param>
+        /// <param name="acceptedLiterals">
+        /// Kinds of literals that <paramref name="coerceInput"/> can accept. The validation rejects a document with a literal of
+        /// another kind, before anything is executed. By default a literal of any kind is left to <paramref name="coerceInput"/>.
+        /// </param>
         static member Scalar(name : string, coerceInput : InputParameterValue -> Result<'T, IGQLError>,
-                             coerceOutput : obj -> 'T option, [<Struct>] ?description : string) : ScalarDefinition<'T> =
+                             coerceOutput : obj -> 'T option, [<Struct>] ?description : string,
+                             [<Struct>] ?acceptedLiterals : InputLiteralKinds) : ScalarDefinition<'T> =
             { Name = name
               Description = description
               CoerceInput = coerceInput >> Result.mapError List.singleton
-              CoerceOutput = coerceOutput }
+              CoerceOutput = coerceOutput
+              AcceptedLiterals = defaultValueArg acceptedLiterals InputLiteralKinds.Any }
 
         /// <summary>
         /// Creates GraphQL type definition for user defined scalar.
@@ -761,12 +792,18 @@ module SchemaDefinitions =
         /// <param name="coerceInput">Function used to resolve .NET object from GraphQL query AST or variable.</param>
         /// <param name="coerceOutput">Function used to cross cast to .NET types.</param>
         /// <param name="description">Optional scalar description. Usefull for generating documentation.</param>
+        /// <param name="acceptedLiterals">
+        /// Kinds of literals that <paramref name="coerceInput"/> can accept. The validation rejects a document with a literal of
+        /// another kind, before anything is executed. By default a literal of any kind is left to <paramref name="coerceInput"/>.
+        /// </param>
         static member Scalar(name : string, coerceInput : InputParameterValue -> Result<'T, IGQLError list>,
-                             coerceOutput : obj -> 'T option, [<Struct>] ?description : string) : ScalarDefinition<'T> =
+                             coerceOutput : obj -> 'T option, [<Struct>] ?description : string,
+                             [<Struct>] ?acceptedLiterals : InputLiteralKinds) : ScalarDefinition<'T> =
             { Name = name
               Description = description
               CoerceInput = coerceInput
-              CoerceOutput = coerceOutput }
+              CoerceOutput = coerceOutput
+              AcceptedLiterals = defaultValueArg acceptedLiterals InputLiteralKinds.Any }
 
         /// <summary>
         /// Creates GraphQL type definition for user defined wrapped scalar.
@@ -775,12 +812,18 @@ module SchemaDefinitions =
         /// <param name="coerceInput">Function used to resolve .NET object from GraphQL query AST or variable.</param>
         /// <param name="coerceOutput">Function used to cross cast to .NET types.</param>
         /// <param name="description">Optional scalar description. Usefull for generating documentation.</param>
+        /// <param name="acceptedLiterals">
+        /// Kinds of literals that <paramref name="coerceInput"/> can accept. The validation rejects a document with a literal of
+        /// another kind, before anything is executed. By default a literal of any kind is left to <paramref name="coerceInput"/>.
+        /// </param>
         static member WrappedScalar(name : string, coerceInput : InputParameterValue -> Result<'Wrapper, string>,
-                                    coerceOutput : obj -> 'Primitive option, [<Struct>] ?description : string) : ScalarDefinition<'Primitive, 'Wrapper> =
+                                    coerceOutput : obj -> 'Primitive option, [<Struct>] ?description : string,
+                                    [<Struct>] ?acceptedLiterals : InputLiteralKinds) : ScalarDefinition<'Primitive, 'Wrapper> =
             { Name = name
               Description = description
               CoerceInput = coerceInput >> Result.mapError (fun msg -> { new IGQLError with member _.Message = msg } |> List.singleton)
-              CoerceOutput = coerceOutput }
+              CoerceOutput = coerceOutput
+              AcceptedLiterals = defaultValueArg acceptedLiterals InputLiteralKinds.Any }
 
         /// <summary>
         /// Creates GraphQL type definition for user defined wrapped scalar.
@@ -789,12 +832,18 @@ module SchemaDefinitions =
         /// <param name="coerceInput">Function used to resolve .NET object from GraphQL query AST or variable.</param>
         /// <param name="coerceOutput">Function used to cross cast to .NET types.</param>
         /// <param name="description">Optional scalar description. Usefull for generating documentation.</param>
+        /// <param name="acceptedLiterals">
+        /// Kinds of literals that <paramref name="coerceInput"/> can accept. The validation rejects a document with a literal of
+        /// another kind, before anything is executed. By default a literal of any kind is left to <paramref name="coerceInput"/>.
+        /// </param>
         static member WrappedScalar(name : string, coerceInput : InputParameterValue -> Result<'Wrapper, string list>,
-                                    coerceOutput : obj -> 'Primitive option, [<Struct>] ?description : string) : ScalarDefinition<'Primitive, 'Wrapper> =
+                                    coerceOutput : obj -> 'Primitive option, [<Struct>] ?description : string,
+                                    [<Struct>] ?acceptedLiterals : InputLiteralKinds) : ScalarDefinition<'Primitive, 'Wrapper> =
             { Name = name
               Description = description
               CoerceInput = coerceInput >> Result.mapError (List.map (fun msg -> { new IGQLError with member _.Message = msg }))
-              CoerceOutput = coerceOutput }
+              CoerceOutput = coerceOutput
+              AcceptedLiterals = defaultValueArg acceptedLiterals InputLiteralKinds.Any }
 
         /// <summary>
         /// Creates GraphQL type definition for user defined wrapped scalar.
@@ -803,12 +852,18 @@ module SchemaDefinitions =
         /// <param name="coerceInput">Function used to resolve .NET object from GraphQL query AST or variable.</param>
         /// <param name="coerceOutput">Function used to cross cast to .NET types.</param>
         /// <param name="description">Optional scalar description. Usefull for generating documentation.</param>
+        /// <param name="acceptedLiterals">
+        /// Kinds of literals that <paramref name="coerceInput"/> can accept. The validation rejects a document with a literal of
+        /// another kind, before anything is executed. By default a literal of any kind is left to <paramref name="coerceInput"/>.
+        /// </param>
         static member WrappedScalar(name : string, coerceInput : InputParameterValue -> Result<'Wrapper, IGQLError>,
-                                    coerceOutput : obj -> 'Primitive option, [<Struct>] ?description : string) : ScalarDefinition<'Primitive, 'Wrapper> =
+                                    coerceOutput : obj -> 'Primitive option, [<Struct>] ?description : string,
+                                    [<Struct>] ?acceptedLiterals : InputLiteralKinds) : ScalarDefinition<'Primitive, 'Wrapper> =
             { Name = name
               Description = description
               CoerceInput = coerceInput >> Result.mapError List.singleton
-              CoerceOutput = coerceOutput }
+              CoerceOutput = coerceOutput
+              AcceptedLiterals = defaultValueArg acceptedLiterals InputLiteralKinds.Any }
 
         /// <summary>
         /// Creates GraphQL type definition for user defined wrapped scalar.
@@ -817,12 +872,18 @@ module SchemaDefinitions =
         /// <param name="coerceInput">Function used to resolve .NET object from GraphQL query AST or variable.</param>
         /// <param name="coerceOutput">Function used to cross cast to .NET types.</param>
         /// <param name="description">Optional scalar description. Usefull for generating documentation.</param>
+        /// <param name="acceptedLiterals">
+        /// Kinds of literals that <paramref name="coerceInput"/> can accept. The validation rejects a document with a literal of
+        /// another kind, before anything is executed. By default a literal of any kind is left to <paramref name="coerceInput"/>.
+        /// </param>
         static member WrappedScalar(name : string, coerceInput : InputParameterValue -> Result<'Wrapper, IGQLError list>,
-                                    coerceOutput : obj -> 'Primitive option, [<Struct>] ?description : string) : ScalarDefinition<'Primitive, 'Wrapper> =
+                                    coerceOutput : obj -> 'Primitive option, [<Struct>] ?description : string,
+                                    [<Struct>] ?acceptedLiterals : InputLiteralKinds) : ScalarDefinition<'Primitive, 'Wrapper> =
             { Name = name
               Description = description
               CoerceInput = coerceInput
-              CoerceOutput = coerceOutput }
+              CoerceOutput = coerceOutput
+              AcceptedLiterals = defaultValueArg acceptedLiterals InputLiteralKinds.Any }
 
         /// <summary>
         /// Creates GraphQL type definition for user defined enums.

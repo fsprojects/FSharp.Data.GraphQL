@@ -361,16 +361,19 @@ let rec internal compileByType
                     return List.foldBack cons mappedValues nil
               }
             | VariableName variableName -> Ok variables[variableName]
+            // Null is no list at all rather than a list with a null item
+            | NullValue -> Ok null
             | _ -> result {
                 // try to construct a list from single element
                 let! single = inner 0 getInputContext value variables
 
-                if single = null then
-                    return null
-                else if isArray then
-                    return ReflectionHelper.arrayOfList innerDef.Type [ single ]
+                // The item is wrapped even if its type coerces the value to null, and an item of a list of nullable items is an option,
+                // just like the items of a list literal above
+                let item = normalizeOptional innerDef.Type single
+                if isArray then
+                    return ReflectionHelper.arrayOfList innerDef.Type [ item ]
                 else
-                    return cons single nil
+                    return cons item nil
               }
 
     | Nullable (Input innerDef) ->
