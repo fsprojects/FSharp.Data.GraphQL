@@ -459,6 +459,7 @@ module Ast =
             (onSelection selection)
             @@ (selection.SelectionSet
                 |> ValidationResult.collect traverseSelections)
+
         selectionSet
         |> ValidationResult.collect traverseSelections
 
@@ -627,6 +628,7 @@ module Ast =
 
     let internal validateSubscriptionSingleRootField (ctx : ValidationContext) =
         let fragmentDefinitions = getFragmentDefinitions ctx.Document
+
         /// The names of the fields that the selections ask for on the root type, looking into their fragments
         let rec getFieldNames (selectionSet : Selection list) =
             ([], selectionSet)
@@ -638,6 +640,7 @@ module Ast =
                     fragmentDefinitions
                     |> List.vtryFind (fun x -> x.Name.IsSome && x.Name.Value = spread.Name)
                     |> ValueOption.unwrap acc (fun frag -> getFieldNames frag.SelectionSet))
+
         ctx.Document.Definitions
         |> ValidationResult.collect (function
             | OperationDefinition def when def.OperationType = Subscription ->
@@ -772,6 +775,7 @@ module Ast =
                     selection.Path
                 )
             | _ -> Success
+
         match selection.FieldType with
         | ValueSome fieldType -> validateByKind fieldType selection.SelectionSet.Length
         | ValueNone -> Success
@@ -850,6 +854,7 @@ module Ast =
                     )
                 else
                     Success)
+
         let argsValid =
             validateArgs $"alias or field '%s{selection.AliasOrName}'" selection.Path selection.Field.Arguments
         let directiveArgsValid =
@@ -1004,6 +1009,7 @@ module Ast =
                 |> Set.ofList
                 |> Set.collect (getSpreadNames acc)
             | FragmentSpread spread -> acc.Add spread.Name
+
         let fragmentSpreadNames =
             Set.ofList ctx.Document.Definitions
             |> Set.collect (fun def ->
@@ -1627,6 +1633,7 @@ module Ast =
                 | ObjectValue obj -> go (Map.toList obj |> List.map snd)
                 | ListValue xs -> go xs
                 | _ -> false)
+
         go (args |> List.map _.Value)
 
     let rec private variableIsUsedInFragmentSpread
@@ -1843,6 +1850,7 @@ module Ast =
             directives
             |> List.filter isIncrementalDirective
             |> List.map (fun directive -> path, directive)
+
         selectionSet
         |> List.collect (function
             | Field field ->
@@ -1877,6 +1885,7 @@ module Ast =
             directives
             |> Seq.filter isIncrementalDirective
             |> Seq.map (fun directive -> struct (path, directive))
+
         selectionSet
         |> Seq.collect (function
             | Field field -> usagesOf field.Directives [ box field.AliasOrName ]
@@ -1906,6 +1915,7 @@ module Ast =
             | TypeKind.LIST -> true
             | TypeKind.NON_NULL -> typeRef.OfType |> ValueOption.exists isList
             | _ -> false
+
         onAllSelections ctx (fun selection ->
             if selection.Field.Directives |> List.exists (fun directive -> directive.Name = "stream") then
                 match selection.FieldType with
@@ -1975,11 +1985,13 @@ module Ast =
     /// </summary>
     let internal validateDeferStreamDirectiveLabels (ctx : ValidationContext) =
         let fragmentDefinitions = getFragmentDefinitions ctx.Document
+
         /// The value of the label argument of the directive, when it has one
         let labelOf (directive : Directive) =
             directive.Arguments
             |> List.vtryFind (fun argument -> argument.Name = "label")
             |> ValueOption.map _.Value
+
         // A variable label is rejected wherever it is written, a fragment definition included
         let literalErrors =
             ctx.Document.Definitions
