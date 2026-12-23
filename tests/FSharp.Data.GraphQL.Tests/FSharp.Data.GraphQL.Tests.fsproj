@@ -122,7 +122,12 @@
     <Compile Include="AspNetCore/IncrementalDeliveryTests.fs" />
     <Compile Include="AspNetCore/IncrementalDeliveryEndToEndTests.fs" />
     <Compile Include="AspNetCore/SubscriptionWorkerTests.fs" />
-    <Compile Include="AspNetCore/WebSocketConnectionTests.fs" />
+    <Compile Include="AspNetCore/WebSocketConnectionTests/Common.fs" />
+    <Compile Include="AspNetCore/WebSocketConnectionTests/ProtocolTests.fs" />
+    <Compile Include="AspNetCore/WebSocketConnectionTests/MessageSizeLimitTests.fs" />
+    <Compile Include="AspNetCore/WebSocketConnectionTests/BackPressureTests.fs" />
+    <Compile Include="AspNetCore/WebSocketConnectionTests/ConnectionEndTests.fs" />
+    <Compile Include="AspNetCore/WebSocketConnectionTests/SenderQueueTests.fs" />
     <Compile Include="TaskSeqFieldTests.fs" />
     <Compile Include="ValidationDoSTests\Common.fs" />
     <Compile Include="ValidationDoSTests\FragmentCycleTests.fs" />
