@@ -854,6 +854,7 @@ module Ast =
                 match fragment.Name with
                 | ValueSome name -> $"on fragment '%s{name}'"
                 | ValueNone -> "on a fragment"
+
             check path describeTarget fragment.Directives
             @@ onSelections path fragment.SelectionSet
 
@@ -912,6 +913,7 @@ module Ast =
             onKnownDirectives schemaInfo selection.Field.Directives (fun directiveDef directive ->
                 /// How an error names the field that the directive is on
                 let describeTarget () = $"of field '%s{selection.Field.Name}' of type '%s{selection.FragmentOrParentType.Name}'"
+
                 checkDirectiveArgumentNames selection.Path describeTarget directiveDef directive
             )
         argumentsValid @@ directivesValid
@@ -993,6 +995,7 @@ module Ast =
             onKnownDirectives schemaInfo selection.Field.Directives (fun directiveDef directive ->
                 /// How an error names the field that the directive is on
                 let describeTarget () = $"of field '%s{selection.Field.Name}' of type '%s{selection.FragmentOrParentType.Name}'"
+
                 checkRequiredDirectiveArguments selection.Path describeTarget directiveDef directive
             )
         inputsValid @@ directivesValid
@@ -1333,16 +1336,20 @@ module Ast =
                 match def with
                 | OperationDefinitionInfo odef -> struct (odef.Definition.VariableDefinitions, odef.SelectionSet)
                 | FragmentDefinitionInfo fdef -> struct ([], fdef.SelectionSet)
+
             /// Checks arguments against their inputs, where a variable stands for the default value of its definition
             let check (path : FieldPath) (inputs : IntrospectionInputVal[]) (arguments : Argument list) =
                 checkArgumentValues ctx.Schema (checkVariableDefault ctx.Schema variables path) path inputs arguments
+
             /// Checks the argument values of each of the directives that the schema defines
             let checkDirectives (path : FieldPath) (directives : Directive list) =
                 onKnownDirectives ctx.Schema directives (fun directiveDef directive -> check path directiveDef.Args directive.Arguments)
+
             /// Checks the argument values of a field and of its directives
             let checkSelection (selection : SelectionInfo) =
                 let argumentsValid = check selection.Path selection.InputValues selection.Field.Arguments
                 argumentsValid @@ checkDirectives selection.Path selection.Field.Directives
+
             let directivesValid =
                 def.Definition
                 |> onDirectivesOutsideFields (fun _ -> ValueNone) (fun path _ directives -> checkDirectives path directives)
@@ -1861,6 +1868,7 @@ module Ast =
                     $"A variable '$%s{varName}' can not be used in its reference. The type of the variable definition is not compatible with the type of its reference.",
                     path
                 )
+
             if
                 locationTypeRef.Kind = TypeKind.NON_NULL
                 && locationTypeRef.OfType.IsSome
@@ -1985,12 +1993,14 @@ module Ast =
             else
                 // The variables are those of the operation, so the fragments that it reaches are followed, each of them once
                 let followed = HashSet<string> (StringComparer.Ordinal)
+
                 /// The fragment of a spread that has not been followed for this operation yet
                 let followSpread (name : string) =
                     if followed.Add name then
                         fragments |> Map.vtryFind name
                     else
                         ValueNone
+
                 let directivesValid =
                     OperationDefinition def.Definition
                     |> onDirectivesOutsideFields followSpread (fun path _ directives ->
