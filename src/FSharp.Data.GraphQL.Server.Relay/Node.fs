@@ -26,7 +26,7 @@ module GlobalId =
     /// that a part that is only compared or parsed does not become a string.
     /// </summary>
     /// <param name="id">The base64-encoded global ID string.</param>
-    /// <returns>The bytes of the type name and of the local ID, or <c>ValueNone</c> as <see cref="fromGlobalId"/> defines it.</returns>
+    /// <returns>The bytes of the type name and of the local ID, or <see cref="ValueNone"/> as <see cref="fromGlobalId"/> defines it.</returns>
     let internal tryDecodeGlobalId (id : string) : struct (ReadOnlyMemory<byte> * ReadOnlyMemory<byte>) voption =
         // A null ID can only come from a caller that bypasses the non-nullable signature, such as C# code
         if String.IsNullOrEmpty id then
@@ -56,7 +56,7 @@ module GlobalId =
     /// </summary>
     /// <param name="id">The base64-encoded global ID string.</param>
     /// <returns>
-    /// <c>ValueSome(typeName, localId)</c> if parsing succeeds, or <c>ValueNone</c> if the format is invalid:
+    /// <see cref="ValueSome"/> of the type name and the local ID if parsing succeeds, or <see cref="ValueNone"/> if the format is invalid:
     /// the ID is <see langword="null"/> or empty, is not valid base64, does not decode to UTF-8 text,
     /// or the text has no <c>:</c> separator.
     /// </returns>
@@ -169,7 +169,7 @@ module GlobalId =
         /// <para>
         /// The resolver receives the ID exactly as the client sent it. Decode it with <see cref="fromGlobalId"/>,
         /// directly or through the active pattern built on it, which never throws on a malformed ID,
-        /// and return <c>None</c> when it yields no value, so that a malformed ID resolves to
+        /// and return <see cref="None"/> when it yields no value, so that a malformed ID resolves to
         /// a <see langword="null"/> node as the Relay specification expects.
         /// </para>
         /// </remarks>
@@ -204,7 +204,7 @@ module GlobalId =
         /// <para>
         /// The resolver receives the ID exactly as the client sent it. Decode it with <see cref="fromGlobalId"/>,
         /// directly or through the active pattern built on it, which never throws on a malformed ID,
-        /// and return <c>None</c> when it yields no value, so that a malformed ID resolves to
+        /// and return <see cref="None"/> when it yields no value, so that a malformed ID resolves to
         /// a <see langword="null"/> node as the Relay specification expects.
         /// </para>
         /// </remarks>
