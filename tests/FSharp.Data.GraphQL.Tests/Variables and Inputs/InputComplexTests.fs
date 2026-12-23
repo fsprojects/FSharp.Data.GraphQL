@@ -85,12 +85,14 @@ let ``Execute handles objects and nullability using inline structs with complex 
         data |> equals (upcast expected)
 
 // See https://spec.graphql.org/October2021/#sec-List
-[<Fact(Skip = "Validation needs to be updated to allow")>]
+[<Fact>]
 let ``Execute handles objects and nullability using inline structs and properly parses single value to list`` () =
     let ast = parse """{ fieldWithObjectInput(input: {mand:"baz", opt: "foo", optSeq: "bar"}) }"""
     let result = sync <| Executor(schema).AsyncExecute (ast, getMockInputContext)
     let expected =
-        NameValueLookup.ofList [ "fieldWithObjectInput", upcast """{"mand":"baz", "opt":"foo", "optSeq":["bar"], "glCode":null, "optArr":null}""" ]
+        NameValueLookup.ofList
+            [ "fieldWithObjectInput",
+              upcast """{"mand":"baz","opt":"foo","glCode":null,"optSeq":["bar"],"voptSeq":null,"optArr":null,"voptArr":null}""" ]
     ensureDirect result <| fun data errors ->
         empty errors
         data |> equals (upcast expected)

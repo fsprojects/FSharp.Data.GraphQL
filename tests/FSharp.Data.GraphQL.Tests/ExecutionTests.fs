@@ -506,6 +506,38 @@ let ``Execution rejects inline argument coercion failures on a root field of a d
         error |> ensureInputObjectValidationError (Argument "input") "Unsupported country" [] "CoercionGuardInput!"
     Assert.Equal(0, boomCalls.Value)
 
+type NestedArgumentFilter = { Min : int }
+
+[<Theory>]
+[<InlineData ("{}", "Can not coerce argument 'filter'. Argument definition 'NestedArgumentFilter' have a required field 'min', but that field does not exist in the literal value for the argument.")>]
+[<InlineData ("{ min: 1, max: 2 }", "Can not coerce argument 'filter'. The field 'max' is not a valid field in the argument definition.")>]
+[<InlineData ("1", "Argument field or value named 'filter' can not be coerced. It does not match a valid literal representation for the type.")>]
+let ``Execution rejects an invalid input object of a field below the root before running any resolver`` (filter : string, message : string) =
+    let resolverCalls = ref 0
+    let countResolverCall () = resolverCalls.Value <- resolverCalls.Value + 1
+    let filterType = Define.InputObject<NestedArgumentFilter> ("NestedArgumentFilter", [ Define.Input ("min", IntType) ])
+    let childType =
+        Define.Object<unit> (
+            "Child",
+            [
+                Define.Field (
+                    "count",
+                    IntType,
+                    "",
+                    [ Define.Input ("filter", filterType) ],
+                    fun ctx _ ->
+                        countResolverCall ()
+                        ctx.Arg<NestedArgumentFilter>("filter").Min
+                )
+            ]
+        )
+    let schema = Schema (Define.Object<unit> ("Query", [ Define.Field ("parent", childType, fun _ _ -> countResolverCall ()) ]))
+
+    let result = sync <| Executor(schema).AsyncExecute ($"{{ parent {{ count(filter: %s{filter}) }} }}", getMockInputContext, ())
+
+    ensureRequestError result <| fun [ error ] -> error |> ensureValidationError message [ "parent"; "count" ]
+    Assert.Equal (0, resolverCalls.Value)
+
 [<Fact>]
 let ``Execution handles errors: nullable list fields`` () =
     let InnerObject =

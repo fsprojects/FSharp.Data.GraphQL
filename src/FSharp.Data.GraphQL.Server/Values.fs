@@ -648,14 +648,15 @@ let rec internal compileByType
                     | ListItems collectionType items -> convertVariable items
                     | _ -> Error (createCoercionError $"A variable '$%s{variableName}' is not a list")
                 | false, _ -> Error (createCoercionError $"A variable '$%s{variableName}' not found")
+            // Null is no list at all rather than a list with a null item
+            | NullValue -> Ok null
             | _ -> result {
                 // try to construct a list from single element
                 let! single = coerceValue getInputContext value variables |> nestItemErrors 0
 
-                if single = null then
-                    return null
-                else
-                    return! buildCollection [| normalizeOptional itemType single |]
+                // The item is wrapped even if its type coerces the value to null, and an item of a list of nullable items is an
+                // option, just like the items of a list literal above
+                return! buildCollection [| normalizeOptional itemType single |]
               }
 
     | Nullable (Input innerDef) ->

@@ -13,6 +13,7 @@ open FSharp.Data.GraphQL.Types
 open FSharp.Data.GraphQL.Parser
 open FSharp.Data.GraphQL.Planning
 open FSharp.Data.GraphQL.Execution
+open FSharp.Data.GraphQL.Validation
 
 type Person =
     { firstName : string
@@ -231,6 +232,12 @@ let ``Planning must work with unions``() =
                             [ ("name", upcast UNamed, upcast StringType)
                               ("age", upcast UNamed, upcast IntType) ] ])
 
+/// An executor that plans every document without validating it. The validation rejects a fragment that can never match, so
+/// such a document gets to the planner only this way, or through a validation cache that lets it pass.
+let private executorWithoutValidation schema =
+    let acceptAll = { new IValidationResultCache with member _.GetOrAdd _ _ = Success }
+    Executor(schema, Seq.empty, validationCache = ValueSome acceptAll)
+
 [<Fact>]
 let ``Planning must handle inline fragment with non-matching type condition in unions``() =
     // ═══════════════════════════════════════════════════════════════════════════
@@ -246,14 +253,15 @@ let ``Planning must handle inline fragment with non-matching type condition in u
     //     items {              # Union of [Animal, Person]
     //       ... on Animal { }  # ✓ Valid – Animal is in union
     //       ... on Person { }  # ✓ Valid – Person is in union
-    //       ... on Robot { }   # ✓ Valid by spec! Robot is not in union
+    //       ... on Robot { }   # ✗ Robot is not in union, so the validation rejects the document
     //     }
     //   }
     //
     // THE PROBLEM:
     // ============
     // When an inline fragment's type condition does NOT match any type in the union,
-    // the GraphQL spec says this is VALID – the fragment simply never matches.
+    // the validation rejects the document, see https://spec.graphql.org/September2025/#sec-Fragment-Spread-Is-Possible.
+    // The planner must not depend on that: for it the fragment simply never matches.
     //
     // Example: Querying for Robot fields on a Person|Animal union
     // Expected: Empty result for Robot (no runtime error during planning)
@@ -266,7 +274,7 @@ let ``Planning must handle inline fragment with non-matching type condition in u
     // - Schema evolution (type removed from union, old queries still reference it)
     // - Client doesn't know exact union composition
     //
-    // According to GraphQL spec, this must NOT fail – it should gracefully
+    // The planner must NOT fail on such a document – it should gracefully
     // produce an empty result set for non-matching fragments.
     // ═══════════════════════════════════════════════════════════════════════════
 
@@ -280,7 +288,7 @@ let ``Planning must handle inline fragment with non-matching type condition in u
 
     let Query = Define.Object("Query", [ Define.Field("names", ListOf UNamed, fun _ () -> []) ])
     let schema = Schema(query = Query, config = { SchemaConfig.Default with Types = [ Person; Animal; Robot ] })
-    let schemaProcessor = Executor(schema)
+    let schemaProcessor = executorWithoutValidation schema
 
     // GraphQL Query:
     // UNamed union = Person | Animal (Robot is NOT in this union)
@@ -302,7 +310,7 @@ let ``Planning must handle inline fragment with non-matching type condition in u
     }"""
 
     // TEST ASSERTION:
-    // This must succeed per GraphQL spec – non-matching fragments are valid
+    // The planning must succeed – a non-matching fragment only selects nothing.
     // Bug would cause: "Expected an Abstraction!" runtime error during planning
     let plan = schemaProcessor.CreateExecutionPlanOrFail(query)
 
@@ -342,7 +350,7 @@ let ``Planning must handle nested inline fragments with non-matching type condit
     //   query {
     //     container {
     //       nested {            # Union of [Animal, Person]
-    //         ... on Robot { }  # ✓ Valid – just never matches
+    //         ... on Robot { }  # ✗ Never matches, the validation rejects it
     //       }
     //     }
     //   }
@@ -370,7 +378,7 @@ let ``Planning must handle nested inline fragments with non-matching type condit
             [ Define.Field("container", ContainerType, fun _ () -> ()) ])
 
     let schema = Schema(query = Query, config = { SchemaConfig.Default with Types = [ Person; Animal; RobotType ] })
-    let schemaProcessor = Executor(schema)
+    let schemaProcessor = executorWithoutValidation schema
 
     // Nested query with non-matching fragment
     let query = """query Example {
@@ -391,7 +399,7 @@ let ``Planning must handle nested inline fragments with non-matching type condit
         }
     }"""
 
-    // Must succeed – nested non-matching fragments are valid per GraphQL spec
+    // The planning must succeed – a nested non-matching fragment only selects nothing
     let plan = schemaProcessor.CreateExecutionPlanOrFail(query)
 
     // Verify the plan structure is correct
@@ -417,7 +425,7 @@ let ``Planning must return ResolveAbstraction even when all fragments are non-ma
     // With only non-matching fragments, the planner has zero fields to plan.
     // This is the MOST EXTREME case of the bug.
     //
-    // Expected GraphQL behavior: Valid query, returns empty result set
+    // Expected behavior of the planner: a plan that returns an empty result set.
     // Bug behavior: Runtime crash during planning with "Expected an Abstraction!"
     //
     // WHY THIS HAPPENS:
@@ -427,7 +435,7 @@ let ``Planning must return ResolveAbstraction even when all fragments are non-ma
     // - Conditional fragments based on client-side logic
     // - Generic queries against multiple schema versions
     //
-    // Per GraphQL spec: This MUST work – it's just a query that matches nothing.
+    // The validation rejects such a query, but the planner MUST work – for it the query just matches nothing.
 
     // Robot is NOT in UNamed union
     let RobotType =
@@ -437,7 +445,7 @@ let ``Planning must return ResolveAbstraction even when all fragments are non-ma
 
     let Query = Define.Object("Query", [ Define.Field("names", ListOf UNamed, fun _ () -> []) ])
     let schema = Schema(query = Query, config = { SchemaConfig.Default with Types = [ Person; Animal; RobotType ] })
-    let schemaProcessor = Executor(schema)
+    let schemaProcessor = executorWithoutValidation schema
 
     // GraphQL Query – ONLY non-matching fragment!
     // UNamed union = Person | Animal (NOT Robot)
@@ -451,7 +459,7 @@ let ``Planning must return ResolveAbstraction even when all fragments are non-ma
     }"""
 
     // TEST ASSERTION:
-    // Must succeed per GraphQL spec – empty result is valid, not an error
+    // The planning must succeed – an empty selection is not an error for it.
     // Bug would cause: Runtime crash "Expected an Abstraction!" during planning
     let plan = schemaProcessor.CreateExecutionPlanOrFail(query)
 
@@ -463,6 +471,6 @@ let ``Planning must return ResolveAbstraction even when all fragments are non-ma
     // Must successfully extract abstraction info
     let (ResolveAbstraction(innerFields)) = info.Kind
 
-    // Result: Empty map – no matching types
-    // This is CORRECT per GraphQL spec – valid query, just matches nothing
+    // Result: Empty map – no matching types.
+    // This is CORRECT for the planner – the query just matches nothing
     innerFields |> Map.isEmpty |> equals true
