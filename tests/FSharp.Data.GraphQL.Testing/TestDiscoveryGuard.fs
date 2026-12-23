@@ -29,16 +29,17 @@ type DiscoveryProblemKind =
     /// </summary>
     | NonPublicTestMethod
     /// <summary>
-    /// A test method returning anything but <c>unit</c>, <see cref="T:System.Threading.Tasks.Task"/> or
+    /// A test method returning anything but <see cref="unit"/>, <see cref="T:System.Threading.Tasks.Task"/> or
     /// <see cref="T:System.Threading.Tasks.ValueTask"/>, such as <c>Async&lt;unit&gt;</c> or <c>Task&lt;unit&gt;</c>,
     /// which <c>task { }</c> builds unless the method is annotated <c>: Task</c>. MSTest fails discovery with UTA007 when
     /// its type is a test class and skips it otherwise. A method of a generic base class that returns a type parameter is
-    /// judged by what each test class deriving from the base closes the parameter with. An <c>async void</c> method of a C#
-    /// base class, which nothing can await, is rejected too, although it returns what a method returning <c>unit</c> does.
+    /// judged by what each test class deriving from the base closes the parameter with. An <see langword="async"/>
+    /// <see langword="void"/> method of a C# base class, which nothing can await, is rejected too, although it returns what a
+    /// method returning <see cref="unit"/> does.
     /// </summary>
     | UnsupportedReturnType
     /// <summary>
-    /// A test method taking a <c>byref</c>. MSTest fails discovery when its type is a test class and skips it otherwise.
+    /// A test method taking a <see cref="byref"/>. MSTest fails discovery when its type is a test class and skips it otherwise.
     /// </summary>
     | ByrefParameter
     /// <summary>
@@ -70,8 +71,8 @@ type DiscoveryProblemKind =
     | ValueTypeTestClass
     /// <summary>
     /// A property of type <see cref="T:Microsoft.VisualStudio.TestTools.UnitTesting.TestContext"/> a test class declares
-    /// that is static, abstract or has no getter. MSTest fails discovery with UTA031. It accepts an F# <c>private</c>
-    /// property, which is internal in IL.
+    /// that is static, abstract or has no getter. MSTest fails discovery with UTA031. It accepts an F#
+    /// <see langword="private"/> property, which is internal in IL.
     /// </summary>
     | InvalidTestContextProperty
 
@@ -102,14 +103,15 @@ type DiscoveryProblem = {
 /// The silent cases are the reason for the guard: a <c>[&lt;TestMethod&gt;]</c> on a function of an F# module, a test
 /// method in a type without <c>[&lt;TestClass&gt;]</c>, a test method in an abstract test class nothing derives from, and an
 /// override of a test that is not marked <c>[&lt;TestMethod&gt;]</c> itself all pass a run as if they did not exist. The cases
-/// MSTest rejects itself (UTA001, UTA007, UTA031, a generic test class, a <c>byref</c> parameter) make it fail discovery and run
-/// no test at all; the guard reports each of them with the F# fix.
+/// MSTest rejects itself (UTA001, UTA007, UTA031, a generic test class, a <see cref="byref"/> parameter) make it fail discovery
+/// and run no test at all; the guard reports each of them with the F# fix.
 /// </para>
 /// <para>
 /// A test method belongs to the type that declares it; it runs when that type, or a type deriving from it, is a public,
 /// concrete, non-generic class marked <c>[&lt;TestClass&gt;]</c> itself. An abstract base class holding test methods for its
 /// derived test classes is therefore fine, and so is a generic one: MSTest sees its methods in the closure the test class
-/// derives from, so a method returning a type parameter is valid when that closure makes it <c>Task</c> or <c>ValueTask</c>.
+/// derives from, so a method returning a type parameter is valid when that closure makes it
+/// <see cref="T:System.Threading.Tasks.Task"/> or <see cref="T:System.Threading.Tasks.ValueTask"/>.
 /// </para>
 /// <para>
 /// The mark is not inherited by the classes deriving from a marked one, because
@@ -120,7 +122,8 @@ type DiscoveryProblem = {
 /// <para>
 /// MSTest runs internal test classes and internal test methods as well when the assembly of the test class is marked with
 /// <see cref="T:Microsoft.VisualStudio.TestTools.UnitTesting.DiscoverInternalsAttribute"/>, and the guard accepts them there.
-/// Tests of any other visibility, such as <c>private</c> or <c>protected internal</c> ones of a C# base class, stay rejected.
+/// Tests of any other visibility, such as <see langword="private"/> or
+/// <see langword="protected"/> <see langword="internal"/> ones of a C# base class, stay rejected.
 /// </para>
 /// <para>
 /// MSTest runs the test methods a test class inherits like its own, and rejects them under the same rules, wherever the base

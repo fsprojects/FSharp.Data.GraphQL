@@ -7,7 +7,7 @@ open System.Globalization
 /// Switches <see cref="P:System.Globalization.CultureInfo.CurrentCulture"/> and
 /// <see cref="P:System.Globalization.CultureInfo.CurrentUICulture"/> for the lifetime of a <see langword="use"/> binding
 /// and restores the previous cultures on <see cref="M:System.IDisposable.Dispose"/>, also when the body throws. It replaces
-/// the <c>UseInvariantCulture</c> attribute of the xUnit test projects:
+/// the <see cref="T:FSharp.Data.GraphQL.Tests.UseInvariantCultureAttribute"/> of the xUnit test projects:
 /// <code>use _ = new CultureScope ()</code>
 /// <para>
 /// Both cultures live in the execution context, like an <see cref="T:System.Threading.AsyncLocal`1"/>: a switch flows
