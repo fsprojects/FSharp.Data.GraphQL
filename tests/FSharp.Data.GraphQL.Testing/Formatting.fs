@@ -63,7 +63,7 @@ let comparison (expected : string) (actual : string) : string =
 
 /// <summary>
 /// Joins the parts of a failure message the way MSTest 4 lays out its own failures, below the <c>Assertion failed.</c>
-/// line <c>Assert.Fail</c> adds: the description of what was expected, the caller's message on the next line,
+/// line <see cref="Assert.Fail"/> adds: the description of what was expected, the caller's message on the next line,
 /// then the details after a blank line.
 /// </summary>
 let failureMessage (summary : string) (message : string | null) (details : string) : string =

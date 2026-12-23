@@ -12,20 +12,21 @@ type private MSAssert = Microsoft.VisualStudio.TestTools.UnitTesting.Assert
 /// The F# assertions MSTest's <see cref="T:Microsoft.VisualStudio.TestTools.UnitTesting.Assert"/> lacks: options, value
 /// options, results and F# structural equality.
 /// <para>
-/// A test file opens both <c>Microsoft.VisualStudio.TestTools.UnitTesting</c> and <c>FSharp.Data.GraphQL.Testing</c>, in
-/// either order, and calls <c>Assert.AreEqual</c>, <c>Assert.HasCount</c> and <c>Assert.WantSome</c> alike: F# looks a
-/// static member up on every type named <c>Assert</c> in scope, so each call finds the type that declares the member.
-/// That holds only while no member name exists on both types, so this type never declares a member MSTest's
-/// <c>Assert</c> has.
+/// A test file opens both <see cref="N:Microsoft.VisualStudio.TestTools.UnitTesting"/> and
+/// <see cref="N:FSharp.Data.GraphQL.Testing"/>, in either order, and calls <see cref="Assert.AreEqual"/>,
+/// <see cref="Assert.HasCount"/> and <see cref="Assert.WantSome"/> alike: F# looks a static member up on every type named
+/// <c>Assert</c> in scope, so each call finds the type that declares the member. That holds only while no member name
+/// exists on both types, so this type never declares a member MSTest's
+/// <see cref="T:Microsoft.VisualStudio.TestTools.UnitTesting.Assert"/> has.
 /// </para>
 /// <para>
 /// Every member takes an optional message. The failure message always describes what was expected and shows the actual
 /// value; the caller's message, when given, follows on the next line, as in MSTest's own failures.
 /// </para>
 /// <para>
-/// A failure goes through MSTest's <c>Assert.Fail</c>, which throws
-/// <see cref="T:Microsoft.VisualStudio.TestTools.UnitTesting.AssertFailedException"/> at once, even inside
-/// <c>Assert.Scope ()</c>: the <c>Want</c> members return the value they unwrap and have none to return after a failure.
+/// A failure goes through MSTest's <see cref="Assert.Fail"/>, which throws
+/// <see cref="T:Microsoft.VisualStudio.TestTools.UnitTesting.AssertFailedException"/> at once, even inside the scope of
+/// <see cref="Assert.Scope"/>: the <c>Want</c> members return the value they unwrap and have none to return after a failure.
 /// </para>
 /// </summary>
 [<AbstractClass; Sealed; DebuggerNonUserCode; StackTraceHidden>]
@@ -41,25 +42,27 @@ type Assert private () =
         // Assert.Fail always throws; the value only satisfies the type checker
         Unchecked.defaultof<'T>
 
-    /// <summary>Returns the value inside an option that must be <c>Some</c> and fails the test when it is <c>None</c>.</summary>
-    /// <param name="value">The option that must be <c>Some</c>.</param>
+    /// <summary>
+    /// Returns the value inside an option that must be <see cref="Some"/> and fails the test when it is <see cref="None"/>.
+    /// </summary>
+    /// <param name="value">The option that must be <see cref="Some"/>.</param>
     /// <param name="message">Context shown below the description of the failure.</param>
-    /// <returns>The value inside <c>Some</c>.</returns>
+    /// <returns>The value inside <see cref="Some"/>.</returns>
     static member WantSome (value : 'T option, [<Optional>] message : string | null) : 'T =
         match value with
         | Some some -> some
         | None -> Assert.RaiseFailure ("Assert.WantSome expected Some, but got None.", message, "")
 
-    /// <summary>Fails the test when an option is <c>None</c>.</summary>
-    /// <param name="value">The option that must be <c>Some</c>.</param>
+    /// <summary>Fails the test when an option is <see cref="None"/>.</summary>
+    /// <param name="value">The option that must be <see cref="Some"/>.</param>
     /// <param name="message">Context shown below the description of the failure.</param>
     static member IsSome (value : 'T option, [<Optional>] message : string | null) : unit =
         match value with
         | Some _ -> ()
         | None -> Assert.RaiseFailure ("Assert.IsSome expected Some, but got None.", message, "")
 
-    /// <summary>Fails the test when an option is <c>Some</c>, showing the value it holds.</summary>
-    /// <param name="value">The option that must be <c>None</c>.</param>
+    /// <summary>Fails the test when an option is <see cref="Some"/>, showing the value it holds.</summary>
+    /// <param name="value">The option that must be <see cref="None"/>.</param>
     /// <param name="message">Context shown below the description of the failure.</param>
     static member IsNone (value : 'T option, [<Optional>] message : string | null) : unit =
         match value with
@@ -72,26 +75,27 @@ type Assert private () =
             )
 
     /// <summary>
-    /// Returns the value inside a value option that must be <c>ValueSome</c> and fails the test when it is <c>ValueNone</c>.
+    /// Returns the value inside a value option that must be <see cref="ValueSome"/> and fails the test when it is
+    /// <see cref="ValueNone"/>.
     /// </summary>
-    /// <param name="value">The value option that must be <c>ValueSome</c>.</param>
+    /// <param name="value">The value option that must be <see cref="ValueSome"/>.</param>
     /// <param name="message">Context shown below the description of the failure.</param>
-    /// <returns>The value inside <c>ValueSome</c>.</returns>
+    /// <returns>The value inside <see cref="ValueSome"/>.</returns>
     static member WantValueSome (value : 'T voption, [<Optional>] message : string | null) : 'T =
         match value with
         | ValueSome some -> some
         | ValueNone -> Assert.RaiseFailure ("Assert.WantValueSome expected ValueSome, but got ValueNone.", message, "")
 
-    /// <summary>Fails the test when a value option is <c>ValueNone</c>.</summary>
-    /// <param name="value">The value option that must be <c>ValueSome</c>.</param>
+    /// <summary>Fails the test when a value option is <see cref="ValueNone"/>.</summary>
+    /// <param name="value">The value option that must be <see cref="ValueSome"/>.</param>
     /// <param name="message">Context shown below the description of the failure.</param>
     static member IsValueSome (value : 'T voption, [<Optional>] message : string | null) : unit =
         match value with
         | ValueSome _ -> ()
         | ValueNone -> Assert.RaiseFailure ("Assert.IsValueSome expected ValueSome, but got ValueNone.", message, "")
 
-    /// <summary>Fails the test when a value option is <c>ValueSome</c>, showing the value it holds.</summary>
-    /// <param name="value">The value option that must be <c>ValueNone</c>.</param>
+    /// <summary>Fails the test when a value option is <see cref="ValueSome"/>, showing the value it holds.</summary>
+    /// <param name="value">The value option that must be <see cref="ValueNone"/>.</param>
     /// <param name="message">Context shown below the description of the failure.</param>
     static member IsValueNone (value : 'T voption, [<Optional>] message : string | null) : unit =
         match value with
@@ -103,10 +107,13 @@ type Assert private () =
                 Formatting.details [ struct ("actual", Formatting.render value) ]
             )
 
-    /// <summary>Returns the value inside a result that must be <c>Ok</c> and fails the test with the error when it is <c>Error</c>.</summary>
-    /// <param name="value">The result that must be <c>Ok</c>.</param>
+    /// <summary>
+    /// Returns the value inside a result that must be <see cref="Ok"/> and fails the test with the error when it is
+    /// <see cref="Error"/>.
+    /// </summary>
+    /// <param name="value">The result that must be <see cref="Ok"/>.</param>
     /// <param name="message">Context shown below the description of the failure.</param>
-    /// <returns>The value inside <c>Ok</c>.</returns>
+    /// <returns>The value inside <see cref="Ok"/>.</returns>
     static member WantOk (value : Result<'T, 'Error>, [<Optional>] message : string | null) : 'T =
         match value with
         | Ok ok -> ok
@@ -117,8 +124,8 @@ type Assert private () =
                 Formatting.details [ struct ("actual", Formatting.render value) ]
             )
 
-    /// <summary>Fails the test with the error when a result is <c>Error</c>.</summary>
-    /// <param name="value">The result that must be <c>Ok</c>.</param>
+    /// <summary>Fails the test with the error when a result is <see cref="Error"/>.</summary>
+    /// <param name="value">The result that must be <see cref="Ok"/>.</param>
     /// <param name="message">Context shown below the description of the failure.</param>
     static member IsOk (value : Result<'T, 'Error>, [<Optional>] message : string | null) : unit =
         match value with
@@ -131,11 +138,12 @@ type Assert private () =
             )
 
     /// <summary>
-    /// Returns the error inside a result that must be <c>Error</c> and fails the test with the value when it is <c>Ok</c>.
+    /// Returns the error inside a result that must be <see cref="Error"/> and fails the test with the value when it is
+    /// <see cref="Ok"/>.
     /// </summary>
-    /// <param name="value">The result that must be <c>Error</c>.</param>
+    /// <param name="value">The result that must be <see cref="Error"/>.</param>
     /// <param name="message">Context shown below the description of the failure.</param>
-    /// <returns>The error inside <c>Error</c>.</returns>
+    /// <returns>The error inside <see cref="Error"/>.</returns>
     static member WantError (value : Result<'T, 'Error>, [<Optional>] message : string | null) : 'Error =
         match value with
         | Error error -> error
@@ -146,8 +154,8 @@ type Assert private () =
                 Formatting.details [ struct ("actual", Formatting.render value) ]
             )
 
-    /// <summary>Fails the test with the value when a result is <c>Ok</c>.</summary>
-    /// <param name="value">The result that must be <c>Error</c>.</param>
+    /// <summary>Fails the test with the value when a result is <see cref="Ok"/>.</summary>
+    /// <param name="value">The result that must be <see cref="Error"/>.</param>
     /// <param name="message">Context shown below the description of the failure.</param>
     static member IsError (value : Result<'T, 'Error>, [<Optional>] message : string | null) : unit =
         match value with
@@ -160,7 +168,7 @@ type Assert private () =
             )
 
     /// <summary>
-    /// Fails the test unless an option is <c>Some</c> with a value structurally equal (F# <c>=</c>) to the expected one.
+    /// Fails the test unless an option is <see cref="Some"/> with a value structurally equal (F# <c>=</c>) to the expected one.
     /// </summary>
     /// <param name="expected">The value the option must hold.</param>
     /// <param name="actual">The option under test.</param>
@@ -182,7 +190,7 @@ type Assert private () =
             )
 
     /// <summary>
-    /// Fails the test unless a value option is <c>ValueSome</c> with a value structurally equal (F# <c>=</c>) to the
+    /// Fails the test unless a value option is <see cref="ValueSome"/> with a value structurally equal (F# <c>=</c>) to the
     /// expected one.
     /// </summary>
     /// <param name="expected">The value the value option must hold.</param>
@@ -205,7 +213,7 @@ type Assert private () =
             )
 
     /// <summary>
-    /// Fails the test unless a result is <c>Ok</c> with a value structurally equal (F# <c>=</c>) to the expected one.
+    /// Fails the test unless a result is <see cref="Ok"/> with a value structurally equal (F# <c>=</c>) to the expected one.
     /// </summary>
     /// <param name="expected">The value the result must hold.</param>
     /// <param name="actual">The result under test.</param>
@@ -228,7 +236,7 @@ type Assert private () =
             )
 
     /// <summary>
-    /// Fails the test unless a result is <c>Error</c> with an error structurally equal (F# <c>=</c>) to the expected one.
+    /// Fails the test unless a result is <see cref="Error"/> with an error structurally equal (F# <c>=</c>) to the expected one.
     /// </summary>
     /// <param name="expected">The error the result must hold.</param>
     /// <param name="actual">The result under test.</param>
@@ -253,7 +261,7 @@ type Assert private () =
     /// <summary>
     /// Fails the test unless two values are structurally equal by F# <c>=</c>, showing both rendered by <c>%A</c>.
     /// <para>
-    /// Unlike MSTest's <c>Assert.AreEqual</c>, which calls <see cref="M:System.Object.Equals(System.Object)"/>, F#
+    /// Unlike MSTest's <see cref="Assert.AreEqual"/>, which calls <see cref="M:System.Object.Equals(System.Object)"/>, F#
     /// equality compares arrays element by element and goes into nested records, unions, options, lists and tuples.
     /// </para>
     /// </summary>
@@ -285,7 +293,7 @@ type Assert private () =
 
     /// <summary>
     /// Fails the test unless a value equals the default value of its type: <see langword="null"/> for a reference type
-    /// (and so <c>None</c> for an option), zero for a number, all fields default for a struct.
+    /// (and so <see cref="None"/> for an option), zero for a number, all fields default for a struct.
     /// </summary>
     /// <param name="value">The value that must be the default of its type.</param>
     /// <param name="message">Context shown below the description of the failure.</param>
