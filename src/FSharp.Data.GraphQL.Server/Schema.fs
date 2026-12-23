@@ -200,8 +200,12 @@ type Schema<'Root> (query: ObjectDef<'Root>, [<Struct>] ?mutation: ObjectDef<'Ro
             )
         seq {
             yield! initialTypes
-            yield! subscription |> ValueOption.toList |> Seq.cast<NamedDef>
-            yield! mutation |> ValueOption.toList |> Seq.cast<NamedDef>
+            match subscription with
+            | ValueSome def -> yield def
+            | ValueNone -> ()
+            match mutation with
+            | ValueSome def -> yield def
+            | ValueNone -> ()
             yield! schemaConfig.Types
             yield! directiveArgumentTypes
         }
