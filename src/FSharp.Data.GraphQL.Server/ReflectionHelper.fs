@@ -67,7 +67,8 @@ module internal Gen =
     [<return: Struct>]
     let (|Queryable|_|) t =
         if typeof<IQueryable>.IsAssignableFrom t
-        then ValueSome (Queryable (t.GetInterface("IQueryable`1").GetGenericArguments().[0]))
+        // GetInterface does not give the type itself, which a resolver may declare, such as IQueryable<Person>
+        then ValueSome (Queryable ((defaultArgOnNull (t.GetInterface("IQueryable`1")) t).GetGenericArguments().[0]))
         else ValueNone
 
     let genericType<'t> typeParams = typedefof<'t>.MakeGenericType typeParams

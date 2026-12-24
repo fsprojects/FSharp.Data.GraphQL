@@ -92,7 +92,7 @@ let schema =
                     ListOf Person,
                     "",
                     [ Define.Input ("ids", Nullable (ListOf IDType)) ],
-                    fun ctx () -> data.AsQueryable().Apply (ctx.ExecutionInfo, getMockInputContext) |> Seq.toList
+                    fun ctx () -> data.AsQueryable().Apply (ctx.ExecutionInfo, getMockInputContext)
                 )
             ]
         )
@@ -317,3 +317,12 @@ let ``LINQ interpreter needs the variables of the request for an arg that refers
         Assert.Throws<ArgumentException> (fun () -> data.AsQueryable().Apply (plan.[field], getMockInputContext) |> ignore)
 
     Assert.Contains ($"'%s{argument}'", error.Message, StringComparison.Ordinal)
+
+[<Fact>]
+let ``LINQ interpreter applies to a resolver that returns the query itself`` () =
+    let result = sync <| schemaProcessor.AsyncExecute ("{ somePeople { id } }", getMockInputContext)
+    let everybody = [| "4"; "2"; "7" |] |> Array.map (fun personId -> NameValueLookup.ofList [ "id", personId ])
+
+    ensureDirect result <| fun data errors ->
+        empty errors
+        data |> equals (NameValueLookup.ofList [ "somePeople", everybody ])
