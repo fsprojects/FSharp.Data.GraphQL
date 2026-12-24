@@ -301,10 +301,21 @@ let directives =
         { Name = "fragSpreadOnly" ; Description = ValueNone ; Locations = DirectiveLocation.FRAGMENT_SPREAD ; Args = [||] }
         { Name = "inlineFragOnly" ; Description = ValueNone ; Locations = DirectiveLocation.INLINE_FRAGMENT ; Args = [||] }
         { Name = "fieldOnly" ; Description = ValueNone ; Locations = DirectiveLocation.FIELD ; Args = [||] }
+        {
+            Name = "queryArgs"
+            Description = ValueNone
+            Locations = DirectiveLocation.QUERY
+            Args = [|
+                Define.Input ("flag", BooleanType)
+                Define.Input ("flags", Nullable (ListOf BooleanType))
+                Define.Input ("id", Nullable GuidType)
+            |]
+        }
     ]
     |> List.append SchemaConfig.Default.Directives
 
-let schemaConfig = { SchemaConfig.Default with Directives = directives }
+// `Guid` is taken by a directive only, and the types of the arguments of directives are not added to a schema by themselves
+let schemaConfig = { SchemaConfig.Default with Directives = directives ; Types = [ GuidType ] }
 
 let schema : ISchema = upcast Schema (Query, Mutation, Subscription, schemaConfig)
 
@@ -1734,6 +1745,92 @@ dog @include(if: true) {
         getContext query2
         |> Validation.Ast.validateDirectivesDefined
     shouldPass |> equals Success
+
+[<Theory>]
+[<InlineData("query Q($a: Boolean) @queryOnly(a: $a) { booleanList }",
+             "Directive 'queryOnly' on operation 'Q' does not have an argument named 'a' in its definition.")>]
+[<InlineData("query Q @queryArgs { booleanList }",
+             "Argument 'flag' of directive 'queryArgs' on operation 'Q' is required and does not have a default value.")>]
+[<InlineData("query Q @queryArgs(flag: true, flags: [\"x\"]) { booleanList }",
+             "Argument field or value named 'flags' can not be coerced. It does not match a valid literal representation for the type.")>]
+[<InlineData("query Q($a: Int) @queryArgs(flag: $a) { booleanList }",
+             "A variable '$a' can not be used in its reference. The type of the variable definition is not compatible with the type of its reference.")>]
+[<InlineData("query Q($a: Boolean = null) @queryArgs(flag: $a) { booleanList }",
+             "A variable '$a' can not be used in its reference. The type of the variable definition is not compatible with the type of its reference.")>]
+[<InlineData("query Q($a: Int) @queryArgs(flag: true, flags: [$a]) { booleanList }",
+             "A variable '$a' can not be used in its reference. The type of the variable definition is not compatible with the type of its reference.")>]
+[<InlineData("query Q($a: Boolean = \"x\") @queryArgs(flag: $a) { booleanList }",
+             "Argument field or value named 'flag' can not be coerced. It does not match a valid literal representation for the type.")>]
+[<InlineData("query Q @queryArgs(flag: true, flag: false) { booleanList }",
+             "There are 2 arguments with name 'flag' defined in directive 'queryArgs'. Field arguments must be unique.")>]
+// A variable that a literal of a custom scalar holds is still a reference, which the default of the variable is checked for
+[<InlineData("query Q($a: Int = \"x\") @queryArgs(flag: true, id: { parts: [$a] }) { booleanList }",
+             "Argument field or value named 'id' can not be coerced. It does not match a valid literal representation for the type.")>]
+let ``Validation checks the arguments of the directives of operations`` (query : string) (message : string) =
+    Parser.parse query
+    |> Validation.Ast.validateDocument schema.Introspected
+    |> equals (ValidationError [ (GQLProblemDetails.CreateValidationFor [ "Q" ]) message ])
+
+[<Theory>]
+[<InlineData "query Q @queryArgs(flag: true, flags: true) { booleanList }">]
+[<InlineData "query Q($a: Boolean!) @queryArgs(flag: $a, flags: [$a, false]) { booleanList }">]
+[<InlineData "query Q { booleanList(booleanListArg: true) }">]
+let ``Validation accepts variables and single values in lists where they can be used`` (query : string) =
+    Parser.parse query
+    |> Validation.Ast.validateDocument schema.Introspected
+    |> equals Success
+
+[<Theory>]
+[<InlineData "query Q @queryArgs(flag: true, id: 1.5) { booleanList }">]
+[<InlineData "query Q @queryArgs(flag: true, id: RED) { booleanList }">]
+[<InlineData "query Q @queryArgs(flag: true, id: [{ part: true }]) { booleanList }">]
+let ``Validation accepts any literal of a custom scalar in a directive of an operation`` (query : string) =
+    // Validation by the introspection does not know which literals a custom scalar takes, only its server does, so it lets any of
+    // them through
+    Parser.parse query
+    |> Validation.Ast.validateDocument schema.Introspected
+    |> equals Success
+
+[<Fact>]
+let ``Validation does not require an input field that is not null but has a default value`` () =
+    // The introspection of another server publishes such a field as non-null, while the one of this server publishes it as nullable
+    let introspected = schema.Introspected
+    let types =
+        introspected.Types
+        |> Array.map (fun itype ->
+            match itype.Name with
+            | "ComplexInput" ->
+                let inputFields =
+                    itype.InputFields
+                    |> ValueOption.map (
+                        Array.map (fun field ->
+                            match field.Name with
+                            | "name" ->
+                                { field with
+                                    Type = Introspection.IntrospectionTypeRef.NonNull field.Type
+                                    DefaultValue = ValueSome "\"Fido\""
+                                }
+                            | _ -> field
+                        )
+                    )
+                { itype with InputFields = inputFields }
+            | _ -> itype
+        )
+
+    Parser.parse "{ findDog(complex: {}) { name } }"
+    |> Validation.Ast.validateDocument { introspected with Types = types }
+    |> equals Success
+
+[<Fact>]
+let ``Validation does not let a variable with a default of null be used where null is not allowed`` () =
+    Parser.parse "query Q($a: Boolean = null) { arguments { nonNullBooleanArgField(nonNullBooleanArg: $a) } }"
+    |> Validation.Ast.validateDocument schema.Introspected
+    |> equals (
+        ValidationError [
+            (GQLProblemDetails.CreateValidationFor [ "Q"; "arguments"; "nonNullBooleanArgField" ])
+                "A variable '$a' can not be used in its reference. The type of the variable definition is not compatible with the type of its reference."
+        ]
+    )
 
 [<Fact>]
 let ``Validation should grant that directives are in valid locations`` () =

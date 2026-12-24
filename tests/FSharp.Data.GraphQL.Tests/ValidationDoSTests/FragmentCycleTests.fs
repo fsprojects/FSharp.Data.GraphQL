@@ -77,22 +77,29 @@ let ``Subscription root field rule collects a fragment spread twice only once`` 
     actual |> equals Success
 
 [<Fact>]
-let ``Subscription root field rule does not overflow the stack on a ring of deeply nested fragments`` () =
+let ``Rules that follow fragment spreads do not overflow the stack on a ring of deeply nested fragments`` () =
     // The ring is as large as can be without the cycle errors alone exceeding the error limit, which would end validation
     // before the rules that follow the spreads, and about as deeply nested as the selection limit then allows: the fragments
     // count once as definitions and once more for the operation that follows their cycle
     let size = DocumentLimitsDefaults.MaxValidationErrors - 1
     let nesting = 97
-    let errors =
+    let cyclicReferenceMessages = [| for i in 0 .. size - 1 -> cyclicReferenceMessage $"F%i{i}" |]
+    let validateRing operation typeName =
         runIsolated (fun () ->
-            fragmentRing "subscription S { ...F0 }" AstValidationTests.Subscription.Name size nesting
+            fragmentRing operation typeName size nesting
             |> Parser.parse
             |> validateDocument AstValidationTests.schema.Introspected
             |> errorMessages
         )
-    // The rule follows the spreads of the operation even when the cycle makes it invalid
-    errors
-    |> equals [| for i in 0 .. size - 1 -> cyclicReferenceMessage $"F%i{i}" |]
+    // The subscription root field rule follows the spreads of the operation even when the cycle makes it invalid
+    validateRing "subscription S { ...F0 }" AstValidationTests.Subscription.Name
+    |> equals cyclicReferenceMessages
+    // The unused variable rule searches the fragments the operation spreads
+    validateRing "query Q($unused: Int) { ...F0 }" AstValidationTests.Query.Name
+    |> equals [|
+        yield! cyclicReferenceMessages
+        "A variable '$unused' is not used in operation 'Q'. Every variable must be used."
+    |]
 
 [<Fact>]
 let ``Variable usage rule does not overflow the stack on a ring of deeply nested fragments`` () =
@@ -154,13 +161,13 @@ let ``Validation of a cyclic fragment bomb completes quickly`` () =
     |> Seq.length
     |> equals count
 
-/// <summary>
-/// The operation, followed by the fragments F0 to F11 on the query type, each of which spreads all the others with
-/// <c>@defer</c>. Following the spreads per path visits every ordering of the fragments, which is 11! paths.
-/// </summary>
-let private fragmentsSpreadingEachOther (operation : string) =
+[<Fact>]
+let ``Validation of fragments that all spread each other completes quickly`` () =
+    // Following the spreads per path visits every ordering of the fragments: 11! paths
     let names = [| for i in 0..11 -> $"F%i{i}" |]
-    // A fragment spreads all the others, which takes about 18 characters for each, and 40 more for its own definition
+    let operation = "query Q($unused: Int) { ...F0 }"
+    // The operation, and a fragment that spreads all the others, which takes about 18 characters for each, and 40 more for its
+    // own definition
     let document = StringBuilder (operation.Length + names.Length * (names.Length * 18 + 40))
     document.AppendLine operation |> ignore
     for name in names do
@@ -171,17 +178,8 @@ let private fragmentsSpreadingEachOther (operation : string) =
             |> String.concat " "
         document.AppendLine $"fragment %s{name} on Query {{ a %s{spreads} }}"
         |> ignore
-    document.ToString ()
-
-[<Fact>]
-let ``Validation of fragments that all spread each other completes quickly`` () =
-    let errors = runIsolated (fun () -> validate (fragmentsSpreadingEachOther "{ ...F0 }") |> errorMessages)
+    let errors = runIsolated (fun () -> validate (document.ToString ()) |> errorMessages)
     errors |> contains (cyclicReferenceMessage "F11") |> ignore
-
-[<Fact>]
-let ``Validation looks for an unused variable once in each of the fragments that all spread each other`` () =
-    let document = fragmentsSpreadingEachOther "query Q($unused: Int) { ...F0 }"
-    let errors = runIsolated (fun () -> validate document |> errorMessages)
     errors
     |> contains "A variable '$unused' is not used in operation 'Q'. Every variable must be used."
     |> ignore

@@ -1354,16 +1354,50 @@ module Ast =
             InlinableFragments = inlinableFragments
         }
 
+    /// <summary>
+    /// Reports each name that is given more than once, in the order of their first occurrence, along with the number of its
+    /// occurrences.
+    /// </summary>
+    /// <param name="atMost">The number of the names, or a number that it does not exceed.</param>
+    /// <param name="names">The names, each as often as it is given.</param>
+    /// <param name="report">The error of a name that is given more than once.</param>
+    let private collectRepeatedNames
+        (atMost : int)
+        (names : string seq)
+        (report : string -> int -> ValidationResult<GQLProblemDetails>)
+        =
+        // Most fields have one argument or none, which can not repeat, so nothing is built for them
+        if atMost < 2 then
+            Success
+        else
+            // Counted in one pass: counting every name against all of them is quadratic in their number
+            let counts = Dictionary<string, int> (atMost, StringComparer.Ordinal)
+            let firstOccurrences = ResizeArray<string> (atMost)
+            for name in names do
+                match counts.TryGetValue name with
+                | true, count -> counts[name] <- count + 1
+                | false, _ ->
+                    counts.Add (name, 1)
+                    firstOccurrences.Add name
+            firstOccurrences
+            |> ValidationResult.collect (fun name ->
+                match counts[name] with
+                | 1 -> Success
+                | count -> report name count
+            )
+
+    /// Reports, in the order of their first definition, the operation names defined more than once.
     let internal validateOperationNameUniqueness (ctx : ValidationContext) =
-        let names = ctx.Document.Definitions |> Seq.vchoose _.Name
-        names
-        |> Seq.map (fun name -> name, names |> Seq.filter (fun x -> x = name) |> Seq.length)
-        |> Seq.distinctBy fst
-        |> ValidationResult.collect (fun (name, count) ->
-            if count <= 1 then
-                Success
-            else
-                AstError.AsResult $"Operation '%s{name}' has %i{count} definitions. Each operation name must be unique.")
+        let definitions = ctx.Document.Definitions
+        let names = seq {
+            for definition in definitions do
+                match definition with
+                | OperationDefinition { Name = ValueSome name } -> name
+                | _ -> ()
+        }
+        collectRepeatedNames definitions.Length names (fun name count ->
+            AstError.AsResult $"Operation '%s{name}' has %i{count} definitions. Each operation name must be unique."
+        )
 
     let internal validateLoneAnonymousOperation (ctx : ValidationContext) =
         let operations = ctx.OperationDefinitions |> List.map _.Definition
@@ -2122,6 +2156,8 @@ module Ast =
         // The lists, objects and items that were visited, and the lists and objects that passed once too many of them were
         let visited = ref 0
         let passed = lazy (HashSet<CoercedValue> (coercedValueComparer))
+        // The lists and objects of literals that their type reads by itself, which were searched for variables
+        let searched = lazy (HashSet<CoercedValue> (coercedValueComparer))
 
         /// Checks one value against the type of its place, going into the items of lists and the fields of input objects
         let rec check (tref : IntrospectionTypeRef) (argName : string) (value : InputValue) =
@@ -2164,11 +2200,13 @@ module Ast =
             | _ when tref.Kind = TypeKind.LIST -> check tref.OfType.Value argName value
             | _ ->
                 match schemaInfo.TryGetAcceptedLiterals tref with
+                // The type reads the literal by itself, but the variables that it holds are still references, whose defaults
+                // are checked
                 | ValueSome acceptedLiterals when
                     acceptedLiterals.HasFlag value.LiteralKind
                     && isInRangeOfScalar tref value
                     ->
-                    Success
+                    checkReferences tref argName value
                 | ValueSome _ -> canNotCoerceError path argName
                 | ValueNone ->
                     match value with
@@ -2183,6 +2221,18 @@ module Ast =
                         if isValueOfType then Success else canNotCoerceError path argName
                     | ObjectValue props when tref.Kind = TypeKind.INPUT_OBJECT -> checkInputObject tref argName props
                     | _ -> canNotCoerceError path argName
+
+        /// Passes on the variables in a literal that its type reads by itself, such as an object literal of a custom scalar.
+        /// Each list and object is searched once for each argument or input field, however many times it is held
+        and checkReferences (tref : IntrospectionTypeRef) (argName : string) (value : InputValue) =
+            match value with
+            | VariableName varName -> checkVariable argName varName
+            | ListValue items when searched.Value.Add { Held = heldBy value; Type = tref; ArgumentName = argName } ->
+                items |> ValidationResult.collect (checkReferences tref argName)
+            | ObjectValue fields when searched.Value.Add { Held = heldBy value; Type = tref; ArgumentName = argName } ->
+                fields
+                |> ValidationResult.collect (fun (KeyValue (_, field)) -> checkReferences tref argName field)
+            | _ -> Success
 
         /// Checks an object literal against its input object type: the required fields are there, there are no unknown ones,
         /// and each value can be coerced to the type of its field
@@ -2674,18 +2724,20 @@ module Ast =
         ctx.Document.Definitions
         |> ValidationResult.collect (function
             | OperationDefinition def ->
-                def.VariableDefinitions
-                |> List.countBy id
-                |> ValidationResult.collect (fun (var, count) ->
+                // Two variables of one name are duplicates whatever their types and default values are. Counting the whole
+                // definitions would also compare each with every other one of the same hash code, which is easy to forge
+                let names = def.VariableDefinitions |> Seq.map _.VariableName
+                collectRepeatedNames def.VariableDefinitions.Length names (fun variableName count ->
                     match def.Name with
-                    | _ when count < 2 -> Success
                     | ValueSome operationName ->
                         AstError.AsResult
-                            $"A variable '$%s{var.VariableName}' in operation '%s{operationName}' is declared %i{count} times. Variables must be unique in their operations."
+                            $"A variable '$%s{variableName}' in operation '%s{operationName}' is declared %i{count} times. Variables must be unique in their operations."
                     | ValueNone ->
                         AstError.AsResult
-                            $"A variable '$%s{var.VariableName}' is declared %i{count} times in the operation. Variables must be unique in their operations.")
-            | _ -> Success)
+                            $"A variable '$%s{variableName}' is declared %i{count} times in the operation. Variables must be unique in their operations."
+                )
+            | _ -> Success
+        )
 
     let internal validateVariablesAsInputTypes (ctx : ValidationContext) =
         ctx.Document.Definitions
@@ -2756,23 +2808,28 @@ module Ast =
     /// A variable that the request omits is not an error, so the coercion of the value takes it as no value. The coercion cannot
     /// tell such a variable from one that the operation does not declare, so this is the place to reject the latter.
     /// </remarks>
-    let rec private checkVariablesDefinedInValue
+    let private checkVariablesDefinedInValue
         (variableDefinitions : Set<string>)
         (reportUndefined : string -> ValidationResult<'Err>)
         (value : InputValue)
         =
-        match value with
-        | VariableName varName ->
+        let checkName (varName : string) =
             if variableDefinitions |> Set.contains varName then
                 Success
             else
                 reportUndefined varName
-        | ListValue items ->
-            items
-            |> ValidationResult.collect (checkVariablesDefinedInValue variableDefinitions reportUndefined)
-        | ObjectValue fields ->
-            fields.Values
-            |> ValidationResult.collect (checkVariablesDefinedInValue variableDefinitions reportUndefined)
+        // A document that is built in code can hold the same list or object many times over, so each of them is walked once
+        let rec walk (walked : HashSet<obj>) (value : InputValue) =
+            match value with
+            | VariableName varName -> checkName varName
+            | ListValue items when walked.Add (heldBy value) -> items |> ValidationResult.collect (walk walked)
+            | ObjectValue fields when walked.Add (heldBy value) -> fields.Values |> ValidationResult.collect (walk walked)
+            | _ -> Success
+        match value with
+        | VariableName varName -> checkName varName
+        // The set of the walked lists and objects is created for a value that holds them: most arguments do not
+        | ListValue _
+        | ObjectValue _ -> walk (HashSet<obj> (HashIdentity.Reference)) value
         | _ -> Success
 
     /// The variables that the values of the arguments of a field or of a directive refer to, at any depth
@@ -2964,90 +3021,451 @@ module Ast =
                 |> ValidationResult.collect (fun check -> check ())
             | _ -> Success)
 
-    let private argumentsContains (name : string) (args : Argument list) =
-        /// Whether one of the values is the variable or holds it, in lists and input objects at any depth
-        let rec go xs =
-            xs
-            |> List.exists (function
-                | VariableName varName -> varName = name
-                | ObjectValue obj -> go (Map.toList obj |> List.map snd)
-                | ListValue xs -> go xs
-                | _ -> false)
+    /// <summary>
+    /// Adds the names of the variables that the values of one document hold, walking a list or an object that is too big to be
+    /// walked along every path to it once for each set of names that it is added to.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A document that is built in code can hold the same list or object many times over, in one value and in the values of many
+    /// operations, so walking a value along every path to its lists and objects can take exponential time, and walking it for
+    /// every operation that has it takes the product of their numbers. The names of a list or an object that an earlier walk met
+    /// are therefore collected and remembered, by the list or the map that holds them, by reference.
+    /// </para>
+    /// <para>
+    /// A document that is parsed from text holds each of them once, so only its references are kept. A set of names for each of
+    /// them would take the names times the levels of the lists and objects that are nested into each other.
+    /// </para>
+    /// <para>
+    /// Almost no document has such a value, so the collections are created when the first one is found. The walks recurse as deep
+    /// as the values nest, which validation limits to <see cref="DocumentLimitsDefaults.MaxNestingDepth"/> levels.
+    /// </para>
+    /// </remarks>
+    [<Sealed>]
+    type private ValueVariables () =
+        let mutable met : HashSet<obj> voption = ValueNone
+        let mutable collected : Dictionary<obj, HashSet<string>> voption = ValueNone
 
-        go (args |> List.map _.Value)
+        let tryFind (value : InputValue) =
+            match collected with
+            | ValueSome sets ->
+                match sets.TryGetValue (heldBy value) with
+                | true, names -> ValueSome names
+                | false, _ -> ValueNone
+            | ValueNone -> ValueNone
 
-    let rec private variableIsUsedInFragmentSpread
-        (name : string)
-        (fragmentDefinitions : FragmentDefinition list)
-        (visitedFragments : HashSet<string>)
-        (spread : FragmentSpread)
-        =
-        (spread.Directives
-         |> List.exists (fun directive -> argumentsContains name directive.Arguments))
-        // As in CollectFields, a fragment is walked once: if the walk did not find the variable in it, another one does not
-        // either, and walking it on every path takes a time that grows factorially with fragments that spread each other
-        || (visitedFragments.Add spread.Name
-            && (match
-                    fragmentDefinitions
-                    |> List.vtryFind (fun x -> x.Name.IsSome && x.Name.Value = spread.Name)
-                with
-                | ValueSome frag ->
-                    let usedInSelection =
-                        frag.SelectionSet
-                        |> List.exists (variableIsUsedInSelection name fragmentDefinitions visitedFragments)
-                    usedInSelection
-                    || (frag.Directives
-                        |> List.exists (fun directive -> argumentsContains name directive.Arguments))
-                | ValueNone -> false))
+        /// Whether no earlier walk met the list or the object, which is met from now on
+        let isMetFirst (value : InputValue) =
+            let values =
+                match met with
+                | ValueSome values -> values
+                | ValueNone ->
+                    // Not sized: how many lists and objects the walks meet is known only by walking them
+                    let values = HashSet<obj> (HashIdentity.Reference)
+                    met <- ValueSome values
+                    values
+            values.Add (heldBy value)
 
-    and private variableIsUsedInSelection
-        (name : string)
-        (fragmentDefinitions : FragmentDefinition list)
-        (visitedFragments : HashSet<string>)
-        =
-        function
-        | Field field ->
-            if argumentsContains name field.Arguments then
-                true
+        /// Adds the names of the variables in the value, walking each list and object once. The names of one that an earlier walk
+        /// met are remembered, unless this walk collects the names to remember already, which walks everything itself
+        let rec add (remembering : bool) (walked : HashSet<obj>) (names : HashSet<string>) (value : InputValue) : unit =
+            match value with
+            | VariableName name -> names.Add name |> ignore
+            | ListValue _
+            | ObjectValue _ when walked.Add (heldBy value) ->
+                match tryFind value with
+                | ValueSome found -> names.UnionWith found
+                | ValueNone when not (remembering || isMetFirst value) -> names.UnionWith (remember value)
+                | ValueNone ->
+                    match value with
+                    | ListValue items -> List.iter (add remembering walked names) items
+                    | ObjectValue fields -> fields |> Map.iter (fun _ field -> add remembering walked names field)
+                    | _ -> ()
+            | _ -> ()
+
+        /// The names of the variables in the list or the object, remembered for the walks that meet it later
+        and remember (value : InputValue) : HashSet<string> =
+            // Not sized, neither is the set of the walked: the names, lists and objects of the value are known only by walking it
+            let names = HashSet<string> (StringComparer.Ordinal)
+            add true (HashSet<obj> (HashIdentity.Reference)) names value
+            let sets =
+                match collected with
+                | ValueSome sets -> sets
+                | ValueNone ->
+                    // Not sized: only the lists and objects that several walks meet are remembered
+                    let sets = Dictionary<obj, HashSet<string>> (HashIdentity.Reference)
+                    collected <- ValueSome sets
+                    sets
+            sets.Add (heldBy value, names)
+            names
+
+        /// Adds the names of the variables in the value, walking a list or an object along every path to it unless it was
+        /// collected, until the steps exceed WalkBudget, which leaves the rest alone. Returns the number of the steps
+        let rec walk (names : HashSet<string>) (steps : int) (value : InputValue) : int =
+            if steps > WalkBudget then
+                steps
             else
-                let usedInSelection =
-                    field.SelectionSet
-                    |> List.exists (variableIsUsedInSelection name fragmentDefinitions visitedFragments)
-                usedInSelection
-                || (field.Directives
-                    |> List.exists (fun directive -> argumentsContains name directive.Arguments))
-        | InlineFragment frag ->
-            let usedInSelection =
-                frag.SelectionSet
-                |> List.exists (variableIsUsedInSelection name fragmentDefinitions visitedFragments)
-            usedInSelection
-            || (frag.Directives
-                |> List.exists (fun directive -> argumentsContains name directive.Arguments))
-        | FragmentSpread spread -> variableIsUsedInFragmentSpread name fragmentDefinitions visitedFragments spread
+                match value with
+                | VariableName name ->
+                    names.Add name |> ignore
+                    steps + 1
+                | ListValue _
+                | ObjectValue _ ->
+                    match tryFind value with
+                    | ValueSome found ->
+                        names.UnionWith found
+                        steps + 1
+                    | ValueNone ->
+                        match value with
+                        | ListValue items -> List.fold (walk names) (steps + 1) items
+                        | ObjectValue fields -> Map.fold (fun steps _ field -> walk names steps field) (steps + 1) fields
+                        | _ -> steps + 1
+                | _ -> steps + 1
+
+        /// Adds the names of the variables in the value to the names
+        member _.AddTo (names : HashSet<string>, value : InputValue) =
+            if walk names 0 value > WalkBudget then
+                // The set of the walked is not sized: how many lists and objects the value holds is known only by the walk
+                add false (HashSet<obj> (HashIdentity.Reference)) names value
+
+    /// <summary>
+    /// The names of the variables a selection set uses itself, in the arguments and directives of its selections and in
+    /// the given directives, and the names of the fragments it spreads, whose variables are not followed.
+    /// </summary>
+    /// <remarks>
+    /// One pass, which does not depend on the number of variables: searching for each variable separately is quadratic in
+    /// the size of the document. It recurses as deep as the document nests, which validation limits to
+    /// <see cref="DocumentLimitsDefaults.MaxNestingDepth"/> levels, the lists and objects of arguments included, before any
+    /// rule runs.
+    /// <para>
+    /// <paramref name="expectedNames"/> sizes the set of the names: the number of the variables that the operation declares,
+    /// which bounds them in a valid document, or zero for a fragment, where nothing tells it before the walk.
+    /// </para>
+    /// </remarks>
+    let private getOwnVariableUsages
+        (values : ValueVariables)
+        (expectedNames : int)
+        (directives : Directive list)
+        (selectionSet : Selection list)
+        =
+        let used = HashSet.ordinalNames expectedNames
+        // Not sized: how many spreads the selections hold is known only by the walk
+        let spreads = ResizeArray<string> ()
+
+        let addArguments (arguments : Argument list) =
+            arguments |> List.iter (fun argument -> values.AddTo (used, argument.Value))
+
+        let addDirectives (directives : Directive list) =
+            directives |> List.iter (fun directive -> addArguments directive.Arguments)
+
+        let rec addSelection (selection : Selection) =
+            addDirectives selection.Directives
+            match selection with
+            | Field field ->
+                addArguments field.Arguments
+                field.SelectionSet |> List.iter addSelection
+            | InlineFragment fragment -> fragment.SelectionSet |> List.iter addSelection
+            | FragmentSpread spread -> spreads.Add spread.Name
+        addDirectives directives
+        selectionSet |> List.iter addSelection
+        struct (used, spreads)
+
+    /// Removes the names the set of used names holds from the set of names, enumerating the smaller of the two sets
+    let private removeUsed (names : HashSet<string>) (used : HashSet<string>) =
+        if used.Count < names.Count then
+            names.ExceptWith used
+        else
+            names.RemoveWhere (Predicate<string> used.Contains) |> ignore
+
+    /// <summary>
+    /// The variables that each of the fragments uses itself, for the fragments that the spreads name and for the fragments
+    /// that those spread, each of them once even when it is part of a cycle.
+    /// </summary>
+    /// <remarks>
+    /// The last spread is followed first. This does not recurse, and a fragment is looked at only when the next one is asked
+    /// for, so a caller that stops early pays for the fragments that it reached only.
+    /// </remarks>
+    let private followFragments
+        (summary : string -> struct (HashSet<string> * ResizeArray<string>) voption)
+        (spreads : ResizeArray<string>)
+        =
+        seq {
+            let followed = HashSet.ordinalNames spreads.Count
+            let pending = Stack<string> (spreads)
+            while pending.Count > 0 do
+                let name = pending.Pop ()
+                if followed.Add name then
+                    match summary name with
+                    | ValueSome (struct (used, fragmentSpreads)) ->
+                        for spread in fragmentSpreads do
+                            pending.Push spread
+                        yield used
+                    | ValueNone -> ()
+        }
+
+    /// Whether the lists have the same names in the same order
+    let private areSameSpreadList (list : ResizeArray<string>) (otherList : ResizeArray<string>) =
+        let mutable index = 0
+        let mutable same = list.Count = otherList.Count
+        while same && index < list.Count do
+            same <- String.Equals (list[index], otherList[index], StringComparison.Ordinal)
+            index <- index + 1
+        same
+
+    /// Compares the exact lists of the fragments that operations spread themselves, by the names in their order
+    let private spreadListComparer =
+        HashIdentity.FromFunctions<ResizeArray<string>>
+            // The netstandard2.0 build has no System.HashCode, so the hash is made of the hashes of the names
+            (fun list ->
+                let mutable hash = list.Count
+                for name in list do
+                    hash <- hash * 31 + StringComparer.Ordinal.GetHashCode name
+                hash
+            )
+            areSameSpreadList
+
+    /// What is known about one list of fragments that operations spread
+    type private SpreadListUsage = {
+        /// How many times an operation asked for the variables of the fragments of the list
+        mutable Requests : int
+        /// The steps that walking the fragments of the list has taken for the operations
+        mutable WalkSteps : int64
+        /// The steps of a walk that collecting the variables of all the fragments of the list is worth, once it is known
+        mutable CollectSteps : int64 voption
+        /// The variables that all the fragments of the list use, once walking the list has cost enough to collect them
+        mutable Variables : HashSet<string> voption
+        /// The number of the variables that all the fragments of the list use once they were collected, and before that the
+        /// number of those of the biggest fragment, which it is at least
+        mutable Size : int
+    }
+
+    /// How many different lists of spread fragments are known. The operations that spread any list beyond them walk its fragments.
+    [<Literal>]
+    let internal MaxRememberedLists = 256
+
+    /// <summary>
+    /// How many steps of a walk the collecting of one name is worth when the two are compared.
+    /// </summary>
+    /// <remarks>
+    /// A walk looks up the few names of an operation in the sets of the fragments, while collecting hashes every name of every
+    /// fragment, mostly one that is not in the cache of the processor, and adds it to a set that grows. That takes several
+    /// times as long for a step, so a list is collected only once its walks have cost this many times the steps of collecting.
+    /// Lists that operations spread only a few times, and operations with few variables to find, then take no longer than
+    /// without remembering anything.
+    /// </remarks>
+    [<Literal>]
+    let internal CollectedNameSteps = 4L
+
+    /// <summary>
+    /// Finds the variables that the fragments spread by operations use, and remembers them for the lists of fragments that
+    /// several operations spread.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Each fragment is followed once, even when it is part of a cycle, without recursion, and only while a variable is
+    /// left to find. The variables a fragment uses itself are found once per document: walking the values of a fragment
+    /// for every operation that spreads it is multiplicative in the number of operations and the size of the fragment.
+    /// </para>
+    /// <para>
+    /// A walk still takes the smaller of the variables left to find and those of the fragment for each fragment, so
+    /// operations that spread the same many fragments take the product of their number and that of the fragments. The
+    /// variables that all the fragments of an exact list use together are therefore remembered, by the names of the spreads
+    /// in their order, once the walks of the list have cost <see cref="CollectedNameSteps"/> times as much as collecting
+    /// them. Collecting is paid for by those walks, so the time that the list takes is at most doubled, and each later
+    /// operation with the list takes the size of its own variables only.
+    /// </para>
+    /// <para>
+    /// What is remembered is bounded whatever the operations spread: no more than <see cref="MaxRememberedLists"/> lists are
+    /// known, and the variables of all the remembered lists together are no more than those that the fragments use themselves.
+    /// A list that does not fit is collected again only once the fragments that the walks have reached use enough more variables
+    /// for it to fit.
+    /// </para>
+    /// </remarks>
+    type internal FragmentVariableUsages
+        /// <param name="summarize">
+        /// The variables that the fragment of the name uses itself with the names of the fragments that it spreads, or nothing
+        /// when the document does not define the fragment.
+        /// </param>
+        (summarize : string -> struct (HashSet<string> * ResizeArray<string>) voption) =
+        // Not sized: these dictionaries hold only the fragments that the operations reach and the lists of their spreads
+        let summaries = Dictionary<string, struct (HashSet<string> * ResizeArray<string>)> (StringComparer.Ordinal)
+        let lists = Dictionary<ResizeArray<string>, SpreadListUsage> (spreadListComparer)
+        let mutable summarizedNames = 0
+        let mutable rememberedNames = 0
+        let mutable steps = 0L
+
+        let summary (name : string) =
+            match summaries.TryGetValue name with
+            | true, found -> ValueSome found
+            | false, _ ->
+                match summarize name with
+                | ValueSome (struct (used, _) as found) ->
+                    summaries.Add (name, found)
+                    summarizedNames <- summarizedNames + used.Count
+                    ValueSome found
+                | ValueNone -> ValueNone
+
+        /// Removes the variables that the fragments use as the walk reaches them, and returns the steps that it took
+        let walk (unused : HashSet<string>) (spreads : ResizeArray<string>) =
+            let mutable walked = 0L
+            let mutable slots = unused.Count
+            use fragments = (followFragments summary spreads).GetEnumerator ()
+            while unused.Count > 0 && fragments.MoveNext () do
+                let used = fragments.Current
+                walked <- walked + int64 (min unused.Count used.Count) + 1L
+                // The names that the fragments remove leave their slots in the set as well, so it is compacted again
+                if unused.Count < slots / 2 then
+                    unused.TrimExcess ()
+                    slots <- unused.Count
+                removeUsed unused used
+            steps <- steps + walked
+            walked
+
+        /// The steps that collecting the variables of the fragments of the list takes, and the number of the variables of the
+        /// biggest of them
+        let measureCollecting (spreads : ResizeArray<string>) =
+            let mutable cost = 0L
+            let mutable largest = 0
+            for used in followFragments summary spreads do
+                cost <- cost + int64 used.Count + 1L
+                largest <- max largest used.Count
+            struct (cost, largest)
+
+        // The variables of the biggest of the fragments are among those of all of them, so as many are expected at the least
+        let collect (expectedNames : int) (spreads : ResizeArray<string>) =
+            let variables = HashSet.ordinalNames expectedNames
+            for used in followFragments summary spreads do
+                steps <- steps + int64 used.Count + 1L
+                variables.UnionWith used
+            variables
+
+        let removeRemembered (unused : HashSet<string>) (variables : HashSet<string>) =
+            steps <- steps + int64 (min unused.Count variables.Count)
+            removeUsed unused variables
+
+        /// The variables of all the fragments of the list, when walking the list has cost enough to collect them
+        let tryRemember (usage : SpreadListUsage) (spreads : ResizeArray<string>) =
+            // The list is collected for its second operation at the earliest: there is nothing to save when it is spread once
+            if usage.Requests < 2 then
+                ValueNone
+            else
+                let cost =
+                    match usage.CollectSteps with
+                    | ValueSome cost -> cost
+                    | ValueNone ->
+                        let struct (collectingSteps, largest) = measureCollecting spreads
+                        let cost = CollectedNameSteps * collectingSteps
+                        usage.CollectSteps <- ValueSome cost
+                        usage.Size <- largest
+                        cost
+                if usage.WalkSteps < cost || rememberedNames + usage.Size > summarizedNames then
+                    ValueNone
+                else
+                    let variables = collect usage.Size spreads
+                    usage.Size <- variables.Count
+                    if rememberedNames + variables.Count > summarizedNames then
+                        ValueNone
+                    else
+                        rememberedNames <- rememberedNames + variables.Count
+                        ValueSome variables
+
+        /// The number of lists of spread fragments that are known
+        member _.KnownLists = lists.Count
+
+        /// The number of variables that are remembered, counted for each list that has them
+        member _.RememberedNames = rememberedNames
+
+        /// The number of set operations that the walks, the collecting and the removal of the remembered variables have taken
+        member _.Steps = steps
+
+        /// <summary>
+        /// Removes the variables that any of the fragments spread by an operation uses, directly or through the fragments that
+        /// those spread, from the variables of the operation that are not used yet.
+        /// </summary>
+        /// <remarks>
+        /// Enumerating a set takes its empty slots as well, so the set of the variables should not hold many of them.
+        /// </remarks>
+        member _.RemoveUsed (unused : HashSet<string>, spreads : ResizeArray<string>) =
+            let usage =
+                match lists.TryGetValue spreads with
+                | true, usage -> ValueSome usage
+                | false, _ when lists.Count < MaxRememberedLists ->
+                    let usage = { Requests = 0; WalkSteps = 0L; CollectSteps = ValueNone; Variables = ValueNone; Size = 0 }
+                    lists.Add (spreads, usage)
+                    ValueSome usage
+                | false, _ -> ValueNone
+            match usage with
+            | ValueNone -> walk unused spreads |> ignore
+            | ValueSome usage ->
+                match usage.Variables with
+                | ValueSome variables -> removeRemembered unused variables
+                | ValueNone ->
+                    usage.Requests <- usage.Requests + 1
+                    match tryRemember usage spreads with
+                    | ValueSome variables ->
+                        usage.Variables <- ValueSome variables
+                        removeRemembered unused variables
+                    | ValueNone -> usage.WalkSteps <- usage.WalkSteps + walk unused spreads
+
+    /// <summary>
+    /// The defined variables that an operation does not use in its directives and its selection set, following its
+    /// fragment spreads.
+    /// </summary>
+    /// <remarks>
+    /// The fragments are asked about only when the operation does not use all of its variables itself.
+    /// </remarks>
+    let private getUnusedVariables
+        (values : ValueVariables)
+        (usages : FragmentVariableUsages)
+        (directives : Directive list)
+        (selectionSet : Selection list)
+        (variableDefinitions : VariableDefinition list)
+        =
+        let unused = HashSet.ordinalNames variableDefinitions.Length
+        for definition in variableDefinitions do
+            unused.Add definition.VariableName |> ignore
+        let declared = unused.Count
+        let struct (used, spreads) = getOwnVariableUsages values declared directives selectionSet
+        removeUsed unused used
+        if unused.Count > 0 && spreads.Count > 0 then
+            // A name that is removed leaves its slot in the set, and enumerating the set passes the empty slots as well: those
+            // of all the variables that the operation uses itself, for every fragment. The set is therefore compacted once most
+            // of its slots are empty, which takes less time in total than removing the names did
+            if unused.Count < declared / 2 then
+                unused.TrimExcess ()
+            usages.RemoveUsed (unused, spreads)
+        unused
 
     let internal validateAllVariablesUsed (ctx : ValidationContext) =
-        let fragmentDefinitions = getFragmentDefinitions ctx.Document
+        let fragments =
+            getFragmentDefinitions ctx.Document
+            |> getFragmentsByName
+        let values = ValueVariables ()
+        let usages =
+            FragmentVariableUsages (fun name ->
+                match fragments.TryGetValue name with
+                | true, fragment -> ValueSome (getOwnVariableUsages values 0 fragment.Directives fragment.SelectionSet)
+                | false, _ -> ValueNone
+            )
         ctx.Document.Definitions
         |> ValidationResult.collect (function
             | OperationDefinition def ->
-                def.VariableDefinitions
-                |> ValidationResult.collect (fun varDef ->
-                    // The set of the visited fragments is not sized: a walk usually finds the variable before it enters many
-                    let isUsed =
-                        def.SelectionSet
-                        |> List.exists (
-                            variableIsUsedInSelection
-                                varDef.VariableName
-                                fragmentDefinitions
-                                (HashSet<string> (StringComparer.Ordinal))
-                        )
-                    match def.Name, isUsed with
-                    | _, true -> Success
-                    | ValueSome operationName, _ ->
-                        AstError.AsResult
-                            $"A variable '$%s{varDef.VariableName}' is not used in operation '%s{operationName}'. Every variable must be used."
-                    | ValueNone, _ ->
-                        AstError.AsResult $"A variable '$%s{varDef.VariableName}' is not used in operation. Every variable must be used.")
+                match def.VariableDefinitions with
+                // There is nothing to report, so the selections are not walked
+                | [] -> Success
+                | variableDefinitions ->
+                    let unusedVariables = getUnusedVariables values usages def.Directives def.SelectionSet variableDefinitions
+                    variableDefinitions
+                    |> ValidationResult.collect (fun varDef ->
+                        let isUsed = not (unusedVariables.Contains varDef.VariableName)
+                        match def.Name, isUsed with
+                        | _, true -> Success
+                        | ValueSome operationName, _ ->
+                            AstError.AsResult
+                                $"A variable '$%s{varDef.VariableName}' is not used in operation '%s{operationName}'. Every variable must be used."
+                        | ValueNone, _ ->
+                            AstError.AsResult $"A variable '$%s{varDef.VariableName}' is not used in operation. Every variable must be used."
+                    )
             | _ -> Success)
 
     let rec private areTypesCompatible (variableTypeRef : IntrospectionTypeRef) (locationTypeRef : IntrospectionTypeRef) =
@@ -3136,34 +3554,57 @@ module Ast =
         (path : FieldPath)
         (args : Argument list)
         =
-        /// Checks the variable that stands at a place, or looks for variables in the list or object literal that stands there
-        let rec check (locationTypeRef : IntrospectionTypeRef) (hasLocationDefaultValue : bool) (value : InputValue) =
+        /// Checks the variable that stands at a place, or looks for variables in the list or object literal that stands there.
+        /// A document that is built in code can hold the same list or object many times over, so each of them is checked once
+        /// for each type and name that it stands at. The set of those is built for the first of them: most arguments have none
+        let rec check
+            (checkedValues : HashSet<CoercedValue> voption)
+            (name : string)
+            (locationTypeRef : IntrospectionTypeRef)
+            (hasLocationDefaultValue : bool)
+            (value : InputValue)
+            =
             match value with
             | VariableName varName ->
                 checkVariableUsageAllowed varNamesAndTypeRefs path locationTypeRef hasLocationDefaultValue varName
             | ListValue _
-            | ObjectValue _ -> checkHeld locationTypeRef value
+            | ObjectValue _ ->
+                let checkedValues =
+                    match checkedValues with
+                    | ValueSome checkedValues -> checkedValues
+                    | ValueNone -> HashSet<CoercedValue> (coercedValueComparer)
+                if checkedValues.Add { Held = heldBy value; Type = locationTypeRef; ArgumentName = name } then
+                    checkHeld checkedValues name locationTypeRef value
+                else
+                    Success
             | _ -> Success
 
         /// Checks what a list or an object literal holds against the types of the items of the list or of the fields of the
         /// input object. A literal at a place of another type is left to the rule of input values
-        and checkHeld (locationTypeRef : IntrospectionTypeRef) (value : InputValue) =
+        and checkHeld
+            (checkedValues : HashSet<CoercedValue>)
+            (name : string)
+            (locationTypeRef : IntrospectionTypeRef)
+            (value : InputValue)
+            =
             match locationTypeRef.Kind, value with
-            | TypeKind.NON_NULL, _ when locationTypeRef.OfType.IsSome -> checkHeld locationTypeRef.OfType.Value value
+            | TypeKind.NON_NULL, _ when locationTypeRef.OfType.IsSome ->
+                checkHeld checkedValues name locationTypeRef.OfType.Value value
             | TypeKind.LIST, ListValue items when locationTypeRef.OfType.IsSome ->
                 items
-                |> ValidationResult.collect (check locationTypeRef.OfType.Value false)
+                |> ValidationResult.collect (check (ValueSome checkedValues) name locationTypeRef.OfType.Value false)
             // A single object stands for a list of one item
-            | TypeKind.LIST, _ when locationTypeRef.OfType.IsSome -> check locationTypeRef.OfType.Value false value
+            | TypeKind.LIST, _ when locationTypeRef.OfType.IsSome ->
+                check (ValueSome checkedValues) name locationTypeRef.OfType.Value false value
             | TypeKind.INPUT_OBJECT, ObjectValue fields ->
                 let inputFields =
                     schemaInfo.TryGetTypeByRef locationTypeRef
                     |> ValueOption.bind _.InputFields
                     |> ValueOption.defaultValue [||]
                 fields
-                |> ValidationResult.collect (fun (KeyValue (name, field)) ->
-                    match inputFields |> Array.vtryFind (fun x -> x.Name = name) with
-                    | ValueSome input -> check input.Type input.DefaultValue.IsSome field
+                |> ValidationResult.collect (fun (KeyValue (fieldName, field)) ->
+                    match inputFields |> Array.vtryFind (fun x -> x.Name = fieldName) with
+                    | ValueSome input -> check (ValueSome checkedValues) fieldName input.Type input.DefaultValue.IsSome field
                     | ValueNone -> Success
                 )
             | _ -> Success
@@ -3171,7 +3612,7 @@ module Ast =
         args
         |> ValidationResult.collect (fun arg ->
             match inputs |> Array.vtryFind (fun x -> x.Name = arg.Name) with
-            | ValueSome input -> check input.Type input.DefaultValue.IsSome arg.Value
+            | ValueSome input -> check ValueNone arg.Name input.Type input.DefaultValue.IsSome arg.Value
             | ValueNone -> Success
         )
 

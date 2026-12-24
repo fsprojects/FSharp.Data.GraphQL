@@ -5,6 +5,7 @@ module internal FSharp.Data.GraphQL.Tests.ValidationDoSTests.Common
 open System
 
 open FSharp.Data.GraphQL
+open FSharp.Data.GraphQL.Ast
 open FSharp.Data.GraphQL.Types
 open FSharp.Data.GraphQL.Validation
 open FSharp.Data.GraphQL.Validation.Ast
@@ -57,6 +58,10 @@ let schemaInfo = SchemaInfo.FromIntrospectionSchema introspectionSchema
 let getContext = Parser.parse >> getValidationContext schemaInfo
 
 let validate = Parser.parse >> validateDocument introspectionSchema
+
+/// A list that holds the list below it twice, so it has as many paths to its innermost list as two to the number of levels
+let sharedLists (levels : int) (innermost : InputValue) =
+    Seq.fold (fun (value : InputValue) _ -> ListValue [ value; value ]) innermost (seq { 1..levels })
 
 /// Generous enough for slow CI machines, yet far below the minutes or hours that an exponential validation takes
 let timeout = TimeSpan.FromSeconds 10.0
