@@ -343,6 +343,7 @@
 * Fixed the object list middleware failing with a `NullReferenceException` for a `filter` variable that is `null` or that the request omits: it gives no filter, as a `null` written in the query does
 * Fixed `Apply` called without `variables` for an argument that refers to a variable not telling what is missing: it throws an `ArgumentException` that says that the variables of the request are required
 * Fixed `Apply` throwing a `NullReferenceException` for a list field whose resolver returns the query itself, so that the .NET type of the field is `IQueryable<T>`: a resolver no longer has to turn the result of `Apply` into a list
+* Fixed the built-in LINQ applicators, such as the one of `take`, failing for a `null` argument, written in the query or sent by a variable, or for a variable that the request omits: they leave the query as it is, while an applicator passed to `Apply` gets the `null`
 * Removed the internal `Observable.withCompletionMarker`
 * **Breaking Change** Validation now checks `__schema`, `__type` and everything selected below them as it checks other fields, and rejects the two outside the query type. An unknown field there, such as in `{ __schema { nope } }`, used to pass validation and fail in query planning, which terminates the process in a debug build of the library, and an unknown argument there was ignored
 * Fixed validation comparing a variable in an argument of a directive of a field with the argument of the field instead of that of the directive, which rejected valid documents and accepted a variable of a wrong type
