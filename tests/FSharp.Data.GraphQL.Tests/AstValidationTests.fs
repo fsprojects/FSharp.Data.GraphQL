@@ -1933,6 +1933,285 @@ let ``Validation should grant that the variables of a directive of an inline fra
     )
 
 [<Fact>]
+let ``Validation should grant that all variables referenced in a fragment are defined variables of the operation that spreads it`` () =
+    let notDefined (variable : string) (argument : string) (field : string) =
+        GQLProblemDetails.CreateValidation
+            $"A variable '$%s{variable}' is referenced in argument '%s{argument}' of field with alias or name '%s{field}', but that variable is not defined in the operation."
+
+    let validate query =
+        getContext query
+        |> Validation.Ast.validateVariablesUsesDefined
+
+    // The arguments of the fields of the fragment are looked through as those of the operation, below the field that spreads it as well
+    validate
+        """query {
+  dog {
+    ...isHousetrainedFragment
+  }
+}
+
+fragment isHousetrainedFragment on Dog {
+  isHousetrained(atOtherHomes: $atOtherHomes)
+}"""
+    |> equals (ValidationError [ notDefined "atOtherHomes" "atOtherHomes" "isHousetrained" ])
+    // The values of the arguments are looked through to any depth
+    validate
+        """query {
+  ...rootFragment
+}
+
+fragment rootFragment on Root {
+  booleanList(booleanListArg: [true, $flag])
+  findDog(complex: { name: $name })
+}"""
+    |> equals (ValidationError [ notDefined "flag" "booleanListArg" "booleanList"; notDefined "name" "complex" "findDog" ])
+    // The fragments that a fragment spreads are looked into to any depth
+    validate
+        """query {
+  ...first
+}
+
+fragment first on Root {
+  ...second
+}
+
+fragment second on Root {
+  ...third
+}
+
+fragment third on Root {
+  findDog(complex: { name: $name })
+}"""
+    |> equals (ValidationError [ notDefined "name" "complex" "findDog" ])
+    validate
+        """query variablesAreDefined($atOtherHomes: Boolean, $flag: Boolean, $name: String) {
+  dog {
+    ...isHousetrainedFragment
+  }
+  ...rootFragment
+}
+
+fragment isHousetrainedFragment on Dog {
+  isHousetrained(atOtherHomes: $atOtherHomes)
+}
+
+fragment rootFragment on Root {
+  booleanList(booleanListArg: [true, $flag])
+  findDog(complex: { name: $name })
+}"""
+    |> equals Success
+
+[<Fact>]
+let ``Validation should grant that all variables referenced in the directives of fragments are defined variables`` () =
+    let notDefined (directive : string) (owner : string) =
+        $"A variable 'flag' is referenced in an argument 'if' of directive '%s{directive}' of %s{owner}, but that variable is not defined in the operation."
+
+    let validate query =
+        getContext query
+        |> Validation.Ast.validateVariablesUsesDefined
+
+    // The directives of a field of the fragment have the path of the field in the operation that spreads the fragment
+    validate
+        """query {
+  dog {
+    ...F
+  }
+}
+
+fragment F on Dog {
+  name @include(if: $flag)
+}"""
+    |> equals (
+        ValidationError [
+            GQLProblemDetails.CreateValidationFor [ box "dog"; box "name" ] (notDefined "include" "field with alias or name 'name'")
+        ]
+    )
+    // The directives of the spread have the path of the place that spreads the fragment
+    validate
+        """query {
+  dog {
+    ...F @skip(if: $flag)
+  }
+}
+
+fragment F on Dog {
+  name
+}"""
+    |> equals (ValidationError [ GQLProblemDetails.CreateValidationFor [ box "dog" ] (notDefined "skip" "fragment spread 'F'") ])
+    // A spread that the operation starts with has no field before it, and no name of an anonymous operation either
+    validate
+        """query {
+  ...F @include(if: $flag)
+}
+
+fragment F on Root {
+  dog {
+    name
+  }
+}"""
+    |> equals (ValidationError [ GQLProblemDetails.CreateValidationFor [] (notDefined "include" "fragment spread 'F'") ])
+    // The directives of the definition of the fragment are those of every spread, so they are told with the path of the spread
+    validate
+        """query Named {
+  ...F
+}
+
+fragment F on Root @include(if: $flag) {
+  dog {
+    name
+  }
+}"""
+    |> equals (ValidationError [ GQLProblemDetails.CreateValidationFor [ box "Named" ] (notDefined "include" "fragment 'F'") ])
+    validate
+        """query Named($flag: Boolean) {
+  dog {
+    ...F @skip(if: $flag)
+  }
+  ...G
+}
+
+fragment F on Dog {
+  name @include(if: $flag)
+}
+
+fragment G on Root @include(if: $flag) {
+  dog {
+    name
+  }
+}"""
+    |> equals Success
+
+[<Fact>]
+let ``Validation should grant that all variables referenced in a fragment are defined by every operation that spreads it`` () =
+    // The operations are checked one by one, and the one that does not define the variable is the one that the error is about
+    getContext
+        """query Defines($flag: Boolean) {
+  ...F
+}
+
+query Misses {
+  ...F
+}
+
+fragment F on Root {
+  dog @include(if: $flag) {
+    name
+  }
+}"""
+    |> Validation.Ast.validateVariablesUsesDefined
+    |> equals (
+        ValidationError [
+            GQLProblemDetails.CreateValidationFor
+                [ box "Misses"; box "dog" ]
+                "A variable 'flag' is referenced in an argument 'if' of directive 'include' of field with alias or name 'dog', but that variable is not defined in the operation."
+        ]
+    )
+
+[<Fact>]
+let ``Validation should look into a fragment once for each operation that spreads it`` () =
+    let notDefined (variable : string) (argument : string) (field : string) =
+        GQLProblemDetails.CreateValidation
+            $"A variable '$%s{variable}' is referenced in argument '%s{argument}' of field with alias or name '%s{field}', but that variable is not defined in the operation."
+
+    let validate query =
+        getContext query
+        |> Validation.Ast.validateVariablesUsesDefined
+
+    // The variable is the same wherever the fragment is spread, so the error is told once, not for each of the spreads
+    validate
+        """query {
+  first: dog {
+    ...isHousetrainedFragment
+  }
+  second: dog {
+    ...isHousetrainedFragment
+  }
+}
+
+fragment isHousetrainedFragment on Dog {
+  isHousetrained(atOtherHomes: $atOtherHomes)
+}"""
+    |> equals (ValidationError [ notDefined "atOtherHomes" "atOtherHomes" "isHousetrained" ])
+    // Fragments that spread one another in a cycle are reported by the rule of the cycles, and this rule ends with them
+    validate
+        """query {
+  ...first
+}
+
+fragment first on Root {
+  ...second
+  findDog(complex: { name: $name })
+}
+
+fragment second on Root {
+  ...first
+}"""
+    |> equals (ValidationError [ notDefined "name" "complex" "findDog" ])
+    validate
+        """query {
+  ...itself
+}
+
+fragment itself on Root {
+  ...itself
+  findDog(complex: { name: $name })
+}"""
+    |> equals (ValidationError [ notDefined "name" "complex" "findDog" ])
+
+[<Fact>]
+let ``Validation should report the variable that is not defined together with the cycle of the fragments that use it`` () =
+    let query =
+        """query {
+  ...first
+}
+
+fragment first on Root {
+  ...second
+  findDog(complex: { name: $name })
+}
+
+fragment second on Root {
+  ...first
+}"""
+    let notDefined =
+        "A variable '$name' is referenced in argument 'complex' of field with alias or name 'findDog', but that variable is not defined in the operation."
+    match Parser.parse query |> Validation.Ast.validateDocument schema.Introspected with
+    | Success -> fail "Expected the validation errors of the cycle and of the variable, but the document was accepted"
+    | ValidationError errors ->
+        errors
+        |> contains (GQLProblemDetails.CreateValidation "Fragment 'first' is making a cyclic reference.")
+        |> contains (GQLProblemDetails.CreateValidation "Fragment 'second' is making a cyclic reference.")
+        // Once, though the cycle leads back to the fragment that uses the variable
+        |> Seq.where (fun error -> error.Message = notDefined)
+        |> single
+        |> ignore
+
+[<Fact>]
+let ``Validation should not look for variables in the fragments that no operation spreads`` () =
+    let validate query =
+        getContext query
+        |> Validation.Ast.validateVariablesUsesDefined
+
+    // The variables of a fragment are defined by the operations that spread it, and where there is none, there is nothing to define them
+    validate
+        """query {
+  dog {
+    name
+  }
+}
+
+fragment unused on Dog {
+  isHousetrained(atOtherHomes: $atOtherHomes)
+}"""
+    |> equals Success
+    // A fragment that the document does not have is reported by the rule of the spreads
+    validate
+        """query {
+  ...missing @include(if: true)
+}"""
+    |> equals Success
+
+[<Fact>]
 let ``Validation should grant that all defined variables are used in the operation they were defined`` () =
     let query1 =
         """query variableUnused($atOtherHomes: Boolean) {
