@@ -113,7 +113,7 @@ let ensureUndeclaredVariable (variable : string) (argument : string) (field : st
             error.Message
         match error.Path with
         | Skip -> fail "Expected the path of the field"
-        | Include path -> equals (box field) (List.last path)
+        | Include path -> Assert.Equal<obj> (field, List.last path)
         match error.Extensions with
         | Skip -> fail "Expected extensions to be present"
         | Include extensions -> equals Validation (unbox extensions[CustomErrorFields.Kind])

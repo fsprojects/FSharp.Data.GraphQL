@@ -1724,7 +1724,7 @@ module Ast =
     /// that name it, and the fragments that spread one another in a cycle end there.
     /// </remarks>
     let rec private checkVariablesDefinedInSelection
-        (fragments : Dictionary<string, FragmentDefinition>)
+        (fragments : IReadOnlyDictionary<string, FragmentDefinition>)
         (spreadFragments : HashSet<string>)
         (variableDefinitions : Set<string>)
         (path : FieldPath)

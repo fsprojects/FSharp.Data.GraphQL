@@ -1867,7 +1867,7 @@ let ``Validation should grant that all referenced variables are defined variable
     |> equals (
         ValidationError [
             GQLProblemDetails.CreateValidationFor
-                [ box "variableIsNotDefined"; box "dog"; box "isHousetrained" ]
+                [ "variableIsNotDefined"; "dog"; "isHousetrained" ]
                 "A variable '$atOtherHomes' is referenced in argument 'atOtherHomes' of field with alias or name 'isHousetrained', but that variable is not defined in the operation."
         ]
     )
@@ -1894,7 +1894,7 @@ let ``Validation should grant that the variables inside lists and input objects 
     |> equals (
         ValidationError [
             GQLProblemDetails.CreateValidationFor
-                [ box fieldName ]
+                [ fieldName ]
                 $"A variable '$missing' is referenced in argument '%s{argumentName}' of field with alias or name '%s{fieldName}', but that variable is not defined in the operation."
         ]
     )
@@ -1956,7 +1956,7 @@ let ``Validation should grant that all variables referenced in a fragment are de
 fragment isHousetrainedFragment on Dog {
   isHousetrained(atOtherHomes: $atOtherHomes)
 }"""
-    |> equals (ValidationError [ notDefined [ box "dog"; box "isHousetrained" ] "atOtherHomes" "atOtherHomes" "isHousetrained" ])
+    |> equals (ValidationError [ notDefined [ "dog"; "isHousetrained" ] "atOtherHomes" "atOtherHomes" "isHousetrained" ])
     // The values of the arguments are looked through to any depth
     validate
         """query {
@@ -1969,8 +1969,8 @@ fragment rootFragment on Root {
 }"""
     |> equals (
         ValidationError [
-            notDefined [ box "booleanList" ] "flag" "booleanListArg" "booleanList"
-            notDefined [ box "findDog" ] "name" "complex" "findDog"
+            notDefined [ "booleanList" ] "flag" "booleanListArg" "booleanList"
+            notDefined [ "findDog" ] "name" "complex" "findDog"
         ]
     )
     // The fragments that a fragment spreads are looked into to any depth
@@ -1990,7 +1990,7 @@ fragment second on Root {
 fragment third on Root {
   findDog(complex: { name: $name })
 }"""
-    |> equals (ValidationError [ notDefined [ box "findDog" ] "name" "complex" "findDog" ])
+    |> equals (ValidationError [ notDefined [ "findDog" ] "name" "complex" "findDog" ])
     validate
         """query variablesAreDefined($atOtherHomes: Boolean, $flag: Boolean, $name: String) {
   dog {
@@ -2031,7 +2031,7 @@ fragment F on Dog {
 }"""
     |> equals (
         ValidationError [
-            GQLProblemDetails.CreateValidationFor [ box "dog"; box "name" ] (notDefined "include" "field with alias or name 'name'")
+            GQLProblemDetails.CreateValidationFor [ "dog"; "name" ] (notDefined "include" "field with alias or name 'name'")
         ]
     )
     // The directives of the spread have the path of the place that spreads the fragment
@@ -2045,7 +2045,7 @@ fragment F on Dog {
 fragment F on Dog {
   name
 }"""
-    |> equals (ValidationError [ GQLProblemDetails.CreateValidationFor [ box "dog" ] (notDefined "skip" "fragment spread 'F'") ])
+    |> equals (ValidationError [ GQLProblemDetails.CreateValidationFor [ "dog" ] (notDefined "skip" "fragment spread 'F'") ])
     // A spread that the operation starts with has no field before it, and no name of an anonymous operation either
     validate
         """query {
@@ -2069,7 +2069,7 @@ fragment F on Root @include(if: $flag) {
     name
   }
 }"""
-    |> equals (ValidationError [ GQLProblemDetails.CreateValidationFor [ box "Named" ] (notDefined "include" "fragment 'F'") ])
+    |> equals (ValidationError [ GQLProblemDetails.CreateValidationFor [ "Named" ] (notDefined "include" "fragment 'F'") ])
     validate
         """query Named($flag: Boolean) {
   dog {
@@ -2110,7 +2110,7 @@ fragment F on Root {
     |> equals (
         ValidationError [
             GQLProblemDetails.CreateValidationFor
-                [ box "Misses"; box "dog" ]
+                [ "Misses"; "dog" ]
                 "A variable 'flag' is referenced in an argument 'if' of directive 'include' of field with alias or name 'dog', but that variable is not defined in the operation."
         ]
     )
@@ -2140,7 +2140,7 @@ let ``Validation should look into a fragment once for each operation that spread
 fragment isHousetrainedFragment on Dog {
   isHousetrained(atOtherHomes: $atOtherHomes)
 }"""
-    |> equals (ValidationError [ notDefined [ box "first"; box "isHousetrained" ] "atOtherHomes" "atOtherHomes" "isHousetrained" ])
+    |> equals (ValidationError [ notDefined [ "first"; "isHousetrained" ] "atOtherHomes" "atOtherHomes" "isHousetrained" ])
     // Fragments that spread one another in a cycle are reported by the rule of the cycles, and this rule ends with them
     validate
         """query {
@@ -2155,7 +2155,7 @@ fragment first on Root {
 fragment second on Root {
   ...first
 }"""
-    |> equals (ValidationError [ notDefined [ box "findDog" ] "name" "complex" "findDog" ])
+    |> equals (ValidationError [ notDefined [ "findDog" ] "name" "complex" "findDog" ])
     validate
         """query {
   ...itself
@@ -2165,7 +2165,7 @@ fragment itself on Root {
   ...itself
   findDog(complex: { name: $name })
 }"""
-    |> equals (ValidationError [ notDefined [ box "findDog" ] "name" "complex" "findDog" ])
+    |> equals (ValidationError [ notDefined [ "findDog" ] "name" "complex" "findDog" ])
 
 [<Fact>]
 let ``Validation should report the variable that is not defined together with the cycle of the fragments that use it`` () =
