@@ -295,6 +295,12 @@ let runOnThread (stackSize : int) (timeout : TimeSpan) (f : unit -> 'T) : 'T =
         fail $"The call did not complete within %O{timeout}."
     completion.Task.Result
 
+/// <summary>
+/// Runs the function on a thread with a 1 MiB stack, the smallest default thread stack among the supported platforms,
+/// and fails the test when the function does not complete within the timeout.
+/// </summary>
+let runOnSmallStack (timeout : TimeSpan) (f : unit -> 'T) : 'T = runOnThread (1024 * 1024) timeout f
+
 open FSharp.Control
 
 /// Returns the value after the scaled delay

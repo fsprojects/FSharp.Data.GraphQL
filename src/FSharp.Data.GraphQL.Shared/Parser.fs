@@ -5,6 +5,7 @@
 module FSharp.Data.GraphQL.Parser
 
 open System
+open System.Globalization
 open FParsec
 open FSharp.Data.GraphQL.Ast
 open FsToolkit.ErrorHandling
@@ -12,16 +13,20 @@ open FsToolkit.ErrorHandling
 [<AutoOpen>]
 module internal Internal =
 
+    // 2.1.3 LineTerminator
+    //   New Line (U+000A)
+    //   Carriage Return (U+000D)New Line (U+000A) | (U+000D)New Line (U+000A)
+    // This grammar also ends comments and strings at the Unicode line (U+2028) and paragraph (U+2029) separators.
+    // tryFindNestingViolation must split comments and strings exactly as the grammar does, so both use this set.
+    let lineTerminatorChars = [| '\u000A'; '\u000D'; '\u2028'; '\u2029' |]
+
     // 2.1.7 Ignored tokens
     let ignored =
         // 2.1.2 WhiteSpace
         //    Horizontal Tab (U+0009) | Space (U+0020)
         let whiteSpace = skipAnyOf [| '\u0009'; '\u000B'; '\u000C'; '\u0020'; '\u00A0' |]
 
-        // 2.1.3 LineTerminator
-        //   New Line (U+000A)
-        //   Carriage Return (U+000D)New Line (U+000A) | (U+000D)New Line (U+000A)
-        let lineTerminators = skipAnyOf [| '\u000A'; '\u000D'; '\u2028'; '\u2029' |]
+        let lineTerminators = skipAnyOf lineTerminatorChars
 
         // 2.1.4 CommentChar
         //  SourceCharacter but not LineTerminator
@@ -34,7 +39,7 @@ module internal Internal =
         <?> "Ignored"
 
     // ignore zero or more whitespaces
-    let whitespaces = many ignored |>> ignore
+    let whitespaces = skipMany ignored
 
 
     // lexical token are indivisible terminal symbols
@@ -49,7 +54,6 @@ module internal Internal =
         function
         | Some lst -> lst
         | None -> []
-    let charsToString = Array.ofList >> String
 
     // parse one items between two char punctuators
     let betweenChars left right p =
@@ -103,7 +107,7 @@ module internal Internal =
                     |> char)
             pchar '\\' >>. (escaped <|> unicode)
 
-        let normalCharacter = noneOf [| '\u000A'; '\u000D'; '\u2028'; '\u2029'; '"' |]
+        let normalCharacter = noneOf [| yield! lineTerminatorChars; '"' |]
         let quote = pchar '"'
 
         between quote quote (manyChars (escapedCharacter <|> normalCharacter))
@@ -117,50 +121,44 @@ module internal Internal =
     // Integer Part
     //   (NegativeSign opt) 0
     //   (NegativeSign opt) NonZeroDigit (Digit list opt)
+    // The parsers of the parts of a number skip them, and the text of the number is taken from the document once as a whole
     let integerPart =
-        let negativeSign = pchar '-'
         let nonZeroDigit = anyOf [| '1'; '2'; '3'; '4'; '5'; '6'; '7'; '8'; '9' |]
-        let zero = pchar '0'
-        let zeroInteger = opt negativeSign >>. zero >>% "0"
-        let nonZeroInteger =
-            opt negativeSign .>>. (many1Chars2 nonZeroDigit digit)
-            |>> function
-                | (Some _, v) -> "-" + v
-                | (None, v) -> v
-        (attempt zeroInteger) <|> nonZeroInteger
+        optional (skipChar '-')
+        >>. (skipChar '0' <|> (nonZeroDigit >>. skipMany digit))
 
 
     // 2.9.1 IntValue
     //   IntegerPart
-    let integerValue = integerPart |>> int64
+    let integerValue =
+        // A conversion that throws would escape tryParse as an unhandled exception
+        skipped integerPart
+        >>= fun text ->
+            match Int64.TryParse (text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture) with
+            | true, value -> preturn value
+            | false, _ -> fail $"The integer %s{text} is out of the range of 64-bit integers."
 
 
     // 2.9.2 FloatValue
+    //    IntegerPart FractionalPart ExponentPart
     //    IntegerPart FractionalPart
     //    IntegerPart ExponentPart
-    //    IntegerPart FractionalPart ExponentPart
     let floatValue =
         let exponentPart =
-            let sign = pchar '+' <|> pchar '-'
-            let exponentIndicator = pchar 'e' <|> pchar 'E'
+            let sign = skipChar '+' <|> skipChar '-'
+            let exponentIndicator = skipChar 'e' <|> skipChar 'E'
+            exponentIndicator >>. optional sign >>. skipMany1 digit
 
-            pipe3 exponentIndicator (opt sign) (many1 digit) (fun exp sign digits ->
-                charsToString (
-                    match sign with
-                    | Some sign -> exp :: sign :: digits
-                    | None -> exp :: digits
-                ))
+        let fractionPart = skipChar '.' >>. skipMany1 digit
 
-        let fractionPart =
-            pchar '.' .>>. (many1 digit)
-            |>> (fun (dot, digits) -> charsToString (dot :: digits))
-
-        choice [
-            integerPart .>>. (exponentPart <|> fractionPart)
-            |>> fun (p1, p2) -> p1 + p2
-            pipe3 integerPart fractionPart exponentPart (fun integer fraction exponent -> integer + fraction + exponent)
-        ]
-        |>> float
+        // Only the text of an integer may be given back to the next parser.
+        // A float out of the range must fail here, otherwise its integer part is parsed and the error hides the reason.
+        attempt (skipped (integerPart >>. ((fractionPart >>. optional exponentPart) <|> exponentPart)))
+        >>= fun text ->
+            // .NET Framework refuses a float out of the range, the later versions of .NET return infinity for it
+            match Double.TryParse (text, NumberStyles.Float, CultureInfo.InvariantCulture) with
+            | true, value when not (Double.IsInfinity value) -> preturn value
+            | _ -> fail $"The float %s{text} is out of the range of 64-bit floating-point numbers."
 
     // 2.9.5 Null Value
     let nullValue = stoken "null" >>% NullValue
@@ -191,7 +189,7 @@ module internal Internal =
     inputValueRef.Value <-
         choice [
             variable |>> VariableName <?> "Variable"
-            (attempt floatValue) |>> FloatValue <?> "Float"
+            floatValue |>> FloatValue <?> "Float"
             integerValue |>> IntValue <?> "Integer"
             stringValue |>> StringValue <?> "String"
             (attempt booleanValue) |>> BooleanValue <?> "Boolean"
@@ -231,10 +229,12 @@ module internal Internal =
     let inputType, inputTypeRef = createParserForwardedToRef ()
     let namedType = name |>> NamedType <?> "NamedType"
     let listType = betweenChars '[' ']' inputType |>> ListType <?> "ListType"
-    let nonNullType =
-        (listType <|> namedType) .>> pchar '!' |>> NonNullType
-        <?> "NonNullType"
-    inputTypeRef.Value <- choice [ attempt nonNullType; namedType; listType ]
+    // Parses the type once and then looks for '!': trying a non-null type first and backtracking to a nullable one
+    // parsed every nested list type twice, which took exponential time in the nesting depth
+    inputTypeRef.Value <-
+        pipe2 (listType <|> namedType) ((skipChar '!' >>% true) <|>% false) (fun inputType isNonNull ->
+            if isNonNull then NonNullType inputType else inputType
+        )
 
 
     // 2.4 Selection Sets
@@ -369,14 +369,98 @@ module internal Internal =
         |>> (fun definitions -> { Document.Definitions = definitions })
 
 
-/// Parses a GraphQL Document. Throws exception on invalid formats.
-let parse query =
-    match run documents query with
-    | Success (result, _, _) -> result
-    | Failure (errorMsg, _, _) -> raise (System.FormatException (errorMsg))
+/// <summary>
+/// The line and column of the first brace, bracket or parenthesis nested deeper than <paramref name="maxDepth"/>,
+/// skipping comments and strings.
+/// </summary>
+/// <remarks>
+/// <para>
+/// The parser recurses once per nesting level, so a deeply nested document overflows the stack, which terminates the process.
+/// This linear scan rejects such a document before it is parsed.
+/// </para>
+/// <para>
+/// It must split comments and strings exactly as the grammar does: a bracket the scan takes for comment or string text,
+/// but the grammar parses, escapes the limit. Comments and strings therefore end at the same line terminators as in the
+/// grammar, and there are no block strings, which the grammar does not support either.
+/// </para>
+/// <para>
+/// Lines and columns are 1-based and columns count UTF-16 code units. As in FParsec error positions,
+/// <c>\r\n</c>, <c>\r</c> and <c>\n</c> each start a new line.
+/// </para>
+/// </remarks>
+let internal tryFindNestingViolation (maxDepth : int) (query : string) : struct (int * int) voption =
+    let length = query.Length
+    let isLineTerminator (c : char) = Array.contains c lineTerminatorChars
+    let mutable depth = 0
+    let mutable line = 1
+    let mutable lineStart = 0
+    let mutable index = 0
+    let mutable violation = ValueNone
+    while violation.IsNone && index < length do
+        match query[index] with
+        | '#' ->
+            // A comment runs to the line terminator, which the next iteration handles
+            while index < length && not (isLineTerminator query[index]) do
+                index <- index + 1
+        | '"' ->
+            index <- index + 1
+            let mutable closed = false
+            while not closed && index < length do
+                match query[index] with
+                // A line terminator after a backslash is left to the next iteration, which counts the line
+                | '\\' when index + 1 < length && isLineTerminator query[index + 1] -> index <- index + 1
+                | '\\' -> index <- index + 2
+                | '"' ->
+                    index <- index + 1
+                    closed <- true
+                // A string cannot contain a line terminator, which the next iteration handles
+                | c when isLineTerminator c -> closed <- true
+                | _ -> index <- index + 1
+        | '{'
+        | '['
+        | '(' ->
+            depth <- depth + 1
+            if depth > maxDepth then
+                violation <- ValueSome (struct (line, index - lineStart + 1))
+            index <- index + 1
+        | '}'
+        | ']'
+        | ')' ->
+            if depth > 0 then
+                depth <- depth - 1
+            index <- index + 1
+        | '\r' ->
+            if index + 1 < length && query[index + 1] = '\n' then
+                index <- index + 1
+            index <- index + 1
+            line <- line + 1
+            lineStart <- index
+        | '\n' ->
+            index <- index + 1
+            line <- line + 1
+            lineStart <- index
+        | _ -> index <- index + 1
+    violation
 
-/// Parses a GraphQL Document. Throws exception on invalid formats.
+/// Formats the nesting violation the way FParsec formats a syntax error
+let private nestingErrorMessage (struct (line : int, column : int)) =
+    $"Error in Ln: %i{line} Col: %i{column}\nThe document is nested deeper than %i{DocumentLimitsDefaults.MaxNestingDepth} braces, brackets and parentheses."
+
+/// <summary>Parses a GraphQL Document. Throws exception on invalid formats.</summary>
+/// <exception cref="T:System.FormatException">The document is not valid GraphQL or is nested too deeply.</exception>
+let parse query =
+    match tryFindNestingViolation DocumentLimitsDefaults.MaxNestingDepth query with
+    | ValueSome position -> raise (FormatException (nestingErrorMessage position))
+    | ValueNone ->
+        match run documents query with
+        | Success (result, _, _) -> result
+        | Failure (errorMsg, _, _) -> raise (FormatException (errorMsg))
+
+/// Parses a GraphQL Document, returning the error message when the document is not valid GraphQL or is nested too deeply.
 let tryParse query =
-    match run documents query with
-    | Success (result, _, _) -> Result.Ok result
-    | Failure (errorMsg, _, _) -> Result.Error errorMsg
+    match tryFindNestingViolation DocumentLimitsDefaults.MaxNestingDepth query with
+    | ValueSome position -> Result.Error (nestingErrorMessage position)
+    | ValueNone ->
+        match run documents query with
+        | Success (result, _, _) -> Result.Ok result
+        | Failure (errorMsg, _, _) -> Result.Error errorMsg

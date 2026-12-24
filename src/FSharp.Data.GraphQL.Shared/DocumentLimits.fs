@@ -1,12 +1,16 @@
-/// Default limits on the work that an untrusted document can cause while it is validated.
+/// Default limits on the work that an untrusted document can cause while it is parsed and validated.
 [<RequireQualifiedAccess>]
 module FSharp.Data.GraphQL.DocumentLimitsDefaults
 
 /// <summary>
-/// The maximum nesting depth of a document once its fragment spreads are inlined.
+/// The maximum nesting depth of a document.
 /// <para>
-/// Every selection set of a field, every inline fragment, every fragment spread, and every list and object of an
-/// argument adds one level. The default value and the type of a variable are nested no deeper either.
+/// The parser counts nested braces, brackets and parentheses outside of strings and comments, before it parses the document.
+/// </para>
+/// <para>
+/// Validation counts nesting once fragment spreads are inlined: every selection set of a field, every inline fragment, every
+/// fragment spread, and every list and object of an argument adds one level. The default value and the type of a variable
+/// are nested no deeper either.
 /// </para>
 /// </summary>
 [<Literal>]
