@@ -1021,6 +1021,10 @@ and ExecutionPlan = {
     Variables : VarDef list
     /// A dictionary of metadata associated with custom operations on the planning of this plan.
     Metadata : Metadata
+    /// The number of fields that planning the operation was allowed to put into selection sets. Executing the operation may
+    /// put fields into them again, when it merges the deferred fragments that the variables of a request disable, and is
+    /// allowed as many.
+    MaxPlannedFields : int
 } with
 
     member x.Item

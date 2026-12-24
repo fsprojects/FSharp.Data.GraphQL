@@ -285,6 +285,24 @@ let ``Planning must include a field selected more than once when any of its sele
     includedForEachSkip (single (fieldsUnder sharedField)) |> equals [| true; true; true; false |]
 
 [<Theory>]
+[<InlineData "{ people { firstName @skip(if: true) firstName } }">]
+[<InlineData "{ people { firstName firstName @skip(if: true) } }">]
+[<InlineData "{ people { firstName @include(if: false) firstName } }">]
+let ``Planning must include a leaf field that one of its selections includes`` (query : string) =
+    let firstName = single (fieldsUnder (planRootField peopleExecutor query))
+    isIncluded ImmutableDictionary.Empty firstName |> equals true
+
+[<Theory>]
+// A streamed selection after a plain one is left out, so it does not bring the skipped one back
+[<InlineData("{ people @skip(if: true) { firstName } ... { people @stream { lastName } } }", false)>]
+// The same goes for a plain selection after a streamed one
+[<InlineData("{ people @skip(if: true) @stream { firstName } ... { people { lastName } } }", false)>]
+// A plain selection after a plain one is merged, so it includes the field
+[<InlineData("{ people @skip(if: true) { firstName } ... { people @stream { lastName } } ... { people { lastName } } }", true)>]
+let ``Planning must include a field only for the selections whose plans it holds`` (query : string, expected : bool) =
+    isIncluded ImmutableDictionary.Empty (planRootField peopleExecutor query) |> equals expected
+
+[<Theory>]
 [<InlineData true>]
 [<InlineData false>]
 let ``Planning must include a field selected very many times under conditions without overflowing the stack`` (skipFirst : bool) =
@@ -357,6 +375,9 @@ let ``Planning must keep the first selection of a deferred, live or streamed fie
     // The fields that are not wrapped are merged still
     describeFriends "{ people { friends { firstName } } people { friends { lastName } } }"
     |> equals "plain [firstName, lastName]"
+    // also the ones on both sides of a wrapped one, which is left out
+    describeFriends "{ people { friends { firstName } } people { friends @stream { lastName } } people { friends { age } } }"
+    |> equals "plain [firstName, age]"
 
 [<Fact>]
 let ``Planning must keep the first selection of a streamed field of an abstract type selected more than once``() =
@@ -737,10 +758,13 @@ let ``Planning must return ResolveAbstraction even when all fragments are non-ma
 [<Fact>]
 let ``Executor rejects fields that planning cannot merge instead of throwing`` () =
     // Validation does not look into the selection set of a field that is selected once, so these reach planning. A field
-    // with a selection set and one without cannot be merged, whether they are selected side by side or through a fragment
+    // with a selection set and one without cannot be merged, in either order, whether they are selected side by side or
+    // through a fragment
     let queries = [|
         "{ people { x: firstName x: friends { firstName } } }"
         "{ people { x: firstName ... on Person { x: friends { firstName } } } }"
+        "{ people { x: friends { firstName } x: firstName } }"
+        "{ people { x: friends { firstName } ... on Person { x: firstName } } }"
     |]
     let message =
         "Field name or alias 'x' is used for fields that cannot be merged, such as a field with a selection set and one without. Use different aliases for them."

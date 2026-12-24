@@ -195,6 +195,35 @@ let ``Validation of duplicate arguments selected by many fragment spreads stays 
     Assert.InRange (allocated, 0L, allocationBudget)
 
 [<Fact>]
+let ``Argument uniqueness rule counts the arguments of a failing field once however many spreads select it`` () =
+    // The field has ten thousand arguments, one of them twice. Counting them again for each of the spreads takes gigabytes
+    let arguments = String.Join (", ", Seq.init 10_000 (fun i -> $"x%i{i}: 1"))
+    let spreadCount = 2_000
+    let spreads = String.Join (" ", Seq.replicate spreadCount "...F")
+    let context = getContext $"{{ %s{spreads} }} fragment F on Query {{ a(%s{arguments}, x0: 1) }}"
+    let struct (result, allocated) = runIsolated (fun () -> allocatedBy (fun () -> validateArgumentUniqueness context))
+    result
+    |> errorMessages
+    |> equals (
+        Array.replicate (spreadCount + 1) "There are 2 arguments with name 'x0' defined in alias or field 'a'. Field arguments must be unique."
+    )
+    Assert.InRange (allocated, 0L, allocationBudget)
+
+[<Fact>]
+let ``Errors of fields nested in each other count against one error limit`` () =
+    // Every level is wrong. If each of them could report as many errors as the limit for the levels under it, the errors
+    // would be as many as the levels
+    let depth = 50
+    let opening = String.replicate depth "field(no: 1) { "
+    let closing = String.replicate depth " }"
+    let context = getContext $"{{ %s{opening}a%s{closing} }}"
+    use _ = ErrorLimit.within 5
+    validateArgumentNames context
+    |> errorMessages
+    |> Array.length
+    |> equals 6
+
+[<Fact>]
 let ``Validation reporting fifty thousand errors completes quickly`` () =
     let document = Parser.parse (unknownFieldsQuery 50_000)
     let errors =
@@ -227,6 +256,26 @@ let ``Validation of a field with too many errors does not validate its many chil
     |> equals ErrorLimit.AbortedMessage
 
 [<Fact>]
+let ``Collectors called by a collector share what is left of the error limit`` () =
+    use _ = ErrorLimit.within 3
+    let called = ref 0
+    let result =
+        [| 2; 10; 10 |]
+        |> ValidationResult.collect (fun count ->
+            seq { 1..count }
+            |> ValidationResult.collect (fun i ->
+                called.Value <- called.Value + 1
+                AstError.AsResult $"error %i{i}"
+            )
+        )
+    result
+    |> errorMessages
+    |> equals [| "error 1"; "error 2"; "error 1"; "error 2" |]
+    // The first collector of the items leaves one error up to the limit, so the second one stops at the one beyond it
+    called.Value |> equals 4
+    ErrorLimit.current () |> equals 3
+
+[<Fact>]
 let ``Validation stops once the errors of a field and of its children together are more than the limit`` () =
     // The field has as many unknown arguments as are reported, and one field under it has one more. Ten thousand more fields
     // under it have only known arguments, which takes about half a minute to check for errors that are not reported anyway
@@ -249,6 +298,18 @@ let ``Validation stops once the errors of a field and of its children together a
 let ``Executor keeps the constructor without a limit of the errors`` () =
     // Code that was compiled before the limit was added calls it
     let parameters = [| typeof<ISchema<obj>>; typeof<IExecutorMiddleware seq>; typeof<IValidationResultCache voption> |]
+    typeof<Executor<obj>>.GetConstructor parameters
+    |> Assert.NotNull
+
+[<Fact>]
+let ``Executor keeps the constructor without a limit of the planned fields`` () =
+    // Code that was compiled before the limit was added calls it
+    let parameters = [|
+        typeof<ISchema<obj>>
+        typeof<IExecutorMiddleware seq>
+        typeof<IValidationResultCache voption>
+        typeof<int voption>
+    |]
     typeof<Executor<obj>>.GetConstructor parameters
     |> Assert.NotNull
 

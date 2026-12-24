@@ -226,6 +226,20 @@ let ``Integers out of the 64-bit range are rejected by the parser`` () =
     |> ignore
 
 [<Fact>]
+let ``Input objects with two fields of the same name are syntax errors`` () =
+    // Only the last one of the fields would be left of the object, so validation would never see the variable
+    let message =
+        Parser.tryParse "query ($q: String, $v: Item = { name: $q, name: \"x\" }) { f(a: $v) }"
+        |> wantError
+    Assert.Contains ("There can be only one input field named 'name'.", message, StringComparison.Ordinal)
+
+[<Fact>]
+let ``Input objects may use the name of a field again at another level`` () =
+    Parser.tryParse "{ f(a: { name: { name: 1 }, items: [{ name: 2 }, { name: 3 }] }) }"
+    |> wantDocument
+    |> ignore
+
+[<Fact>]
 let ``Integers at the ends of the 64-bit range parse`` () =
     let document = Parser.parse "{ f(a: 9223372036854775807, b: -9223372036854775808) }"
     let actual =

@@ -129,9 +129,15 @@
     <Compile Include="ValidationDoSTests\DocumentSizeTests.fs" />
     <Compile Include="ValidationDoSTests\ErrorLimitTests.fs" />
     <Compile Include="ValidationDoSTests\SharedFieldTests.fs" />
+    <Compile Include="ValidationDoSTests\FieldMergingTests.fs" />
     <Compile Include="ValidationDoSTests\InputValueTests.fs" />
     <Compile Include="ValidationDoSTests\OperationTests.fs" />
     <Compile Include="ParserLimitsTests.fs" />
+    <Compile Include="PlanningDoSTests\Common.fs" />
+    <Compile Include="PlanningDoSTests\PlanReuseTests.fs" />
+    <Compile Include="PlanningDoSTests\PlannedFieldLimitTests.fs" />
+    <Compile Include="PlanningDoSTests\DeferredExecutionTests.fs" />
+    <Compile Include="PlanningDoSTests\PlanMiddlewareTests.fs" />
     <Compile Include="AssemblyInfo.fs" />
   </ItemGroup>
 
