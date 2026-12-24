@@ -159,10 +159,13 @@ let rec private coerceObjectListFilterInput (variables : Variables) inputValue :
         | VariableName variableName ->
             match variables.TryGetValue variableName with
             | true, (:? ObjectListFilter as filter) -> ValueSome filter |> Ok
+            // The null of a nullable variable gives no filter
+            | true, null -> ValueNone |> Ok
             | true, value ->
                 System.Diagnostics.Debug.Fail "We expect the root value is parsed into ObjectListFilter"
                 value |> InputValue.OfObject |> parse
-            | false, _ -> Errors.Variables.getVariableNotFoundError variableName
+            // The request omits the variable, so it gives no filter, as a null does
+            | false, _ -> ValueNone |> Ok
         // TODO: Get union case
         | _ ->
             Error [

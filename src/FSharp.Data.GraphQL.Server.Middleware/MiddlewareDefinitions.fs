@@ -109,11 +109,18 @@ type internal ObjectListFilterMiddleware<'ObjectType, 'ListType> (reportToMetada
                     field.Ast.Arguments
                     |> Seq.map (fun x ->
                         match x.Name, x.Value with
-                        | "filter", (VariableName variableName) -> Ok (ValueSome (ctx.Variables[variableName] :?> ObjectListFilter))
+                        | "filter", (VariableName variableName) ->
+                            match ctx.Variables.TryGetValue variableName with
+                            // The variable is null, which gives no filter, as the null of a literal does
+                            | true, null -> Ok ValueNone
+                            | true, filter -> Ok (ValueSome (filter :?> ObjectListFilter))
+                            // The request omits the variable, so it gives no filter
+                            | false, _ -> Ok ValueNone
                         | "filter", inlineConstant ->
                             ObjectListFilterType.CoerceInput inputContext (InlineConstant inlineConstant) ctx.Variables
                             |> Result.map ValueOption.ofObj
-                        | _ -> Ok ValueNone)
+                        | _ -> Ok ValueNone
+                    )
                     |> Seq.toList
                 match filterResults |> splitSeqErrorsList with
                 | Error errs -> Error errs
