@@ -1089,9 +1089,17 @@ and ResolveFieldContext = {
     member this.AddError (errorMessage : string) =
         this.Context.AddError (this, { new IGQLError with member _.Message = errorMessage } )
 
+    /// <summary>
     /// Tries to find an argument by provided name.
+    /// </summary>
+    /// <remarks>
+    /// An argument that the query gives <see langword="null"/> has an entry among <see cref="ResolveFieldContext.Args"/>, which
+    /// holds the <see langword="null"/>, but there is no value to find: the result is <see langword="ValueNone"/> for it, as for an
+    /// argument that is not there. The entry tells them apart.
+    /// </remarks>
     member this.TryArg (name : string) : 't voption =
         match Map.tryFind name this.Args with
+        | Some null -> ValueNone
         | Some o -> ValueSome (o :?> 't) // TODO: Use Convert.ChangeType
         | None -> ValueNone
 

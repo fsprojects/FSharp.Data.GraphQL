@@ -13,6 +13,7 @@ open Xunit
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Parser
 open FSharp.Data.GraphQL.Types
+open FSharp.Data.GraphQL.Validation
 open ErrorHelpers
 
 /// Describes a collection as the name of its type and its items
@@ -53,6 +54,25 @@ let executeWith (executor : Executor<unit>) (query : string) (variables : string
     <| executor.AsyncExecute (parse query, getMockInputContext, variables = variables)
 
 let executeOn (schema : Schema<unit>) (query : string) (variables : string) = executeWith (Executor schema) query variables
+
+/// Runs requests without validating their documents, as with a validation cache of the server that lets any document through
+let executeUnvalidatedOn (schema : Schema<unit>) =
+    let acceptAll = { new IValidationResultCache with member _.GetOrAdd _ _ = Success }
+    executeWith (Executor (schema, Seq.empty, validationCache = ValueSome acceptAll))
+
+/// A scalar whose values are options of numbers themselves. Its numbers are written as texts, as the literal of a custom
+/// scalar is a text
+let defineNumberOption<'Value> (name : string) (wrap : int -> 'Value) : ScalarDefinition<'Value> =
+    let coerceInput (value : InputParameterValue) : Result<'Value, IGQLError list> =
+        match value with
+        | InputParameterValue.InlineConstant (Ast.StringValue text) -> Ok (wrap (int text))
+        | InputParameterValue.Variable element -> Ok (wrap (int (element.GetString ())))
+        | _ -> Error []
+    Define.Scalar (name, coerceInput, tryUnbox<'Value>)
+
+/// Its values are options themselves, such as a number that may be unknown, so the option of its nullable definition holds an
+/// option
+let maybeNumberType = defineNumberOption "MaybeNumber" Some
 
 /// Ensures that a request gives the data without errors
 let ensureData (expected : NameValueLookup) (result : GQLExecutionResult) =

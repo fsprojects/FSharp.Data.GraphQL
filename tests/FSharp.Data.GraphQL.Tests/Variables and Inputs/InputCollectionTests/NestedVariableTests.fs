@@ -1,6 +1,7 @@
-/// The variables that are items of a literal list or fields of a literal input object. A variable may be of another type than
-/// its place takes: the specification rejects such a document at validation, but a validation cache of the server can let any
-/// document through, so the coercion has to take or reject the value of the variable by itself
+/// The variables that are items of a literal list or fields of a literal input object. Validation rejects those that the operation
+/// does not declare. A variable may be of another type than its place takes: the specification rejects such a document at
+/// validation, but a validation cache of the server can let any document through, so the coercion has to take or reject the
+/// value of the variable by itself
 module FSharp.Data.GraphQL.Tests.InputCollectionTests.NestedVariableTests
 
 open System
@@ -9,7 +10,6 @@ open Xunit
 
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Types
-open FSharp.Data.GraphQL.Validation
 open ErrorHelpers
 
 type Numbers<'Collection> = { Items : 'Collection }
@@ -88,9 +88,7 @@ let private schema =
 let private execute (query : string) (variables : string) = executeOn schema query variables
 
 /// Runs the request without validating its document, for the documents that use a variable in a place of another type
-let private executeWithoutValidation =
-    let acceptAll = { new IValidationResultCache with member _.GetOrAdd _ _ = Success }
-    executeWith (Executor (schema, Seq.empty, validationCache = ValueSome acceptAll))
+let private executeWithoutValidation = executeUnvalidatedOn schema
 
 let private numbersFields = [| "list"; "array"; "converted" |]
 let private objectsFields = [| "objects"; "objectList"; "convertedObjects" |]
@@ -184,11 +182,22 @@ let ``Variable of a scalar that is a collection must be rejected by a list`` () 
     |> ensureRejected (Argument "values") [ 1 ] "A variable '$items' is not a list"
 
 [<Fact>]
-let ``Variable that is not declared must be rejected by a list`` () =
-    // The specification rejects the document at validation too, and the coercion does not rely on that
+let ``Variable that is not declared must be rejected as a mandatory field of a literal input object`` () =
+    // A variable that the request omits has no entry among the variables, as the one that is not declared has none, so only
+    // validation can tell them apart, and it looks for the variables inside a literal as well
     for field in numbersFields do
-        executeWithoutValidation $"{{ %s{field}(input: {{ items: $items }}) }}" "{}"
-        |> ensureRejected (Argument "input") [ "items" ] "A variable '$items' not found"
+        execute $"{{ %s{field}(input: {{ items: $items }}) }}" "{}"
+        |> ensureUndeclaredVariable "items" "input" field
+
+[<Fact>]
+let ``Variable that is not declared must be rejected as an item of a literal list`` () =
+    // A declared variable that the request omits is a missing item of a list of nullable items, and the one that is not declared is not
+    execute "{ nullableNumbers(values: [1, $item]) }" "{}"
+    |> ensureUndeclaredVariable "item" "values" "nullableNumbers"
+    execute "{ numbers(values: [1, $item]) }" "{}"
+    |> ensureUndeclaredVariable "item" "values" "numbers"
+    execute "{ jagged(values: [[1], [$item]]) }" "{}"
+    |> ensureUndeclaredVariable "item" "values" "jagged"
 
 [<Fact>]
 let ``Variable that is not declared must be rejected in a fragment that the operation spreads`` () =
@@ -211,6 +220,27 @@ let ``Variable that is declared by the operation must be an item of a literal li
     <| fun data errors ->
         empty errors
         Assert.EndsWith (": Some(1), Some(2)", string data["nullableNumbers"], StringComparison.Ordinal)
+
+[<Fact>]
+let ``Variable that is not declared must be rejected whatever the request gives for it`` () =
+    // The request has a value for the name, but it is the value of a variable, and the operation declares none
+    execute "{ nullableNumbers(values: [1, $item]) }" """{ "item": 2 }"""
+    |> ensureUndeclaredVariable "item" "values" "nullableNumbers"
+    execute "{ nullableNumbers(values: [1, $item]) }" """{ "item": null }"""
+    |> ensureUndeclaredVariable "item" "values" "nullableNumbers"
+
+[<Fact>]
+let ``Variable that is not declared must be rejected in a field of an input object in a literal input object`` () =
+    execute "{ bounds(input: { low: 1, high: { value: $value } }) }" "{}"
+    |> ensureUndeclaredVariable "value" "input" "bounds"
+
+[<Fact>]
+let ``Only the variable that is not declared must be rejected among the variables of a literal list`` () =
+    let query = "query Numbers($item: Int) { nullableNumbers(values: [$item, $other]) }"
+    execute query "{}"
+    |> ensureUndeclaredVariable "other" "values" "nullableNumbers"
+    execute query """{ "item": 1, "other": 2 }"""
+    |> ensureUndeclaredVariable "other" "values" "nullableNumbers"
 
 [<Fact>]
 let ``Null variable must be rejected as a mandatory field of a literal input object`` () =

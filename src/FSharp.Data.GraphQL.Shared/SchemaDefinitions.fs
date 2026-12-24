@@ -467,7 +467,8 @@ module SchemaDefinitions =
         | VariableName variableName ->
             match variables.TryGetValue variableName with
             | true, value -> Ok value
-            | false, _ -> Error [{ new IGQLError with member _.Message = $"A variable '$%s{variableName}' not found" }]
+            // The request omits the variable, which has no entry then, so it gives no value
+            | false, _ -> Ok null
         | v -> other v
 
     /// GraphQL type of int

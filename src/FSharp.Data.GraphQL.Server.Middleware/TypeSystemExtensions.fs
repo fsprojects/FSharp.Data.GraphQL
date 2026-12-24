@@ -52,6 +52,8 @@ module TypeSystemExtensions =
         /// </summary>
         member this.Filter =
             match this.Args.TryGetValue "filter" with
+            // The argument that the query gives a null has an entry that holds the null, and it gives no filter
+            | true, null -> ValueNone
             | true, (:? ObjectListFilter as f) ->
                 match this.ExecutionInfo.ResolveAbstractionFilter (this.Context.Schema.TypeMap) with
                 | ValueSome ofTypes -> ValueSome (ofTypes &&& f)

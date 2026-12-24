@@ -90,6 +90,7 @@
     <Compile Include="Variables and Inputs\InputCollectionTests\NestedListTests.fs" />
     <Compile Include="Variables and Inputs\InputCollectionTests\OptionItemTests.fs" />
     <Compile Include="Variables and Inputs\InputCollectionTests\DefaultValueTests.fs" />
+    <Compile Include="Variables and Inputs\InputCollectionTests\NullAndOmittedTests.fs" />
     <Compile Include="Variables and Inputs\InputCollectionTests\NestedVariableTests.fs" />
     <Compile Include="Variables and Inputs\InputCollectionTests\ErrorPlaceTests.fs" />
     <Compile Include="Variables and Inputs\InputCollectionTests\SelfEnumeratingItemTests.fs" />

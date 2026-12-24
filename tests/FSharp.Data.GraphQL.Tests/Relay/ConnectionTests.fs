@@ -6,6 +6,8 @@ module FSharp.Data.GraphQL.Tests.Relay.ConnectionTests
 #nowarn "25"
 
 open System
+open System.Collections.Immutable
+open System.Text.Json
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Types
 open FSharp.Data.GraphQL.Execution
@@ -220,3 +222,32 @@ let ``Connection definition includes connection and edge fields for complex case
 
 [<Fact>]
 let ``Connection doesn't allow to use List node type`` () = throws<Exception> (fun () -> ConnectionOf (ListOf StringType) |> ignore)
+
+[<Fact>]
+let ``Connection starts from the beginning when the cursor is null`` () =
+    let expected =
+        NameValueLookup.ofList [
+            "strings", upcast NameValueLookup.ofList [
+                "edges", upcast [
+                    box <| NameValueLookup.ofList [ "node", upcast "one" ]
+                    upcast NameValueLookup.ofList [ "node", upcast "two" ]
+                ]
+            ]
+        ]
+
+    let ensureFirstTwo (result : GQLExecutionResult) =
+        match result with
+        | Direct (ValueSome data, errors) ->
+            empty errors
+            data |> equals (upcast expected)
+        | Direct (ValueNone, _) -> fail "Expected a Direct GQLResponse with data"
+        | _ -> fail "Expected a Direct GQLResponse"
+
+    let literal = sync <| Executor(schema).AsyncExecute ("{ strings(first: 2, after: null) { edges { node } } }", getMockInputContext)
+    ensureFirstTwo literal
+
+    let query = "query Strings($after: String) { strings(first: 2, after: $after) { edges { node } } }"
+    let nullCursor = JsonDocument.Parse("null").RootElement
+    let variables = ImmutableDictionary<string, JsonElement>.Empty.Add ("after", nullCursor)
+    let variable = sync <| Executor(schema).AsyncExecute (query, getMockInputContext, variables = variables)
+    ensureFirstTwo variable
