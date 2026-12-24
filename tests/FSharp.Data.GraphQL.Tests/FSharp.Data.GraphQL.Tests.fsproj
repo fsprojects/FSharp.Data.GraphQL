@@ -126,6 +126,7 @@
     <Compile Include="TaskSeqFieldTests.fs" />
     <Compile Include="ValidationDoSTests\Common.fs" />
     <Compile Include="ValidationDoSTests\FragmentCycleTests.fs" />
+    <Compile Include="ValidationDoSTests\DocumentSizeTests.fs" />
     <Compile Include="AssemblyInfo.fs" />
   </ItemGroup>
 
