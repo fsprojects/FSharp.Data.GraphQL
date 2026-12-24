@@ -1148,25 +1148,33 @@ let private compileInputObject (inputDef : InputObjectDef) (inputContext : Input
         inputField.ExecuteInput <- compileByType (inputFieldTypeDef, inputFieldTypeDef) inputContext
     )
 
+/// Compiles the arguments of a field or of a directive
+let private compileArguments (args : InputFieldDef[]) (inputContext : InputExecutionContextProvider) =
+    args
+    |> Array.iter (fun arg ->
+        //let errMsg = $"Object '%s{objdef.Name}': field '%s{fieldDef.Name}': argument '%s{arg.Name}': "
+        // TODO: Pass arg name
+        let argTypeDef = arg.TypeDef
+        let executeInput = compileByType (argTypeDef, argTypeDef) inputContext
+        let inputSource = Argument arg
+        arg.ExecuteInput <-
+            fun inputContext value variables ->
+                executeInput inputContext value variables
+                |> attachInputSource inputSource
+    )
+
 let private compileObject (objDef : ObjectDef) (executeFields : FieldDef -> unit) (inputContext : InputExecutionContextProvider) =
     objDef.Fields
     |> Map.iter (fun _ fieldDef ->
         executeFields fieldDef
-        fieldDef.Args
-        |> Array.iter (fun arg ->
-            //let errMsg = $"Object '%s{objdef.Name}': field '%s{fieldDef.Name}': argument '%s{arg.Name}': "
-            // TODO: Pass arg name
-            let argTypeDef = arg.TypeDef
-            let executeInput = compileByType (argTypeDef, argTypeDef) inputContext
-            let inputSource = Argument arg
-            arg.ExecuteInput <-
-                fun inputContext value variables ->
-                    executeInput inputContext value variables
-                    |> attachInputSource inputSource
-        )
+        compileArguments fieldDef.Args inputContext
     )
 
 let internal compileSchema (ctx : SchemaCompileContext) =
+    // The directives go first: an input object that only their arguments use has to be compiled by the time
+    // compileInputObject looks at it
+    ctx.Schema.Directives
+    |> Array.iter (fun directive -> compileArguments directive.Args ctx.GetInputContext)
     ctx.Schema.TypeMap.ToSeq ()
     |> Seq.iter (fun (tName, x) ->
         match x with
@@ -1185,6 +1193,16 @@ let internal compileSchema (ctx : SchemaCompileContext) =
         | Object objDef -> compileObject objDef (fun fieldDef -> ctx.FieldExecuteMap.SetExecute (tName, fieldDef)) ctx.GetInputContext
         | InputObject inputDef -> compileInputObject inputDef ctx.GetInputContext
         | _ -> ())
+#if DEBUG
+    // Checked only now, as a type that comes later in the map can be the one that compiles an input object
+    ctx.Schema.TypeMap.ToSeq ()
+    |> Seq.iter (fun (_, x) ->
+        match x with
+        | InputObject inputDef when isNull (box inputDef.ExecuteInput) ->
+            Debug.Fail ($"Input object '{inputDef.Name}' has no ExecuteInput function!")
+        | _ -> ()
+    )
+#endif
 
 let internal coerceVariables
     (variables : VarDef list)
