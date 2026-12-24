@@ -48,7 +48,6 @@ module internal Gen =
         if t = tArray then ValueSome typeParam
         else ValueNone
 
-    let inline defaultArgOnNull a b = if isNull a |> not then a else b
     let private optionType = typedefof<option<_>>
     [<return: Struct>]
     let (|Option|_|) (t: Type) =
@@ -56,20 +55,21 @@ module internal Gen =
         then ValueSome (t.GetGenericArguments().[0])
         else ValueNone
 
-    [<return: Struct>]
-    let (|Enumerable|_|) t =
-        if typeof<System.Collections.IEnumerable>.IsAssignableFrom t
-        then
-            let e = defaultArgOnNull (t.GetInterface("IEnumerable`1")) t
-            ValueSome (e.GetGenericArguments().[0])
-        else ValueNone
+    /// The item type of the generic interface that the type is or implements. A type with only the non-generic one has none
+    let private itemTypeOf (definition : Type) (t : Type) =
+        // GetInterface does not give the type itself, which a resolver may declare, such as IQueryable<Person>
+        if t.IsGenericType && Type.(=) (t.GetGenericTypeDefinition (), definition) then
+            ValueSome (t.GetGenericArguments().[0])
+        else
+            match t.GetInterface definition.Name with
+            | null -> ValueNone
+            | implemented -> ValueSome (implemented.GetGenericArguments().[0])
 
     [<return: Struct>]
-    let (|Queryable|_|) t =
-        if typeof<IQueryable>.IsAssignableFrom t
-        // GetInterface does not give the type itself, which a resolver may declare, such as IQueryable<Person>
-        then ValueSome (Queryable ((defaultArgOnNull (t.GetInterface("IQueryable`1")) t).GetGenericArguments().[0]))
-        else ValueNone
+    let (|Enumerable|_|) t = itemTypeOf typedefof<IEnumerable<_>> t
+
+    [<return: Struct>]
+    let (|Queryable|_|) t = itemTypeOf typedefof<IQueryable<_>> t
 
     let genericType<'t> typeParams = typedefof<'t>.MakeGenericType typeParams
 
