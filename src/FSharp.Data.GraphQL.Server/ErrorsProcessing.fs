@@ -7,6 +7,7 @@ open System
 open System.Collections.Generic
 open System.Collections.Immutable
 open System.Collections.ObjectModel
+open System.Linq
 open FsToolkit.ErrorHandling
 
 let getObjectErrors (object: IReadOnlyDictionary<string, Result<'t, IGQLError>>) =
@@ -106,14 +107,36 @@ let getSeqValuesList (items: Result<'t, IGQLError list> seq) =
         | Error _ -> raise <| ArgumentException())
     |> Seq.toArray
 
-let splitSeqErrorsList (items: Result<'t, IGQLError list> list) =
-    let errors = items |> getSeqErrorsList
+/// Gets the values of the results, or the errors of all of them if any of them is an error, as splitSeqErrorsListOnce does.
+/// The values are in the list that they are collected into, for those that copy them into a collection of their own anyway.
+let internal collectSeqValues (items: Result<'t, IGQLError list> seq) : Result<ResizeArray<'t>, IGQLError list> =
+    // The count of a collection is the capacity of the values. A lazy sequence would have to be enumerated to be counted, so
+    // its capacity is zero, which the values grow from
+    let _, capacity = items.TryGetNonEnumeratedCount ()
+    let values = ResizeArray<'t> capacity
+    let errors = ResizeArray<IGQLError> ()
+    // Not told by the number of errors: an item that fails without any would disappear from the values
+    let mutable failed = false
+    for item in items do
+        match item with
+        | Ok value -> values.Add value
+        | Error itemErrors ->
+            failed <- true
+            errors.AddRange itemErrors
 
-    if not errors.IsEmpty then
-        Error errors
+    if failed then
+        Error (List.ofSeq errors)
     else
-        let values = items |> getSeqValuesList
         Ok values
+
+/// Gets the values of the results of any sequence, or the errors of all of them if any of them is an error.
+/// The sequence is enumerated once, so a lazy one needs no collection of the results.
+let internal splitSeqErrorsListOnce (items: Result<'t, IGQLError list> seq) : Result<'t array, IGQLError list> =
+    collectSeqValues items |> Result.map _.ToArray()
+
+/// Gets the values of the results, or the errors of all of them if any of them is an error.
+/// It takes a list, as it always has, so that the code compiled against it keeps working.
+let splitSeqErrorsList (items: Result<'t, IGQLError list> list) : Result<'t array, IGQLError list> = splitSeqErrorsListOnce items
 
 let internal normalizeErrorPath(fieldPath : FieldPath) =
     fieldPath |> List.rev

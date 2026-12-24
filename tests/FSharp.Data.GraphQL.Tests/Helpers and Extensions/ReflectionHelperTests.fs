@@ -1,5 +1,6 @@
 module FSharp.Data.GraphQL.Tests.ReflectionHelperTests
 
+open System
 open System.Text.Json.Serialization
 open Xunit
 
@@ -77,4 +78,4 @@ let ``Nullable list bound to an array of options must be rejected like a list of
     let root =
         Define.Object ("Query", [ Define.Field ("scores", StringType, "", [ Define.Input ("input", inputScoresType) ], fun _ _ -> "") ])
     let error = throws<InvalidInputTypeException> (fun () -> Executor (Schema (root)) |> ignore)
-    Assert.Contains ("constructor parameters for optional GraphQL fields 'scores' are not optional", error.Message)
+    Assert.Contains ("constructor parameters for optional GraphQL fields 'scores' are not optional", error.Message, StringComparison.Ordinal)

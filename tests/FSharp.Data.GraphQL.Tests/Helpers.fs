@@ -102,24 +102,30 @@ let ms x =
     x * factor
 
 type TestObserver<'T>(obs : IObservable<'T>, [<Struct>] ?onReceived : TestObserver<'T> -> 'T -> unit) as this =
+    // Filled on the threads of the source while the test reads it, so both take the lock on it
     let received = List<'T>()
+    let getReceived () = lock received (fun () -> received.ToArray ())
     let mutable isCompleted = false
     let mre = new ManualResetEvent(false)
     let mutable subscription = Unchecked.defaultof<IDisposable>
     do subscription <- obs.Subscribe(this)
-    member _.Received = received.AsEnumerable()
+    /// What has been received so far
+    member _.Received : seq<'T> = getReceived ()
     member _.WaitCompleted (?expectedItemCount, ?timeout) =
         let ms = defaultArg timeout 30
         if TimeSpan.FromSeconds (float ms) |> mre.WaitOne |> not
         then fail "Timeout waiting for OnCompleted"
         match expectedItemCount with
         | Some x ->
-            if received.Count < x
-            then failwithf "Expected to receive %i items, but received %i\nItems: %A" x received.Count received
+            let received = getReceived ()
+            if received.Length < x
+            then failwithf "Expected to receive %i items, but received %i\nItems: %A" x received.Length received
         | None -> ()
     member _.WaitForItems (expectedItemCount) =
-        let errorMsg = sprintf "Expected to receive least %i items, but received %i\nItems: %A" expectedItemCount received.Count received
-        waitFor (fun () -> received.Count = expectedItemCount) (expectedItemCount * 100) errorMsg
+        let errorMsg =
+            let received = getReceived ()
+            sprintf "Expected to receive least %i items, but received %i\nItems: %A" expectedItemCount received.Length received
+        waitFor (fun () -> (getReceived ()).Length = expectedItemCount) (expectedItemCount * 100) errorMsg
     member x.WaitForItem () = x.WaitForItems(1)
     member _.IsCompleted
         with get() = isCompleted
@@ -129,7 +135,7 @@ type TestObserver<'T>(obs : IObservable<'T>, [<Struct>] ?onReceived : TestObserv
             mre.Set() |> ignore
         member _.OnError (error) = error.Reraise()
         member _.OnNext (value) =
-            received.Add (value)
+            lock received (fun () -> received.Add (value))
             onReceived |> ValueOption.iter (fun evt -> evt this value)
     interface IDisposable with
         member _.Dispose () =

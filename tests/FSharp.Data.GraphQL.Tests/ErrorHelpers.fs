@@ -6,6 +6,7 @@ module internal ErrorHelpers
 open System
 open System.Collections.Generic
 open System.Text.Json.Serialization
+open Xunit
 open FSharp.Data.GraphQL
 
 type ErrorSource =
@@ -58,11 +59,13 @@ let ensureInputCoercionError (errorSource : ErrorSource) (message : string) (``t
             equals name (unbox extensions[CustomErrorFields.ArgumentName])
             equals ``type`` (unbox extensions[CustomErrorFields.ArgumentType])
 
-/// Checks the path of the error of an input object. An empty one means that the error must not have a path
-let private ensureInputObjectPath (expected : FieldPath) (extensions : IReadOnlyDictionary<string, obj>) =
-    match extensions.TryGetValue CustomErrorFields.Path with
-    | true, actual -> equals expected (unbox actual)
-    | false, _ -> equals expected []
+/// Ensures that the extensions of an error of an input value have the path to the value within its argument or variable,
+/// and no path when the value is the argument or the variable itself
+let ensureInputPath (path : FieldPath) (extensions : IReadOnlyDictionary<string, obj>) =
+    if path.IsEmpty then
+        Assert.DoesNotContain (CustomErrorFields.Path, extensions)
+    else
+        equals path (unbox extensions[CustomErrorFields.Path])
 
 let ensureInputObjectFieldCoercionError
     (errorSource : ErrorSource)
@@ -80,7 +83,7 @@ let ensureInputObjectFieldCoercionError
         match errorSource with
         | Variable name -> equals name (unbox extensions[CustomErrorFields.VariableName])
         | Argument name -> equals name (unbox extensions[CustomErrorFields.ArgumentName])
-        ensureInputObjectPath inputObjectPath extensions
+        ensureInputPath inputObjectPath extensions
         equals objectType (unbox extensions[CustomErrorFields.ObjectType])
         equals fieldType (unbox extensions[CustomErrorFields.FieldType])
 
@@ -99,5 +102,5 @@ let ensureInputObjectValidationError
         match errorSource with
         | Variable name -> equals name (unbox extensions[CustomErrorFields.VariableName])
         | Argument name -> equals name (unbox extensions[CustomErrorFields.ArgumentName])
-        ensureInputObjectPath inputObjectPath extensions
+        ensureInputPath inputObjectPath extensions
         equals objectType (unbox extensions[CustomErrorFields.ObjectType])

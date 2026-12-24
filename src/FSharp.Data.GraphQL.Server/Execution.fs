@@ -1114,15 +1114,39 @@ let private executeSubscription
         |> Observable.bind (onValue >> Observable.ofAsyncVal)
 }
 
+/// Sets the source of the errors of an input value that have none yet, as the function that coerces the value does not know
+/// whether it belongs to an argument or to a variable. The error of a scalar is only a message, so the one of a value that is
+/// not nested in a list or an input object is wrapped into an error that has a source, as the errors of the nested ones are.
+let private attachInputSource (inputSource : InputSource) (value : Result<obj, IGQLError list>) : Result<obj, IGQLError list> =
+    value
+    |> Result.mapError (
+        List.map (fun error ->
+            match error with
+            | :? IInputSourceError as error ->
+                if error.InputSource.IsUnknown then
+                    error.InputSource <- inputSource
+                error :> IGQLError
+            | error ->
+                {
+                    CoercionErrorWrapper.InputSource = inputSource
+                    InnerError = error
+                    ErrorKind = InputCoercion
+                    Path = []
+                    FieldErrorDetails = ValueNone
+                }
+                :> IGQLError
+        )
+    )
+
 let private compileInputObject (inputDef : InputObjectDef) (inputContext : InputExecutionContextProvider) =
+    // The variables of the type, wherever they have it, are coerced by this function
+    inputDef.ExecuteInput <- compileByType (inputDef, inputDef) inputContext
     inputDef.Fields
     |> Array.iter (fun inputField ->
         // TODO: Implement compilation cache to reuse for the same type
         let inputFieldTypeDef = inputField.TypeDef
-        inputField.ExecuteInput <- compileByType [ box inputField.Name ] Unknown (inputFieldTypeDef, inputFieldTypeDef) inputContext
-        match inputField.TypeDef with
-        | InputObject inputObjDef -> inputObjDef.ExecuteInput <- inputField.ExecuteInput
-        | _ -> ())
+        inputField.ExecuteInput <- compileByType (inputFieldTypeDef, inputFieldTypeDef) inputContext
+    )
 
 /// Compiles the arguments of a field or of a directive
 let private compileArguments (args : InputFieldDef[]) (inputContext : InputExecutionContextProvider) =
@@ -1131,10 +1155,12 @@ let private compileArguments (args : InputFieldDef[]) (inputContext : InputExecu
         //let errMsg = $"Object '%s{objdef.Name}': field '%s{fieldDef.Name}': argument '%s{arg.Name}': "
         // TODO: Pass arg name
         let argTypeDef = arg.TypeDef
-        arg.ExecuteInput <- compileByType [] (Argument arg) (argTypeDef, argTypeDef) inputContext
-        match arg.TypeDef with
-        | InputObject inputObjDef -> inputObjDef.ExecuteInput <- arg.ExecuteInput
-        | _ -> ()
+        let executeInput = compileByType (argTypeDef, argTypeDef) inputContext
+        let inputSource = Argument arg
+        arg.ExecuteInput <-
+            fun inputContext value variables ->
+                executeInput inputContext value variables
+                |> attachInputSource inputSource
     )
 
 let private compileObject (objDef : ObjectDef) (executeFields : FieldDef -> unit) (inputContext : InputExecutionContextProvider) =
@@ -1235,16 +1261,7 @@ let internal coerceVariables
                         Input = jsonElement
                     }
                     coerceVariableValue (ctx, inputContext)
-                    |> Result.mapError (
-                        List.map (fun err ->
-                            match err with
-                            | :? IInputSourceError as err ->
-                                match err.InputSource with
-                                | Variable _ -> ()
-                                | _ -> err.InputSource <- Variable varDef
-                            | _ -> ()
-                            err)
-                    )
+                    |> attachInputSource (Variable varDef)
                 and! acc = acc
                 acc.Add (varDef.Name, value)
                 return acc
@@ -1260,8 +1277,10 @@ let internal coerceVariables
         |> List.fold
             (fun (acc : Result<ImmutableDictionary<string, obj>.Builder, IGQLError list>) struct (varDef, defaultValue) -> validation {
                 let varTypeDef = varDef.TypeDef
-                let executeInput = compileByType [] (Variable varDef) (varTypeDef, varTypeDef) inputContext
-                let! value = executeInput inputContext defaultValue suppliedVariables
+                let executeInput = compileByType (varTypeDef, varTypeDef) inputContext
+                let! value =
+                    executeInput inputContext defaultValue suppliedVariables
+                    |> attachInputSource (Variable varDef)
                 and! acc = acc
                 acc.Add (varDef.Name, value)
                 return acc

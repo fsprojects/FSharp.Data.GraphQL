@@ -16,16 +16,36 @@ type InputSource =
 [<Struct>]
 type internal ObjectFieldErrorDetails = { ObjectDef : InputDef; FieldDef : InputFieldDef voption }
 
+/// <summary>
+/// An error of an input value, which gets to know where the value is on its way up from the value to the request.
+/// </summary>
+/// <remarks>
+/// <para>
+/// An input type has a single function that coerces its values, compiled once for all the arguments, variables, input object
+/// fields and list items of the type. When it fails, it knows what is wrong with the value, but not where the value is, so
+/// everything that holds the value adds its part to the error: a list the index of the item, an input object the name and the
+/// definition of the field, and the executor the argument or the variable that all of it belongs to.
+/// </para>
+/// <para>
+/// The members can be set for that reason. An error is created for one request and only the result of the coercion refers to it,
+/// so nobody can see it change, whereas a changed copy for each level would require a way to copy every type of these errors.
+/// </para>
+/// </remarks>
 type internal IInputSourceError =
     inherit IGQLError
+    /// The argument or the variable that has the value.
     abstract member InputSource : InputSource with get, set
+    /// The path to the value that the error is about, with the innermost segment first.
+    abstract member Path : FieldPath with get, set
+    /// The input object field that has the value that the error is about, if any.
+    abstract member FieldErrorDetails : ObjectFieldErrorDetails voption with get, set
 
 type internal CoercionError = {
     mutable InputSource : InputSource
     Message : string
     ErrorKind : ErrorKind
-    Path : FieldPath
-    FieldErrorDetails : ObjectFieldErrorDetails voption
+    mutable Path : FieldPath
+    mutable FieldErrorDetails : ObjectFieldErrorDetails voption
 } with
 
     interface IGQLError with
@@ -69,17 +89,29 @@ type internal CoercionError = {
             with get () = this.InputSource
             and set (value) = this.InputSource <- value
 
+        member this.Path
+            with get () = this.Path
+            and set (value) = this.Path <- value
+
+        member this.FieldErrorDetails
+            with get () = this.FieldErrorDetails
+            and set (value) = this.FieldErrorDetails <- value
+
 type internal CoercionErrorWrapper = {
     mutable InputSource : InputSource
     InnerError : IGQLError
     ErrorKind : ErrorKind
-    Path : FieldPath
-    FieldErrorDetails : ObjectFieldErrorDetails voption
+    mutable Path : FieldPath
+    mutable FieldErrorDetails : ObjectFieldErrorDetails voption
 } with
 
     interface IGQLError with
 
         member this.Message = this.InnerError.Message
+
+    interface IGQLWrapperError with
+
+        member this.InnerError = this.InnerError
 
     interface IGQLErrorExtensions with
 
@@ -115,6 +147,8 @@ type internal CoercionErrorWrapper = {
                     | ValueNone -> ()
                 | _ -> ()
             ]
+            // The inner error can have an extension of the same name, such as a kind, but it does not know where the value is
+            |> Seq.distinctBy _.Key
             |> Dictionary<_, _>
             :> IReadOnlyDictionary<string, obj>
             |> ValueSome
@@ -124,3 +158,11 @@ type internal CoercionErrorWrapper = {
         member this.InputSource
             with get () = this.InputSource
             and set (value) = this.InputSource <- value
+
+        member this.Path
+            with get () = this.Path
+            and set (value) = this.Path <- value
+
+        member this.FieldErrorDetails
+            with get () = this.FieldErrorDetails
+            and set (value) = this.FieldErrorDetails <- value

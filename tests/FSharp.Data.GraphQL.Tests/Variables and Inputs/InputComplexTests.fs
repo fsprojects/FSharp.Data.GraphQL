@@ -162,6 +162,7 @@ let ``Execute handles variables and errors on null for nested non-nulls`` () =
     let result = sync <| Executor(schema).AsyncExecute (ast, getMockInputContext, variables = params')
     ensureRequestError result <| fun [ error ] ->
         let message = "Non-nullable field 'mand' expected value of type 'String!', but got 'null'."
+        // The variable has an object, and it is the field "mand" of that object that must not be null, so the path has the field
         error |> ensureInputObjectFieldCoercionError (Variable "input") message [ box "mand" ] "TestInputObject" "String!"
 
 [<Fact>]
