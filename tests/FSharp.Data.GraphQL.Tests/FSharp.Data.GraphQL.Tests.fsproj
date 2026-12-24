@@ -71,6 +71,7 @@
     <Compile Include="Variables and Inputs\OptionalsNormalizationTests.ValidString.fs" />
     <Compile Include="Variables and Inputs\OptionalsNormalizationTests.fs" />
     <Compile Include="Variables and Inputs\SkippablesNormalizationTests.fs" />
+    <Compile Include="Variables and Inputs\SkippableInputValuesTests.fs" />
     <Compile Include="Variables and Inputs\InputRecordTests.fs" />
     <Compile Include="Variables and Inputs\InputRecordListTests.fs" />
     <Compile Include="Variables and Inputs\InputObjectValidatorTests.fs" />
