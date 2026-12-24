@@ -1,0 +1,92 @@
+name: Benchmarks
+
+# The benchmarks take long and no check depends on their result, so a push or a pull request does not start them.
+# Start them by hand, for any branch: Actions -> Benchmarks -> Run workflow.
+# The only automatic run is for a pull request that changes this file: one Dry pass that checks the workflow itself.
+on:
+  workflow_dispatch:
+    inputs:
+      filter:
+        description: 'Benchmarks to run: glob patterns separated by spaces, such as *Parsing* *AsyncVal*'
+        required: true
+        default: '*'
+      job:
+        description: 'Dry runs every benchmark once, only to see that it works. The others measure, from the fastest to the most precise'
+        required: true
+        type: choice
+        default: Short
+        options:
+        - Dry
+        - Short
+        - Medium
+        - Default
+  pull_request:
+    paths:
+    - .github/workflows/benchmarks.yml
+
+env:
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: 1
+  DOTNET_NOLOGO: true
+  DOTNET_SDK_VERSION: 10.0.401
+  # A run that a pull request starts has no inputs.
+  # The scripts read the inputs from the environment, so that the text of an input is never run as a part of a script.
+  BENCHMARK_FILTER: ${{ inputs.filter || '*' }}
+  BENCHMARK_JOB: ${{ inputs.job || 'Dry' }}
+
+permissions: {}
+
+jobs:
+  benchmarks:
+    name: Benchmarks
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    permissions:
+      contents: read
+
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Install .NET Core
+      uses: actions/setup-dotnet@v5
+      with:
+        dotnet-version: ${{ env.DOTNET_SDK_VERSION }}
+
+    - name: Add version to global.json
+      run: |
+        $version = $Env:DOTNET_SDK_VERSION
+        $globalJsonPath = "global.json"
+        $globalJson = Get-Content -Raw -Path $globalJsonPath | ConvertFrom-Json
+        if ($null -eq $globalJson.sdk.version) {
+          $globalJson.sdk | Add-Member -Type NoteProperty -Name version -Value $version
+        } else {
+          $globalJson.sdk.version = $version
+        }
+        $globalJson | ConvertTo-Json -Depth 10 | Set-Content -Path $globalJsonPath
+      shell: pwsh
+
+    - name: Run benchmarks
+      run: |
+        $filters = @($Env:BENCHMARK_FILTER -split '\s+' | Where-Object { $_ })
+        dotnet run --project tests/FSharp.Data.GraphQL.Benchmarks --configuration Release --no-launch-profile -- --filter @filters --job $Env:BENCHMARK_JOB --artifacts benchmark-results
+      shell: pwsh
+
+    - name: Add the results to the summary of the run
+      if: ${{ !cancelled() }}
+      run: |
+        $reports = @(Get-ChildItem benchmark-results/results -Filter *-report-github.md -ErrorAction SilentlyContinue)
+        if ($reports.Count -eq 0) {
+          throw "No benchmark has reported a result. The filter was: $Env:BENCHMARK_FILTER"
+        }
+        foreach ($report in $reports) {
+          "### $($report.Name -replace '-report-github\.md$')", '', (Get-Content -Raw $report) |
+            Add-Content -Path $Env:GITHUB_STEP_SUMMARY
+        }
+      shell: pwsh
+
+    - name: Upload benchmark results
+      if: ${{ !cancelled() }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: benchmark-results
+        path: benchmark-results
