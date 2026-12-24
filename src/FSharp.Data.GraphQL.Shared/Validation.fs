@@ -1738,7 +1738,8 @@ module Ast =
                     arg.Value
                     |> checkVariablesDefinedInValue variableDefinitions (fun varName ->
                         AstError.AsResult (
-                            $"A variable '$%s{varName}' is referenced in argument '%s{arg.Name}' of field with alias or name '%s{field.AliasOrName}', but that variable is not defined in the operation."
+                            $"A variable '$%s{varName}' is referenced in argument '%s{arg.Name}' of field with alias or name '%s{field.AliasOrName}', but that variable is not defined in the operation.",
+                            path
                         )
                     )
                 )

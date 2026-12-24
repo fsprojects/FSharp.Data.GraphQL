@@ -102,20 +102,18 @@ let ensureRepeatedKeyError (source : ErrorSource) (path : FieldPath) (error : GQ
     ensureCoercionKind error
     ensureErrorPlace source path error
 
-/// Ensures that an error reports that validation has rejected the request, and that the error has no place of its own. A rule that
-/// looks at the whole operation, such as the one of the variables that it declares, does not tell a place in the value
-let ensureValidationRejection (message : string) (error : GQLProblemDetails) =
-    equals message error.Message
-    equals Skip error.Path
-    match error.Extensions with
-    | Skip -> fail "Expected extensions to be present"
-    | Include extensions -> equals Validation (unbox extensions[CustomErrorFields.Kind])
-
 /// Ensures that validation rejects a request, with no other error, because an argument of a field has a variable that the
-/// operation does not declare, wherever in the value of the argument the variable is
+/// operation does not declare, wherever in the value of the argument the variable is. The path of the error ends at that field
 let ensureUndeclaredVariable (variable : string) (argument : string) (field : string) (result : GQLExecutionResult) =
     ensureRequestError result
     <| fun errors ->
-        Assert.Single errors
-        |> ensureValidationRejection
+        let error = Assert.Single errors
+        equals
             $"A variable '$%s{variable}' is referenced in argument '%s{argument}' of field with alias or name '%s{field}', but that variable is not defined in the operation."
+            error.Message
+        match error.Path with
+        | Skip -> fail "Expected the path of the field"
+        | Include path -> equals (box field) (List.last path)
+        match error.Extensions with
+        | Skip -> fail "Expected extensions to be present"
+        | Include extensions -> equals Validation (unbox extensions[CustomErrorFields.Kind])

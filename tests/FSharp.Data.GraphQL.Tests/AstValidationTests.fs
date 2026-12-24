@@ -1866,7 +1866,8 @@ let ``Validation should grant that all referenced variables are defined variable
     shouldFail
     |> equals (
         ValidationError [
-            GQLProblemDetails.CreateValidation
+            GQLProblemDetails.CreateValidationFor
+                [ box "variableIsNotDefined"; box "dog"; box "isHousetrained" ]
                 "A variable '$atOtherHomes' is referenced in argument 'atOtherHomes' of field with alias or name 'isHousetrained', but that variable is not defined in the operation."
         ]
     )
@@ -1892,7 +1893,8 @@ let ``Validation should grant that the variables inside lists and input objects 
     |> Validation.Ast.validateVariablesUsesDefined
     |> equals (
         ValidationError [
-            GQLProblemDetails.CreateValidation
+            GQLProblemDetails.CreateValidationFor
+                [ box fieldName ]
                 $"A variable '$missing' is referenced in argument '%s{argumentName}' of field with alias or name '%s{fieldName}', but that variable is not defined in the operation."
         ]
     )
@@ -1934,8 +1936,9 @@ let ``Validation should grant that the variables of a directive of an inline fra
 
 [<Fact>]
 let ``Validation should grant that all variables referenced in a fragment are defined variables of the operation that spreads it`` () =
-    let notDefined (variable : string) (argument : string) (field : string) =
-        GQLProblemDetails.CreateValidation
+    let notDefined path (variable : string) (argument : string) (field : string) =
+        GQLProblemDetails.CreateValidationFor
+            path
             $"A variable '$%s{variable}' is referenced in argument '%s{argument}' of field with alias or name '%s{field}', but that variable is not defined in the operation."
 
     let validate query =
@@ -1953,7 +1956,7 @@ let ``Validation should grant that all variables referenced in a fragment are de
 fragment isHousetrainedFragment on Dog {
   isHousetrained(atOtherHomes: $atOtherHomes)
 }"""
-    |> equals (ValidationError [ notDefined "atOtherHomes" "atOtherHomes" "isHousetrained" ])
+    |> equals (ValidationError [ notDefined [ box "dog"; box "isHousetrained" ] "atOtherHomes" "atOtherHomes" "isHousetrained" ])
     // The values of the arguments are looked through to any depth
     validate
         """query {
@@ -1964,7 +1967,12 @@ fragment rootFragment on Root {
   booleanList(booleanListArg: [true, $flag])
   findDog(complex: { name: $name })
 }"""
-    |> equals (ValidationError [ notDefined "flag" "booleanListArg" "booleanList"; notDefined "name" "complex" "findDog" ])
+    |> equals (
+        ValidationError [
+            notDefined [ box "booleanList" ] "flag" "booleanListArg" "booleanList"
+            notDefined [ box "findDog" ] "name" "complex" "findDog"
+        ]
+    )
     // The fragments that a fragment spreads are looked into to any depth
     validate
         """query {
@@ -1982,7 +1990,7 @@ fragment second on Root {
 fragment third on Root {
   findDog(complex: { name: $name })
 }"""
-    |> equals (ValidationError [ notDefined "name" "complex" "findDog" ])
+    |> equals (ValidationError [ notDefined [ box "findDog" ] "name" "complex" "findDog" ])
     validate
         """query variablesAreDefined($atOtherHomes: Boolean, $flag: Boolean, $name: String) {
   dog {
@@ -2109,8 +2117,9 @@ fragment F on Root {
 
 [<Fact>]
 let ``Validation should look into a fragment once for each operation that spreads it`` () =
-    let notDefined (variable : string) (argument : string) (field : string) =
-        GQLProblemDetails.CreateValidation
+    let notDefined path (variable : string) (argument : string) (field : string) =
+        GQLProblemDetails.CreateValidationFor
+            path
             $"A variable '$%s{variable}' is referenced in argument '%s{argument}' of field with alias or name '%s{field}', but that variable is not defined in the operation."
 
     let validate query =
@@ -2131,7 +2140,7 @@ let ``Validation should look into a fragment once for each operation that spread
 fragment isHousetrainedFragment on Dog {
   isHousetrained(atOtherHomes: $atOtherHomes)
 }"""
-    |> equals (ValidationError [ notDefined "atOtherHomes" "atOtherHomes" "isHousetrained" ])
+    |> equals (ValidationError [ notDefined [ box "first"; box "isHousetrained" ] "atOtherHomes" "atOtherHomes" "isHousetrained" ])
     // Fragments that spread one another in a cycle are reported by the rule of the cycles, and this rule ends with them
     validate
         """query {
@@ -2146,7 +2155,7 @@ fragment first on Root {
 fragment second on Root {
   ...first
 }"""
-    |> equals (ValidationError [ notDefined "name" "complex" "findDog" ])
+    |> equals (ValidationError [ notDefined [ box "findDog" ] "name" "complex" "findDog" ])
     validate
         """query {
   ...itself
@@ -2156,7 +2165,7 @@ fragment itself on Root {
   ...itself
   findDog(complex: { name: $name })
 }"""
-    |> equals (ValidationError [ notDefined "name" "complex" "findDog" ])
+    |> equals (ValidationError [ notDefined [ box "findDog" ] "name" "complex" "findDog" ])
 
 [<Fact>]
 let ``Validation should report the variable that is not defined together with the cycle of the fragments that use it`` () =
