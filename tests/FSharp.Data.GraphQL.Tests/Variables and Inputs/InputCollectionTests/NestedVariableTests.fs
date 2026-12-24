@@ -191,6 +191,28 @@ let ``Variable that is not declared must be rejected by a list`` () =
         |> ensureRejected (Argument "input") [ "items" ] "A variable '$items' not found"
 
 [<Fact>]
+let ``Variable that is not declared must be rejected in a fragment that the operation spreads`` () =
+    // The operation that spreads a fragment is the one that declares the variables of the fragment, whatever the request gives for them
+    let query = "query Numbers { ...numbers } fragment numbers on Query { nullableNumbers(values: [1, $item]) }"
+    execute query "{}"
+    |> ensureUndeclaredVariable "item" "values" "nullableNumbers"
+    execute query """{ "item": 2 }"""
+    |> ensureUndeclaredVariable "item" "values" "nullableNumbers"
+    // The same goes for a fragment that another fragment spreads, and for the fields of a literal input object
+    execute
+        "query Bounds { ...first } fragment first on Query { ...second } fragment second on Query { bounds(input: { low: 1, high: { value: $value } }) }"
+        "{}"
+    |> ensureUndeclaredVariable "value" "input" "bounds"
+
+[<Fact>]
+let ``Variable that is declared by the operation must be an item of a literal list in a fragment that it spreads`` () =
+    let query = "query Numbers($item: Int) { ...numbers } fragment numbers on Query { nullableNumbers(values: [1, $item]) }"
+    ensureDirect (execute query """{ "item": 2 }""")
+    <| fun data errors ->
+        empty errors
+        Assert.EndsWith (": Some(1), Some(2)", string data["nullableNumbers"], StringComparison.Ordinal)
+
+[<Fact>]
 let ``Null variable must be rejected as a mandatory field of a literal input object`` () =
     for variables in [| """{ "value": null }"""; "{}" |] do
         for field in numbersFields do

@@ -1686,6 +1686,8 @@ module Ast =
     type private DirectiveOwner =
         | OfField of field : string
         | OfInlineFragment
+        | OfFragmentSpread of spread : string
+        | OfFragmentDefinition of fragment : string
 
     let private checkVariablesDefinedInDirective
         (variableDefinitions : Set<string>)
@@ -1702,6 +1704,8 @@ module Ast =
                     match owner with
                     | OfField field -> $"field with alias or name '%s{field}'"
                     | OfInlineFragment -> "an inline fragment"
+                    | OfFragmentSpread spread -> $"fragment spread '%s{spread}'"
+                    | OfFragmentDefinition fragment -> $"fragment '%s{fragment}'"
                 AstError.AsResult (
                     $"A variable '%s{varName}' is referenced in an argument '%s{arg.Name}' of directive '%s{directive.Name}' of %s{ownerDescription}, but that variable is not defined in the operation.",
                     path
@@ -1709,8 +1713,19 @@ module Ast =
             )
         )
 
+    /// <summary>
+    /// Looks for the variables that the selection and the fragments that it spreads refer to, and gives an error for each one that
+    /// the operation does not define.
+    /// </summary>
+    /// <remarks>
+    /// A variable that a fragment refers to has to be defined by every operation that spreads the fragment, so the fragments are
+    /// looked into where they are spread, with the path of the spread. <paramref name="spreadFragments"/> holds the names of those
+    /// that the operation has looked into already: a fragment is looked into once for the operation, whatever the number of spreads
+    /// that name it, and the fragments that spread one another in a cycle end there.
+    /// </remarks>
     let rec private checkVariablesDefinedInSelection
-        (fragmentDefinitions : FragmentDefinition list)
+        (fragments : IReadOnlyDictionary<string, FragmentDefinition>)
+        (spreadFragments : HashSet<string>)
         (variableDefinitions : Set<string>)
         (path : FieldPath)
         =
@@ -1723,26 +1738,45 @@ module Ast =
                     arg.Value
                     |> checkVariablesDefinedInValue variableDefinitions (fun varName ->
                         AstError.AsResult (
-                            $"A variable '$%s{varName}' is referenced in argument '%s{arg.Name}' of field with alias or name '%s{field.AliasOrName}', but that variable is not defined in the operation."
+                            $"A variable '$%s{varName}' is referenced in argument '%s{arg.Name}' of field with alias or name '%s{field.AliasOrName}', but that variable is not defined in the operation.",
+                            path
                         )
                     )
                 )
             variablesValid
             @@ (field.SelectionSet
-                |> ValidationResult.collect (checkVariablesDefinedInSelection fragmentDefinitions variableDefinitions path))
+                |> ValidationResult.collect (checkVariablesDefinedInSelection fragments spreadFragments variableDefinitions path))
             @@ (field.Directives
                 |> ValidationResult.collect (checkVariablesDefinedInDirective variableDefinitions path (OfField field.AliasOrName)))
         | InlineFragment frag ->
             let variablesValid =
                 frag.SelectionSet
-                |> ValidationResult.collect (checkVariablesDefinedInSelection fragmentDefinitions variableDefinitions path)
+                |> ValidationResult.collect (checkVariablesDefinedInSelection fragments spreadFragments variableDefinitions path)
             variablesValid
             @@ (frag.Directives
                 |> ValidationResult.collect (checkVariablesDefinedInDirective variableDefinitions path OfInlineFragment))
-        | _ -> Success // Spreads can't have variable definitions
+        | FragmentSpread spread ->
+            let spreadValid =
+                spread.Directives
+                |> ValidationResult.collect (checkVariablesDefinedInDirective variableDefinitions path (OfFragmentSpread spread.Name))
+            match fragments.TryGetValue spread.Name with
+            | true, fragment when spreadFragments.Add spread.Name ->
+                spreadValid
+                @@ (fragment.SelectionSet
+                    |> ValidationResult.collect (checkVariablesDefinedInSelection fragments spreadFragments variableDefinitions path))
+                @@ (fragment.Directives
+                    |> ValidationResult.collect (checkVariablesDefinedInDirective variableDefinitions path (OfFragmentDefinition spread.Name)))
+            // A fragment that the document does not define is reported by the rule of the spreads
+            | _ -> spreadValid
 
     let internal validateVariablesUsesDefined (ctx : ValidationContext) =
         let fragmentDefinitions = getFragmentDefinitions ctx.Document
+        // At most one entry per definition, so the dictionary never has to grow. The first definition of a name is the one that a
+        // spread gets, as everywhere that a fragment is looked up
+        let fragments = Dictionary<string, FragmentDefinition> (fragmentDefinitions.Length, StringComparer.Ordinal)
+        for fragment in fragmentDefinitions do
+            if not (fragments.ContainsKey fragment.Name.Value) then
+                fragments.Add (fragment.Name.Value, fragment)
         ctx.Document.Definitions
         |> ValidationResult.collect (function
             | OperationDefinition def ->
@@ -1751,8 +1785,9 @@ module Ast =
                     def.VariableDefinitions
                     |> Seq.map _.VariableName
                     |> Set.ofSeq
+                let spreadFragments = HashSet<string> (StringComparer.Ordinal)
                 def.SelectionSet
-                |> ValidationResult.collect (checkVariablesDefinedInSelection fragmentDefinitions varNames path)
+                |> ValidationResult.collect (checkVariablesDefinedInSelection fragments spreadFragments varNames path)
             | _ -> Success)
 
     let private argumentsContains (name : string) (args : Argument list) =

@@ -101,3 +101,19 @@ let ensureRepeatedKeyError (source : ErrorSource) (path : FieldPath) (error : GQ
     Assert.Contains ("same key", error.Message, StringComparison.Ordinal)
     ensureCoercionKind error
     ensureErrorPlace source path error
+
+/// Ensures that validation rejects a request, with no other error, because an argument of a field has a variable that the
+/// operation does not declare, wherever in the value of the argument the variable is. The path of the error ends at that field
+let ensureUndeclaredVariable (variable : string) (argument : string) (field : string) (result : GQLExecutionResult) =
+    ensureRequestError result
+    <| fun errors ->
+        let error = Assert.Single errors
+        equals
+            $"A variable '$%s{variable}' is referenced in argument '%s{argument}' of field with alias or name '%s{field}', but that variable is not defined in the operation."
+            error.Message
+        match error.Path with
+        | Skip -> fail "Expected the path of the field"
+        | Include path -> Assert.Equal<obj> (field, List.last path)
+        match error.Extensions with
+        | Skip -> fail "Expected extensions to be present"
+        | Include extensions -> equals Validation (unbox extensions[CustomErrorFields.Kind])
