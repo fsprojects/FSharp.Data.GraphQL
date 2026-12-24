@@ -1603,6 +1603,54 @@ let ``Executor should not skip a field for a number given to a boolean argument 
     <| fun errors -> errors |> equals [ errorAt "Q/hello" (literalErrorMessage "if") ]
 
 [<Fact>]
+let ``Validation should treat a non-null input with a default value as optional but not as nullable`` () =
+    let filterType =
+        Define.InputObject<obj> ("Filter", [ Define.Input ("required", IntType); Define.Input ("defaulted", IntType, 5) ])
+    let queryType =
+        Define.Object<obj> (
+            "Query",
+            [
+                Define.Field (
+                    "count",
+                    Nullable IntType,
+                    "",
+                    [ Define.Input ("filter", Nullable filterType); Define.Input ("limit", IntType, 10) ],
+                    fun _ _ -> None
+                )
+            ]
+        )
+    let introspection = (Schema queryType :> ISchema).Introspected
+    let validate query = Parser.parse query |> validateDocument introspection
+
+    validate "{ count }" |> equals Success
+    validate "{ count(filter: { required: 1 }, limit: 1) }" |> equals Success
+    // The default value of the position makes a variable of the nullable type valid,
+    // see https://spec.graphql.org/September2025/#sec-All-Variable-Usages-Are-Allowed
+    validate "query q($limit: Int) { count(limit: $limit) }" |> equals Success
+
+    validate "{ count(filter: { defaulted: 1 }) }"
+    |> equals (
+        ValidationError [
+            (GQLProblemDetails.CreateValidationFor [ "count" ])
+                "Can not coerce argument 'filter'. Argument definition 'Filter' have a required field 'required', but that field does not exist in the literal value for the argument."
+        ]
+    )
+    validate "{ count(filter: { required: 1, defaulted: null }) }"
+    |> equals (
+        ValidationError [
+            (GQLProblemDetails.CreateValidationFor [ "count" ])
+                "Argument 'defaulted' value can not be coerced. It's type is non-nullable but the argument has a null value."
+        ]
+    )
+    validate "{ count(limit: null) }"
+    |> equals (
+        ValidationError [
+            (GQLProblemDetails.CreateValidationFor [ "count" ])
+                "Argument 'limit' value can not be coerced. It's type is non-nullable but the argument has a null value."
+        ]
+    )
+
+[<Fact>]
 let ``Validation should grant that directives are supported by the schema`` () =
     let query1 =
         """query dogOperation {

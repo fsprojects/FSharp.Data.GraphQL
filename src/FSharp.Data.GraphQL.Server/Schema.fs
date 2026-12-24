@@ -256,7 +256,8 @@ type Schema<'Root> (query: ObjectDef<'Root>, [<Struct>] ?mutation: ObjectDef<'Ro
             |> ValueOption.map (fun value -> JsonSerializer.Serialize(unwrap value, schemaConfig.JsonOptions))
         { Name = inputDef.Name
           Description = inputDef.Description
-          Type = introspectTypeRef (ValueOption.isSome inputDef.DefaultValue) namedTypes inputDef.TypeDef
+          // The default value makes the input optional, but not nullable
+          Type = introspectTypeRef false namedTypes inputDef.TypeDef
           DefaultValue = defaultValue }
 
     let introspectField (namedTypes: Map<string, IntrospectionTypeRef>) (fdef: FieldDef) =

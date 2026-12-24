@@ -16,6 +16,7 @@
   <ItemGroup>
     <Content Include="introspection.json" />
     <Content Include="integration-introspection.json" />
+    <Content Include="input_default_values_introspection.json" />
     <Content Include="reserved_scalar_input_date_introspection.json" />
     <Content Include="reserved_scalar_object_date_introspection.json" />
     <None Include="operation.graphql">
@@ -27,6 +28,7 @@
     <Compile Include="OperationErrorTests.fs" />
     <Compile Include="IntrospectionUpdateTests.fs" />
     <Compile Include="ReservedScalarNameProviderTests.fs" />
+    <Compile Include="InputDefaultValuesProviderTests.fs" />
     <Compile Include="LocalProviderTests.fs" />
     <Compile Include="LocalProviderWithOptionalParametersOnlyTests.fs" />
     <Compile Include="SwapiLocalProviderTests.fs" />
