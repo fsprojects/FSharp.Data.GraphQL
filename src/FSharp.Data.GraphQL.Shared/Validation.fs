@@ -2998,29 +2998,6 @@ module Ast =
                 | PendingDirectives (directives, owner, path) -> yield checkDirectives path owner directives
         }
 
-    let internal validateVariablesUsesDefined (ctx : ValidationContext) =
-        let fragmentDefinitions = getFragmentDefinitions ctx.Document
-        // At most one entry per definition, so the dictionary never has to grow. The first definition of a name is the one that a
-        // spread gets, as everywhere that a fragment is looked up
-        let fragments = Dictionary<string, FragmentDefinition> (fragmentDefinitions.Length, StringComparer.Ordinal)
-        for fragment in fragmentDefinitions do
-            if not (fragments.ContainsKey fragment.Name.Value) then
-                fragments.Add (fragment.Name.Value, fragment)
-        // Not sized: how many lists of arguments the operations reach is known only by going through them
-        let referenced = Dictionary<Argument list, ReferencedVariables> (HashIdentity.Reference)
-        ctx.Document.Definitions
-        |> ValidationResult.collect (function
-            | OperationDefinition def ->
-                let path = def.Name |> ValueOption.map box |> ValueOption.toList
-                let varNames =
-                    def.VariableDefinitions
-                    |> Seq.map _.VariableName
-                    |> Set.ofSeq
-                def.SelectionSet
-                |> getVariableDefinitionChecks fragments referenced varNames path
-                |> ValidationResult.collect (fun check -> check ())
-            | _ -> Success)
-
     /// <summary>
     /// Adds the names of the variables that the values of one document hold, walking a list or an object that is too big to be
     /// walked along every path to it once for each set of names that it is added to.
@@ -3127,6 +3104,64 @@ module Ast =
             if walk names 0 value > WalkBudget then
                 // The set of the walked is not sized: how many lists and objects the value holds is known only by the walk
                 add false (HashSet<obj> (HashIdentity.Reference)) names value
+
+    /// <summary>
+    /// Checks the variables that a directive of the operation itself uses, at any depth of its lists and input objects, such as
+    /// <c>@tag(values: [$v])</c> in <c>query Q($v: Int) @tag(values: [$v])</c>.
+    /// </summary>
+    let private checkVariablesDefinedInOperationDirective
+        (values : ValueVariables)
+        (variableDefinitions : Set<string>)
+        (operation : OperationDefinition)
+        (path : FieldPath)
+        (directive : Directive)
+        =
+        directive.Arguments
+        |> ValidationResult.collect (fun arg ->
+            let report varName =
+                AstError.AsResult (
+                    $"A variable '$%s{varName}' is referenced in an argument '%s{arg.Name}' of directive '%s{directive.Name}' on %s{describeOperation operation}, but that variable is not defined in the operation.",
+                    path
+                )
+            match arg.Value with
+            | VariableName varName when not (variableDefinitions.Contains varName) -> report varName
+            | ListValue _
+            | ObjectValue _ ->
+                // Not sized: how many variables the value uses is known only by walking it
+                let used = HashSet<string> (StringComparer.Ordinal)
+                values.AddTo (used, arg.Value)
+                used
+                |> ValidationResult.collect (fun varName -> if variableDefinitions.Contains varName then Success else report varName)
+            | _ -> Success
+        )
+
+    let internal validateVariablesUsesDefined (ctx : ValidationContext) =
+        let fragmentDefinitions = getFragmentDefinitions ctx.Document
+        // At most one entry per definition, so the dictionary never has to grow. The first definition of a name is the one that a
+        // spread gets, as everywhere that a fragment is looked up
+        let fragments = Dictionary<string, FragmentDefinition> (fragmentDefinitions.Length, StringComparer.Ordinal)
+        for fragment in fragmentDefinitions do
+            if not (fragments.ContainsKey fragment.Name.Value) then
+                fragments.Add (fragment.Name.Value, fragment)
+        // Not sized: how many lists of arguments the operations reach is known only by going through them
+        let referenced = Dictionary<Argument list, ReferencedVariables> (HashIdentity.Reference)
+        let values = ValueVariables ()
+        ctx.Document.Definitions
+        |> ValidationResult.collect (function
+            | OperationDefinition def ->
+                let path = operationPath def
+                let varNames =
+                    def.VariableDefinitions
+                    |> Seq.map _.VariableName
+                    |> Set.ofSeq
+                // The directives of the operation come before its selection set in the document
+                (def.Directives
+                 |> ValidationResult.collect (checkVariablesDefinedInOperationDirective values varNames def path))
+                @@ (def.SelectionSet
+                    |> getVariableDefinitionChecks fragments referenced varNames path
+                    |> ValidationResult.collect (fun check -> check ()))
+            | _ -> Success
+        )
 
     /// <summary>
     /// The names of the variables a selection set uses itself, in the arguments and directives of its selections and in
