@@ -128,6 +128,57 @@ let ``Can subscribe to sync field and get results``() =
     | _ -> failwith "Expected Stream GQLResponse"
 
 [<Fact>]
+let ``Can subscribe to a field selected twice and get the selections of both``() =
+    // Validation takes the two selections for one root field, as CollectFields does, so planning has to keep both of them
+    let expected = SubscriptionResult (NameValueLookup.ofList [
+            "watchData", upcast NameValueLookup.ofList [
+                "id", upcast 1
+                "data", upcast "Updated value 1"
+            ]
+        ]
+    )
+    let query = parse """subscription Test {
+        watchData(id: 1) { id }
+        watchData(id: 1) { data }
+    }"""
+    let result = executor.AsyncExecute(query, getMockInputContext) |> sync
+    match result with
+    | Stream data ->
+        use sub = Observer.create data
+        updateValue 1 "Updated value 1"
+        sub.WaitForItem()
+        sub.Received
+        |> Seq.cast<GQLSubscriptionResponseContent>
+        |> contains expected
+        |> ignore
+    | _ -> failwith "Expected Stream GQLResponse"
+
+[<Fact>]
+let ``Can subscribe to a field selected twice when one of the selections is skipped``() =
+    // The field is subscribed to unless every selection of it is skipped, so the skipped one must not drop the root field
+    let expected = SubscriptionResult (NameValueLookup.ofList [
+            "watchData", upcast NameValueLookup.ofList [
+                "data", upcast "Updated value 1"
+            ]
+        ]
+    )
+    let query = parse """subscription Test {
+        watchData(id: 1) @skip(if: true) { data }
+        watchData(id: 1) { data }
+    }"""
+    let result = executor.AsyncExecute(query, getMockInputContext) |> sync
+    match result with
+    | Stream data ->
+        use sub = Observer.create data
+        updateValue 1 "Updated value 1"
+        sub.WaitForItem()
+        sub.Received
+        |> Seq.cast<GQLSubscriptionResponseContent>
+        |> contains expected
+        |> ignore
+    | _ -> failwith "Expected Stream GQLResponse"
+
+[<Fact>]
 let ``Can subscribe to tagged sync field and get results with expected tag``() =
     let expected = SubscriptionResult (NameValueLookup.ofList [
             "watchDataByKey", upcast NameValueLookup.ofList [
@@ -265,3 +316,15 @@ let ``Defer directive disabled with if false inside a subscription payload execu
         |> contains expected
         |> ignore
     | _ -> failwith "Expected Stream GQLResponse"
+
+[<Fact>]
+let ``A subscription whose root field is excluded in every selection fails with a request error`` () =
+    let query = parse """subscription Test {
+        watchData(id: 1) @skip(if: true) { id }
+        watchData(id: 1) @skip(if: true) { id }
+    }"""
+    match executor.AsyncExecute(query, getMockInputContext) |> sync with
+    | RequestError errors ->
+        let error = Assert.Single errors
+        Assert.Equal ("A subscription operation must select exactly one root field, but `@skip` or `@include` excludes it.", error.Message)
+    | response -> failwith $"Expected a request error, but got %A{response}"

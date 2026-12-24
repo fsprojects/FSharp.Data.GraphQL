@@ -1,5 +1,6 @@
 namespace rec FSharp.Data.GraphQL
 
+open System
 open System.Collections.Generic
 
 [<AutoOpen>]
@@ -196,6 +197,18 @@ module internal DictionaryExtensions =
             match x.TryGetValue (key) with
             | true, value -> ValueSome value
             | _ -> ValueNone
+
+module internal HashSet =
+
+    /// Creates an empty set of names, which are compared ordinally, sized for the expected number of them where the platform
+    /// can size a set, as the netstandard2.0 one can not
+    let ordinalNames (expectedCount : int) =
+#if NETSTANDARD2_0
+        ignore expectedCount
+        HashSet<string> (StringComparer.Ordinal)
+#else
+        HashSet<string> (expectedCount, StringComparer.Ordinal)
+#endif
 
 module internal Set =
 
