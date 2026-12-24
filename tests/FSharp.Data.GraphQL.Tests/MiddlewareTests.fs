@@ -1497,3 +1497,41 @@ let ``Object list filter: Must return empty filter when no discriminated union t
     let query = parse """query testQuery() { Properties { __typename } }"""
     let result = execute query
     ensureDirect result <| fun _ errors -> empty errors
+
+type private Leaf = { Name : string }
+type private Tree = { Leaves : seq<Leaf> }
+
+/// Executes a query on a schema whose list field takes the filter argument of the middleware, and returns the filters that the
+/// resolver of the field has found by the field context
+let private executeLeaves (query : string) (variables : string) : IReadOnlyCollection<ObjectListFilter voption> =
+    use document = JsonDocument.Parse variables
+    let variables = document.RootElement.Deserialize<ImmutableDictionary<string, JsonElement>>(serializerOptions)
+    let filters = ResizeArray<ObjectListFilter voption> ()
+    let leafType = Define.Object<Leaf>("Leaf", [ Define.Field ("name", StringType, fun _ leaf -> leaf.Name) ])
+    let treeType =
+        Define.Object<Tree>(
+            "Tree",
+            [
+                Define.Field (
+                    "leaves",
+                    ListOf leafType,
+                    fun ctx tree ->
+                        filters.Add ctx.Filter
+                        tree.Leaves
+                )
+            ]
+        )
+    let queryType =
+        Define.Object<unit>("Query", [ Define.Field ("tree", treeType, fun _ _ -> { Leaves = Seq.singleton { Name = "leaf" } }) ])
+    let executor = Executor (Schema queryType, [ Define.ObjectListFilterMiddleware<Tree, Leaf> () ])
+    let result = executor.AsyncExecute (parse query, getMockInputContext, variables = variables) |> sync
+    ensureDirect result <| fun _ errors -> empty errors
+    filters
+
+[<Theory>]
+[<InlineData("{ tree { leaves { name } } }", "{}")>]
+[<InlineData("{ tree { leaves(filter: null) { name } } }", "{}")>]
+[<InlineData("query Leaves($filter: ObjectListFilter) { tree { leaves(filter: $filter) { name } } }", "{}")>]
+[<InlineData("query Leaves($filter: ObjectListFilter) { tree { leaves(filter: $filter) { name } } }", """{ "filter": null }""")>]
+let ``Object list filter: Must return empty filter when there is no filter or it is null`` (query : string, variables : string) =
+    Assert.Single (executeLeaves query variables) |> equals ValueNone
