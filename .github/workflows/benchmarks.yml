@@ -66,10 +66,13 @@ jobs:
       shell: pwsh
 
     - name: Run benchmarks
+      # In bash, because PowerShell on Linux expands a `*` that comes from a variable into file names, and only
+      # a quoted literal stops that. `set -f` turns the expansion off, so the patterns reach BenchmarkDotNet as they are
+      # and the spaces between them still split them into separate arguments.
       run: |
-        $filters = @($Env:BENCHMARK_FILTER -split '\s+' | Where-Object { $_ })
-        dotnet run --project tests/FSharp.Data.GraphQL.Benchmarks --configuration Release --no-launch-profile -- --filter @filters --job $Env:BENCHMARK_JOB --artifacts benchmark-results
-      shell: pwsh
+        set -f
+        dotnet run --project tests/FSharp.Data.GraphQL.Benchmarks --configuration Release --no-launch-profile -- --filter $BENCHMARK_FILTER --job "$BENCHMARK_JOB" --artifacts benchmark-results
+      shell: bash
 
     - name: Add the results to the summary of the run
       if: ${{ !cancelled() }}
