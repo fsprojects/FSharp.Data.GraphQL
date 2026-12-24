@@ -56,7 +56,7 @@ module SchemaDefinition =
                 fun () -> [
                     Define.Field ("id", StringType, resolve = (fun _ person -> person.Id))
                     Define.Field ("name", Nullable StringType, resolve = (fun _ person -> person.Name))
-                    Define.Field ("homePlanet", StringType)
+                    Define.Field ("homePlanet", Nullable StringType, resolve = (fun _ person -> person.HomePlanet))
                     Define.Field(
                             "friends",
                             Nullable (ListOf (Nullable Person)),

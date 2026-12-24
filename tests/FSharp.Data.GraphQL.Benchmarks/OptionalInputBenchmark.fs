@@ -23,8 +23,6 @@ type Conversion = {
     // The name of the parameter in the results
     override this.ToString () = this.Name
 
-[<Config(typeof<GraphQLBenchConfig>)>]
-[<SimpleJob>]
 type OptionalConversionBenchmark () =
 
     member _.Conversions = [|
@@ -145,8 +143,6 @@ type private OptionalInputRequest (query : string, variablesJson : string) =
         // The time of a rejected request says nothing of its input values
         | content -> failwith $"Expected the data without errors, but got %A{content}"
 
-[<Config(typeof<GraphQLBenchConfig>)>]
-[<SimpleJob>]
 type OptionalInputBenchmark () =
 
     let literalNumbers = OptionalInputRequest ($"{{ numbers(values: %s{OptionalInputs.numbersJson}) }}", "{}")
