@@ -394,3 +394,4 @@
 * The limit on the number of errors that validation reports before it stops is the optional `maxValidationErrors` argument of the `Executor` constructor, of type `voption<int>`: it is `DocumentLimitsDefaults.MaxValidationErrors` (128) when omitted, and must be positive, or the constructor throws `ArgumentOutOfRangeException`. A server that wants a client to see more of the errors of a document, or fewer, passes another number. The results that a validation cache holds are kept per limit, so executors with different limits can share one cache
 * Fixed validation error accumulation, which was quadratic in the number of errors
 * Added `AstError.Create`, which creates a validation error
+* Fixed validation checking a field of a fragment again for every spread that selects it, and comparing the same two fields again on every path of spreads that leads to them, which grew exponentially with the nesting of the spreads
