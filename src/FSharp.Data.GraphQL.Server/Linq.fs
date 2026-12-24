@@ -619,14 +619,15 @@ let private ignoringNull (apply : ArgApplication) : ArgApplication =
 /// The applicators of the arguments that have a meaning of their own. An applicator of the caller is not wrapped: it gets a null
 /// as any other value
 let private defaultArgApplicators: Map<string, ArgApplication> =
-    Map.ofList [
+    Map.ofArray [|
         "id", applyId
         "orderby", applyOrderBy
         "orderbydesc", applyOrderByDesc
         "skip", applySkip
         "take", applyTake
         "first", applyFirst
-        "last", applyLast ]
+        "last", applyLast
+    |]
     |> Map.map (fun _ apply -> ignoringNull apply)
 
 /// Builds the tracker of an execution info, without the variables of the request when the caller gives none

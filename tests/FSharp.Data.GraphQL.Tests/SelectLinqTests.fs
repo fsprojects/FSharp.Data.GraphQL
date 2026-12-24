@@ -353,7 +353,7 @@ let ``LINQ interpreter gives a null arg to an applicator of the caller`` () =
             values.Add callable.Argument.Value
             expression
 
-    data.AsQueryable().Apply (plan.["people"], getMockInputContext, applicators = Map.ofList [ "take", record ])
+    data.AsQueryable().Apply (plan.["people"], getMockInputContext, applicators = Map.ofArray [| "take", record |])
     |> Seq.length
     |> equals 3
     Assert.Single values |> Assert.Null
