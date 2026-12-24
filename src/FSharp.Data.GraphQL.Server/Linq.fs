@@ -609,6 +609,15 @@ and private constructCollection argApplicators tracker (inParam: Expression) : E
         | None -> acc) call
     final
 
+/// Makes an applicator leave the expression as it is when its argument is a null, which asks for nothing
+let private ignoringNull (apply : ArgApplication) : ArgApplication =
+    fun expression callable ->
+        match callable.Argument.Value with
+        | null -> expression
+        | _ -> apply expression callable
+
+/// The applicators of the arguments that have a meaning of their own. An applicator of the caller is not wrapped: it gets a null
+/// as any other value
 let private defaultArgApplicators: Map<string, ArgApplication> =
     Map.ofList [
         "id", applyId
@@ -618,6 +627,7 @@ let private defaultArgApplicators: Map<string, ArgApplication> =
         "take", applyTake
         "first", applyFirst
         "last", applyLast ]
+    |> Map.map (fun _ apply -> ignoringNull apply)
 
 /// Builds the tracker of an execution info, without the variables of the request when the caller gives none
 let private buildTracker inputContext (vars : ImmutableDictionary<string, obj> voption) (info : ExecutionInfo) : Tracker =
@@ -683,12 +693,17 @@ type System.Linq.IQueryable<'Source> with
     /// <para>- `first`/`after` returning slice of the collection, ordered by id with id greater than provided in after param.</para>
     /// <para>- `last`/`before` returning slice of the collection, ordered by id descending with id less than provided in after param.</para>
     /// </para>
+    /// <para>
+    /// An argument that the query gives <see langword="null"/>, or whose variable has it, asks for nothing, so the built-in
+    /// applicators leave the query as it is. An applicator of the caller gets the <see langword="null"/> as any other value.
+    /// </para>
     /// </summary>
     /// <param name="info">Execution info data to be applied on the queryable.</param>
     /// <param name="inputContext">Provider for getting input execution context.</param>
     /// <param name="variables">
     /// The variables of the request, such as <see cref="ResolveFieldContext.Variables"/>, which the arguments that refer to
-    /// variables are read with. Without them such an argument fails with an <see cref="T:System.ArgumentException"/>.
+    /// variables are read with: a variable that they do not hold is one that the request omits, and gives no value. Without them
+    /// such an argument fails with an <see cref="T:System.ArgumentException"/>.
     /// </param>
     /// <param name="applicators">Map of applicators used to define LINQ expression mutations based on GraphQL arguments.</param>
     member this.Apply(info: ExecutionInfo, inputContext : InputExecutionContextProvider, ?variables: ImmutableDictionary<string, obj>, ?applicators: Map<string, ArgApplication>) : IQueryable<'Source> =

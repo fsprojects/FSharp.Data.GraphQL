@@ -5,6 +5,7 @@ module FSharp.Data.GraphQL.Tests.LinqTests
 
 open Xunit
 open System
+open System.Collections.Immutable
 open System.Linq
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Linq
@@ -91,7 +92,10 @@ let schema =
                     "somePeople",
                     ListOf Person,
                     "",
-                    [ Define.Input ("ids", Nullable (ListOf IDType)) ],
+                    [
+                        Define.Input ("take", Nullable IntType, defaultValue = Some 1)
+                        Define.Input ("ids", Nullable (ListOf IDType))
+                    ],
                     fun ctx () -> data.AsQueryable().Apply (ctx.ExecutionInfo, getMockInputContext)
                 )
             ]
@@ -305,6 +309,51 @@ let ``LINQ interpreter works with orderByDesc arg``() =
                        (7, "Jeneffer")
                        (4, "Ben") ]
 
+
+[<Theory>]
+[<InlineData("people", "{ people(id: null) { id } }", "4,2,7")>]
+[<InlineData("people", "{ people(skip: null) { id } }", "4,2,7")>]
+[<InlineData("people", "{ people(take: null) { id } }", "4,2,7")>]
+[<InlineData("people", "{ people(orderBy: null, orderByDesc: null) { id } }", "4,2,7")>]
+[<InlineData("somePeople", "{ somePeople { id } }", "4")>]
+let ``LINQ interpreter applies nothing for a null arg`` (field : string, query : string, expected : string) =
+    let plan = schemaProcessor.CreateExecutionPlanOrFail query
+    let people = data.AsQueryable().Apply (plan.[field], getMockInputContext)
+    String.Join (",", people |> Seq.map _.ID)
+    |> equals expected
+
+[<Theory>]
+[<InlineData("somePeople", "query($take: Int) { somePeople(take: $take) { id } }", true, "4,2,7")>]
+[<InlineData("somePeople", "query($take: Int) { somePeople(take: $take) { id } }", false, "4")>]
+[<InlineData("people", "query($take: Int) { people(take: $take) { id } }", true, "4,2,7")>]
+[<InlineData("people", "query($take: Int) { people(take: $take) { id } }", false, "4,2,7")>]
+let ``LINQ interpreter tells a null variable arg from an omitted one``
+    (field : string, query : string, sendsNull : bool, expected : string)
+    =
+    let plan = schemaProcessor.CreateExecutionPlanOrFail query
+    let variables : ImmutableDictionary<string, obj> =
+        if sendsNull then
+            ImmutableDictionary.Empty.Add ("take", null)
+        else
+            ImmutableDictionary.Empty
+    let people = data.AsQueryable().Apply (plan.[field], getMockInputContext, variables)
+    String.Join (",", people |> Seq.map _.ID)
+    |> equals expected
+
+[<Fact>]
+let ``LINQ interpreter gives a null arg to an applicator of the caller`` () =
+    let plan = schemaProcessor.CreateExecutionPlanOrFail "{ people(take: null) { id } }"
+    let values = ResizeArray<obj> ()
+    let record : ArgApplication =
+        fun expression callable ->
+            values.Add callable.Argument.Value
+            expression
+
+    data.AsQueryable().Apply (plan.["people"], getMockInputContext, applicators = Map.ofList [ "take", record ])
+    |> Seq.length
+    |> equals 3
+    Assert.Single values |> Assert.Null
+
 [<Theory>]
 [<InlineData("people", "query($take: Int) { people(take: $take) { id } }", "take")>]
 [<InlineData("somePeople", "query($id: ID!) { somePeople(ids: [$id]) { id } }", "ids")>]
@@ -321,8 +370,9 @@ let ``LINQ interpreter needs the variables of the request for an arg that refers
 [<Fact>]
 let ``LINQ interpreter applies to a resolver that returns the query itself`` () =
     let result = sync <| schemaProcessor.AsyncExecute ("{ somePeople { id } }", getMockInputContext)
-    let everybody = [| "4"; "2"; "7" |] |> Array.map (fun personId -> NameValueLookup.ofList [ "id", personId ])
+    // The take argument of the field defaults to 1
+    let taken = [| NameValueLookup.ofList [ "id", "4" ] |]
 
     ensureDirect result <| fun data errors ->
         empty errors
-        data |> equals (NameValueLookup.ofList [ "somePeople", everybody ])
+        data |> equals (NameValueLookup.ofList [ "somePeople", taken ])
