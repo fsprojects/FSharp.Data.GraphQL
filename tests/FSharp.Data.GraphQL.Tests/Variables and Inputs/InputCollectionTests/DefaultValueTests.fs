@@ -182,7 +182,7 @@ let ``Omitted variables must leave the mandatory fields of a literal input objec
         "query Defaults($items: [Int!], $count: Int) { mandatory(input: { items: $items, count: $count }) }"
 
     executeOn schema.Value query "{}"
-    |> ensureData (NameValueLookup.ofList [ "mandatory", upcast "List`1: 1, 2 | 5" ])
+    |> ensureData (NameValueLookup.ofList [ "mandatory", "List`1: 1, 2 | 5" ])
 
 [<Fact>]
 let ``Null variables must be rejected as the mandatory fields of a literal input object that have defaults`` () =

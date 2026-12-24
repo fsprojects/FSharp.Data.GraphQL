@@ -227,10 +227,10 @@ let ``Connection doesn't allow to use List node type`` () = throws<Exception> (f
 let ``Connection starts from the beginning when the cursor is null`` () =
     let expected =
         NameValueLookup.ofList [
-            "strings", upcast NameValueLookup.ofList [
-                "edges", upcast [
-                    box <| NameValueLookup.ofList [ "node", upcast "one" ]
-                    upcast NameValueLookup.ofList [ "node", upcast "two" ]
+            "strings", NameValueLookup.ofList [
+                "edges", [
+                    NameValueLookup.ofList [ "node", "one" ]
+                    NameValueLookup.ofList [ "node", "two" ]
                 ]
             ]
         ]
@@ -239,7 +239,7 @@ let ``Connection starts from the beginning when the cursor is null`` () =
         match result with
         | Direct (ValueSome data, errors) ->
             empty errors
-            data |> equals (upcast expected)
+            data |> equals expected
         | Direct (ValueNone, _) -> fail "Expected a Direct GQLResponse with data"
         | _ -> fail "Expected a Direct GQLResponse"
 

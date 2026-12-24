@@ -248,7 +248,7 @@ let private schema =
 
 let private ensureResult (field : string) (expected : string) (query : string) (variables : string) =
     executeOn schema.Value query variables
-    |> ensureData (NameValueLookup.ofList [ field, upcast expected ])
+    |> ensureData (NameValueLookup.ofList [ field, expected ])
 
 let private ensureNullable = ensureResult "nullable"
 
@@ -453,7 +453,7 @@ let ``Omitted and null variables must be rejected as mandatory field of a scalar
 let ``Omitted and null variables must be rejected as mandatory item of a list of a scalar that is an option itself`` (variables : string) =
     let query = "query Number($number: MaybeNumber) { optionScalarList(values: [$number]) }"
     executeWithoutValidation query """{ "number": "5" }"""
-    |> ensureData (NameValueLookup.ofList [ "optionScalarList", upcast "FSharpList`1: Some(5)" ])
+    |> ensureData (NameValueLookup.ofList [ "optionScalarList", "FSharpList`1: Some(5)" ])
 
     ensureRequestError (executeWithoutValidation query variables)
     <| fun errors ->
