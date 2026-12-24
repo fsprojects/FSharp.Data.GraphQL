@@ -1,12 +1,21 @@
 module FSharp.Data.GraphQL.Tests.ReflectionHelperTests
 
 open System
+open System.Collections
+open System.Linq
 open System.Text.Json.Serialization
 open Xunit
 
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Parser
 open FSharp.Data.GraphQL.Types
+
+[<Theory>]
+[<InlineData(typeof<IQueryable>)>]
+[<InlineData(typeof<ArrayList>)>]
+let ``A query or a sequence without the generic interface must have no item type`` (sequenceType : Type) =
+    Gen.(|Queryable|_|) sequenceType |> equals ValueNone
+    Gen.(|Enumerable|_|) sequenceType |> equals ValueNone
 
 [<Fact>]
 let ``Option type checks must recognize the generic types, but not arrays of them`` () =
