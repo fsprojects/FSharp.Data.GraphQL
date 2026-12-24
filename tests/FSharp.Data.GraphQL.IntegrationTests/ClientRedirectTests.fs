@@ -10,6 +10,7 @@ open System.Threading.Tasks
 open Microsoft.AspNetCore.Builder
 open Microsoft.AspNetCore.Hosting
 open Microsoft.AspNetCore.Http
+open Microsoft.Net.Http.Headers
 open Xunit
 
 open FSharp.Data.GraphQL
@@ -323,4 +324,34 @@ let ``The connection of a client keeps the headers of the caller from the server
     Assert.Equal<string> ([| ApiKey; ApiKey |], firstKeys)
     Assert.Equal<string> ([| "" |], secondKeys)
     Assert.Contains (HeroQuery, secondBody.Value, StringComparison.Ordinal)
+}
+
+[<Fact>]
+let ``The client does not take the credentials of an HttpClient of the caller to the server a redirect leads to`` () : Task = task {
+    // The Authorization header of each request that has reached the server the redirect leads to
+    let authorizations = ResizeArray<string> ()
+    let! struct (destination, destinationUrl) =
+        startServer (fun context ->
+            authorizations.Add (string context.Request.Headers.Authorization)
+            context.Response.StatusCode <- StatusCodes.Status401Unauthorized
+            context.Response.Headers.Append (HeaderNames.WWWAuthenticate, "Basic realm=\"destination\"")
+            Task.CompletedTask
+        )
+    use _ = destination
+    let! struct (server, serverUrl) =
+        startServer (fun context ->
+            context.Response.Redirect (destinationUrl.ToString (), permanent = false, preserveMethod = true)
+            Task.CompletedTask
+        )
+    use _ = server
+    // Credentials set without a scope answer the challenge of any server that the handler sends a request to
+    let handler =
+        new HttpClientHandler (AllowAutoRedirect = false, Credentials = NetworkCredential ("user", "password"))
+    use connection = new GraphQLClientConnection (new HttpClient (handler), true)
+    let request = { createRequestWithApiKey HeroQuery with ServerUrl = serverUrl.ToString () }
+
+    let! error = Assert.ThrowsAsync<HttpRequestException> (fun () -> send connection request)
+
+    Assert.Empty authorizations
+    Assert.Equal (Nullable HttpStatusCode.TemporaryRedirect, error.StatusCode)
 }
