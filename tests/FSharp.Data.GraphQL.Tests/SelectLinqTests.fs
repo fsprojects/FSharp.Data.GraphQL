@@ -317,6 +317,7 @@ let ``LINQ interpreter works with orderByDesc arg``() =
 [<InlineData("people", "{ people(take: null) { id } }", "4,2,7")>]
 [<InlineData("people", "{ people(orderBy: null, orderByDesc: null) { id } }", "4,2,7")>]
 [<InlineData("somePeople", "{ somePeople { id } }", "4")>]
+[<InlineData("somePeople", "{ somePeople(take: null) { id } }", "4,2,7")>]
 let ``LINQ interpreter applies nothing for a null arg`` (field : string, query : string, expected : string) =
     let plan = schemaProcessor.CreateExecutionPlanOrFail query
     let people = data.AsQueryable().Apply (plan.[field], getMockInputContext)
@@ -325,6 +326,7 @@ let ``LINQ interpreter applies nothing for a null arg`` (field : string, query :
 
 [<Theory>]
 [<InlineData("somePeople", "query($take: Int) { somePeople(take: $take) { id } }", """{ "take": 2 }""", "4,2")>]
+[<InlineData("somePeople", "query($take: Int) { somePeople(take: $take) { id } }", """{ "take": null }""", "4,2,7")>]
 [<InlineData("somePeople", "query($take: Int) { somePeople(take: $take) { id } }", "{}", "4")>]
 [<InlineData("people", "query($take: Int) { people(take: $take) { id } }", """{ "take": 2 }""", "4,2")>]
 [<InlineData("people", "query($take: Int) { people(take: $take) { id } }", """{ "take": null }""", "4,2,7")>]
