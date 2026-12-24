@@ -2775,6 +2775,72 @@ module Ast =
             |> ValidationResult.collect (checkVariablesDefinedInValue variableDefinitions reportUndefined)
         | _ -> Success
 
+    /// The variables that the values of the arguments of a field or of a directive refer to, at any depth
+    type private ReferencedVariables = {
+        /// Each reference, with the name of the argument that holds it, in the order of the values
+        References : struct (string * string)[]
+        /// The name of each referenced variable, once
+        Names : string[]
+    }
+
+    /// Finds the variables that the values of the arguments refer to
+    let private findReferencedVariables (arguments : Argument list) =
+        // Not sized: how many references the values hold is known only by walking them
+        let references = ResizeArray<struct (string * string)> ()
+        for argument in arguments do
+            // With no variable defined, the walk reports each reference, which is recorded here
+            argument.Value
+            |> checkVariablesDefinedInValue Set.empty (fun varName ->
+                references.Add (struct (argument.Name, varName))
+                Success
+            )
+            |> ignore
+        {
+            References = references.ToArray ()
+            Names =
+                references
+                |> Seq.map (fun (struct (_, varName)) -> varName)
+                |> Seq.distinct
+                |> Seq.toArray
+        }
+
+    /// <summary>
+    /// Gives the error that <paramref name="reportUndefined"/> creates from the names of the argument and of the variable for
+    /// each reference of the arguments to a variable that the operation does not define.
+    /// </summary>
+    /// <remarks>
+    /// A fragment is looked into by every operation that spreads it, while the values of its arguments are the same for all of
+    /// them, so they are walked once: <paramref name="referenced"/> keeps what was found, by the list of the arguments.
+    /// </remarks>
+    let private checkVariablesDefinedInArguments
+        (referenced : Dictionary<Argument list, ReferencedVariables>)
+        (variableDefinitions : Set<string>)
+        (reportUndefined : string -> string -> ValidationResult<GQLProblemDetails>)
+        (arguments : Argument list)
+        =
+        if arguments.IsEmpty then
+            Success
+        else
+            let variables =
+                match referenced.TryGetValue arguments with
+                | true, variables -> variables
+                | false, _ ->
+                    let variables = findReferencedVariables arguments
+                    referenced.Add (arguments, variables)
+                    variables
+            // The references can be many more than the names, so they are gone through only when one of the names is undefined,
+            // which gives an error
+            if variables.Names |> Array.forall variableDefinitions.Contains then
+                Success
+            else
+                variables.References
+                |> ValidationResult.collect (fun (struct (argumentName, varName)) ->
+                    if variableDefinitions.Contains varName then
+                        Success
+                    else
+                        reportUndefined argumentName varName
+                )
+
     /// What a directive is on, which the error of a variable that the directive refers to names
     [<Struct>]
     type private DirectiveOwner =
@@ -2784,26 +2850,24 @@ module Ast =
         | OfFragmentDefinition of fragment : string
 
     let private checkVariablesDefinedInDirective
+        (referenced : Dictionary<Argument list, ReferencedVariables>)
         (variableDefinitions : Set<string>)
         (path : FieldPath)
         (owner : DirectiveOwner)
         (directive : Directive)
         =
         directive.Arguments
-        |> ValidationResult.collect (fun arg ->
-            arg.Value
-            |> checkVariablesDefinedInValue variableDefinitions (fun varName ->
-                // The path cannot name the owner: it is empty for an inline fragment at the root of an anonymous operation
-                let ownerDescription =
-                    match owner with
-                    | OfField field -> $"field with alias or name '%s{field}'"
-                    | OfInlineFragment -> "an inline fragment"
-                    | OfFragmentSpread spread -> $"fragment spread '%s{spread}'"
-                    | OfFragmentDefinition fragment -> $"fragment '%s{fragment}'"
-                AstError.AsResult (
-                    $"A variable '%s{varName}' is referenced in an argument '%s{arg.Name}' of directive '%s{directive.Name}' of %s{ownerDescription}, but that variable is not defined in the operation.",
-                    path
-                )
+        |> checkVariablesDefinedInArguments referenced variableDefinitions (fun argumentName varName ->
+            // The path cannot name the owner: it is empty for an inline fragment at the root of an anonymous operation
+            let ownerDescription =
+                match owner with
+                | OfField field -> $"field with alias or name '%s{field}'"
+                | OfInlineFragment -> "an inline fragment"
+                | OfFragmentSpread spread -> $"fragment spread '%s{spread}'"
+                | OfFragmentDefinition fragment -> $"fragment '%s{fragment}'"
+            AstError.AsResult (
+                $"A variable '%s{varName}' is referenced in an argument '%s{argumentName}' of directive '%s{directive.Name}' of %s{ownerDescription}, but that variable is not defined in the operation.",
+                path
             )
         )
 
@@ -2830,22 +2894,20 @@ module Ast =
     /// </remarks>
     let private getVariableDefinitionChecks
         (fragments : IReadOnlyDictionary<string, FragmentDefinition>)
+        (referenced : Dictionary<Argument list, ReferencedVariables>)
         (variableDefinitions : Set<string>)
         (path : FieldPath)
         (selections : Selection list)
         : (unit -> ValidationResult<GQLProblemDetails>) seq =
         let checkDirectives (path : FieldPath) (owner : DirectiveOwner) (directives : Directive list) () =
             directives
-            |> ValidationResult.collect (checkVariablesDefinedInDirective variableDefinitions path owner)
+            |> ValidationResult.collect (checkVariablesDefinedInDirective referenced variableDefinitions path owner)
         let checkArguments (path : FieldPath) (field : Field) () =
             field.Arguments
-            |> ValidationResult.collect (fun arg ->
-                arg.Value
-                |> checkVariablesDefinedInValue variableDefinitions (fun varName ->
-                    AstError.AsResult (
-                        $"A variable '$%s{varName}' is referenced in argument '%s{arg.Name}' of field with alias or name '%s{field.AliasOrName}', but that variable is not defined in the operation.",
-                        path
-                    )
+            |> checkVariablesDefinedInArguments referenced variableDefinitions (fun argumentName varName ->
+                AstError.AsResult (
+                    $"A variable '$%s{varName}' is referenced in argument '%s{argumentName}' of field with alias or name '%s{field.AliasOrName}', but that variable is not defined in the operation.",
+                    path
                 )
             )
         seq {
@@ -2887,6 +2949,8 @@ module Ast =
         for fragment in fragmentDefinitions do
             if not (fragments.ContainsKey fragment.Name.Value) then
                 fragments.Add (fragment.Name.Value, fragment)
+        // Not sized: how many lists of arguments the operations reach is known only by going through them
+        let referenced = Dictionary<Argument list, ReferencedVariables> (HashIdentity.Reference)
         ctx.Document.Definitions
         |> ValidationResult.collect (function
             | OperationDefinition def ->
@@ -2896,7 +2960,7 @@ module Ast =
                     |> Seq.map _.VariableName
                     |> Set.ofSeq
                 def.SelectionSet
-                |> getVariableDefinitionChecks fragments varNames path
+                |> getVariableDefinitionChecks fragments referenced varNames path
                 |> ValidationResult.collect (fun check -> check ())
             | _ -> Success)
 

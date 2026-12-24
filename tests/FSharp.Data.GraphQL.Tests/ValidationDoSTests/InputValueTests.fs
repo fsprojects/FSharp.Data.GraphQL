@@ -40,6 +40,27 @@ let ``Validation of a list argument selected by many operations checks its liter
     result |> equals Success
     Assert.InRange (allocated, 0L, allocationBudget)
 
+[<Fact>]
+let ``Variables defined rule walks the values of a field selected by many operations once`` () =
+    // Each of the operations has to define the variable that follows a thousand literals in the list
+    let items = String.Join (", ", Seq.replicate 1_000 """{ name: "x" }""")
+    let operations = String.Join (" ", Seq.init 1_000 (fun i -> $"query Q%i{i}($v: Item) {{ ...F }}"))
+    let context = getContext $"%s{operations} fragment F on Query {{ items(x: [%s{items}, $v]) }}"
+    let struct (result, allocated) =
+        runIsolated (fun () -> allocatedBy (fun () -> validateVariablesUsesDefined context))
+    result |> equals Success
+    Assert.InRange (allocated, 0L, allocationBudget)
+
+[<Fact>]
+let ``Variables defined rule reports the references of a shared field in each operation that lacks the variable`` () =
+    // What the field refers to is found once, while each of the operations has variables of its own
+    let message =
+        "A variable '$v' is referenced in argument 'x' of field with alias or name 'list', but that variable is not defined in the operation."
+    getContext "query A($v: Int) { ...F } query B { ...F } query C($v: Int) { ...F } fragment F on Query { list(x: [$v, 1, $v]) }"
+    |> validateVariablesUsesDefined
+    |> errorMessages
+    |> equals [| message; message |]
+
 let private nonConstantDefaultMessage (variable : string) =
     $"A variable '$%s{variable}' has a default value that refers to a variable. A default value must be a constant."
 
