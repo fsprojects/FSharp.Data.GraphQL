@@ -251,8 +251,9 @@ type Schema<'Root> (query: ObjectDef<'Root>, [<Struct>] ?mutation: ObjectDef<'Ro
             |> ValueOption.bind (ValueLiterals.tryPrint schemaConfig.JsonOptions inputDef.TypeDef)
         { Name = inputDef.Name
           Description = inputDef.Description
-          // The default value makes the input optional, but not nullable
-          Type = introspectTypeRef false namedTypes inputDef.TypeDef
+          // The default value makes the input optional, but not nullable. Without a literal of the default value to publish,
+          // only as nullable does the input stay optional for clients
+          Type = introspectTypeRef (inputDef.DefaultValue.IsSome && defaultValue.IsNone) namedTypes inputDef.TypeDef
           DefaultValue = defaultValue }
 
     let introspectField (namedTypes: Map<string, IntrospectionTypeRef>) (fdef: FieldDef) =
