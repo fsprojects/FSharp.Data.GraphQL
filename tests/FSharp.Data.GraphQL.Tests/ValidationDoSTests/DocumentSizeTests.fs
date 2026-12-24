@@ -121,7 +121,7 @@ let ``Document size counts every definition with its fragment spreads inlined`` 
 let ``Selection limit accepts a document at the limit and rejects a bigger one`` () =
     let validateWithLimit =
         Parser.parse
-        >> validateDocumentWithLimits 16 128 introspectionSchema
+        >> validateDocumentWithLimits 16 128 DocumentLimitsDefaults.MaxValidationErrors introspectionSchema
 
     validateWithLimit apolloQuery |> equals Success
     validateWithLimit apolloBiggerQuery

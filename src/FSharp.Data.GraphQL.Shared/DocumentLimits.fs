@@ -26,3 +26,14 @@ let MaxNestingDepth = 128
 /// </summary>
 [<Literal>]
 let MaxRecursiveSelections = 25_000
+
+/// <summary>
+/// The default maximum number of errors that the validation of a document reports before it stops, which an executor changes
+/// with its <c>maxValidationErrors</c> argument.
+/// <para>
+/// Validation stops once it has found more errors than the limit, and then reports the first ones, up to the limit, followed
+/// by an error saying that the validation was aborted. Finding the errors stops as well, not only reporting them.
+/// </para>
+/// </summary>
+[<Literal>]
+let MaxValidationErrors = 128

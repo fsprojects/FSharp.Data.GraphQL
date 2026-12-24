@@ -60,11 +60,43 @@ type ExecutorMiddleware([<Struct>] ?compile, [<Struct>] ?postCompile, [<Struct>]
         member _.PlanOperation = plan
         member _.ExecuteOperationAsync = execute
 
+/// <summary>
 /// The standard schema executor.
 /// It compiles the schema and offers an interface for planning and executing queries.
 /// The execution process can be customized through usage of middlewares.
-/// An optional pre-existing validation cache can be supplied.  If not, one is created and used internally.
-type Executor<'Root>(schema: ISchema<'Root>, middlewares : IExecutorMiddleware seq, [<Optional>] validationCache : IValidationResultCache voption) =
+/// </summary>
+type Executor<'Root>
+    /// <param name="schema">The schema to compile, and to plan and execute operations on.</param>
+    /// <param name="middlewares">
+    /// The middlewares that customize the compilation of the schema, and the planning and the execution of operations.
+    /// </param>
+    /// <param name="validationCache">An optional pre-existing validation cache. If not supplied, one is created and used internally.</param>
+    /// <param name="maxValidationErrors">
+    /// The number of errors that the validation of a document reports. Validation stops once it has found more errors than that,
+    /// and reports the first ones followed by an error saying that it was aborted. It must be positive.
+    /// If not supplied, it is <see cref="DocumentLimitsDefaults.MaxValidationErrors"/>.
+    /// </param>
+    (
+        schema : ISchema<'Root>,
+        middlewares : IExecutorMiddleware seq,
+        [<Optional>] validationCache : IValidationResultCache voption,
+        [<Optional>] maxValidationErrors : int voption
+    ) =
+    let maxValidationErrors = maxValidationErrors |> ValueOption.defaultValue DocumentLimitsDefaults.MaxValidationErrors
+
+    do
+        // With a limit of zero, validation would report no error but the one that says that it was aborted, and with a negative
+        // one it would fail to cut the errors down to the limit
+        if maxValidationErrors <= 0 then
+            raise (
+                ArgumentOutOfRangeException (
+                    nameof maxValidationErrors,
+                    maxValidationErrors,
+                    "The number of errors that the validation of a document reports must be positive."
+                )
+            )
+
+    // Created once the limit is accepted: the default cache starts a timer, which an executor that is rejected would leave running
     let validationCache = validationCache |> ValueOption.defaultWith (fun () -> upcast MemoryValidationResultCache())
 
     let fieldExecuteMap = FieldExecuteMap(compileField)
@@ -176,9 +208,11 @@ type Executor<'Root>(schema: ISchema<'Root>, middlewares : IExecutorMiddleware s
                             ErrorKind.Validation
                         )]
                 do!
-                    let schemaId = HashCode.Combine (schema.Introspected.GetHashCode(), acceptedLiteralsId)
+                    // The result of validation depends on the number of errors that it reports, so executors that have
+                    // different limits do not get the results of each other from a cache that they share
+                    let schemaId = HashCode.Combine (schema.Introspected.GetHashCode (), acceptedLiteralsId, maxValidationErrors)
                     let key = { DocumentId = documentId; SchemaId = schemaId }
-                    let producer = fun () -> validateDocumentAgainstSchema schema ast
+                    let producer = fun () -> Validation.Ast.validateDocumentAgainstSchemaWithMaxErrors maxValidationErrors schema ast
                     validationCache.GetOrAdd producer key
                 let planningCtx =
                     { Schema = schema
@@ -197,6 +231,21 @@ type Executor<'Root>(schema: ISchema<'Root>, middlewares : IExecutorMiddleware s
             )]
         }
         |> Result.mapError (fun errs -> struct (documentId, errs))
+
+    /// <summary>
+    /// Creates an executor that reports <see cref="DocumentLimitsDefaults.MaxValidationErrors"/> validation errors of a
+    /// document.
+    /// </summary>
+    /// <remarks>
+    /// Code that was compiled before the number of errors could be chosen calls this constructor, so it stays.
+    /// </remarks>
+    /// <param name="schema">The schema to compile, and to plan and execute operations on.</param>
+    /// <param name="middlewares">
+    /// The middlewares that customize the compilation of the schema, and the planning and the execution of operations.
+    /// </param>
+    /// <param name="validationCache">The validation cache to use, if there is one already; otherwise one is created.</param>
+    new (schema : ISchema<'Root>, middlewares : IExecutorMiddleware seq, validationCache : IValidationResultCache voption) =
+        Executor<'Root> (schema, middlewares, validationCache, ValueNone)
 
     new(schema) =
         Executor(schema, middlewares = Seq.empty)

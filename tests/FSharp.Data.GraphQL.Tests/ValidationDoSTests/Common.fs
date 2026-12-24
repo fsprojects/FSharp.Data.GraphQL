@@ -68,3 +68,12 @@ let errorMessages (result : ValidationResult<GQLProblemDetails>) =
     | Success ->
         fail "Expected validation errors, but the document is valid."
         [||]
+
+/// The bytes the current thread allocates while the function runs
+let allocatedBy (f : unit -> 'T) : struct ('T * int64) =
+    let before = GC.GetAllocatedBytesForCurrentThread ()
+    let result = f ()
+    struct (result, GC.GetAllocatedBytesForCurrentThread () - before)
+
+/// What validation may allocate for the documents of these tests, far less than the gigabytes that a quadratic one allocates
+let allocationBudget = 64L * 1024L * 1024L
