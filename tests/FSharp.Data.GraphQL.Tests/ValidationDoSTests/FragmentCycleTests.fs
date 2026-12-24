@@ -101,6 +101,15 @@ let ``Variable usage rule does not overflow the stack on a ring of deeply nested
     actual |> equals Success
 
 [<Fact>]
+let ``Variables defined rule does not overflow the stack on a ring of deeply nested fragments`` () =
+    // The rule looks into each fragment where it is spread, so it goes through the whole ring
+    let context =
+        fragmentRing "query Q($a: Boolean!) { ...F0 }" AstValidationTests.Query.Name 99 120
+        |> AstValidationTests.getContext
+    let actual = runIsolated (fun () -> validateVariablesUsesDefined context)
+    actual |> equals Success
+
+[<Fact>]
 let ``Validation reports no field without a selection set for one that only spreads a cycle`` () =
     // The spread of a fragment that forms a cycle is not inlined, so the inlined selection set of `me` is empty
     validate "{ me { ...F } } fragment F on User { id ...F }"

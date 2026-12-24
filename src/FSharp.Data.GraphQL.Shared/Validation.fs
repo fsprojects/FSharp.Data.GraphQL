@@ -1872,61 +1872,77 @@ module Ast =
             )
         )
 
+    /// What is left to look into of the walk of an operation for the variables that it has to define
+    [<Struct>]
+    type private PendingVariableCheck =
+        | PendingSelections of selections : Selection list * selectionsPath : FieldPath
+        | PendingDirectives of directives : Directive list * owner : DirectiveOwner * directivesPath : FieldPath
+
     /// <summary>
-    /// Looks for the variables that the selection and the fragments that it spreads refer to, and gives an error for each one that
-    /// the operation does not define.
+    /// The checks of the variables that the selections and the fragments that they spread refer to, in the order of the document:
+    /// each gives an error for each variable that it looks at and the operation does not define.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// A variable that a fragment refers to has to be defined by every operation that spreads the fragment, so the fragments are
-    /// looked into where they are spread, with the path of the spread. <paramref name="spreadFragments"/> holds the names of those
-    /// that the operation has looked into already: a fragment is looked into once for the operation, whatever the number of spreads
-    /// that name it, and the fragments that spread one another in a cycle end there.
+    /// looked into where they are spread, with the path of the spread. A fragment is looked into once for the operation, whatever
+    /// the number of spreads that name it, and the fragments that spread one another in a cycle end there.
+    /// </para>
+    /// <para>
+    /// What is left to look into is kept in a stack of its own, not in the call stack, which a long chain or ring of fragments
+    /// would overflow.
+    /// </para>
     /// </remarks>
-    let rec private checkVariablesDefinedInSelection
+    let private getVariableDefinitionChecks
         (fragments : IReadOnlyDictionary<string, FragmentDefinition>)
-        (spreadFragments : HashSet<string>)
         (variableDefinitions : Set<string>)
         (path : FieldPath)
-        =
-        function
-        | Field field ->
-            let path = box field.AliasOrName :: path
-            let variablesValid =
-                field.Arguments
-                |> ValidationResult.collect (fun arg ->
-                    arg.Value
-                    |> checkVariablesDefinedInValue variableDefinitions (fun varName ->
-                        AstError.AsResult (
-                            $"A variable '$%s{varName}' is referenced in argument '%s{arg.Name}' of field with alias or name '%s{field.AliasOrName}', but that variable is not defined in the operation.",
-                            path
-                        )
+        (selections : Selection list)
+        : (unit -> ValidationResult<GQLProblemDetails>) seq =
+        let checkDirectives (path : FieldPath) (owner : DirectiveOwner) (directives : Directive list) () =
+            directives
+            |> ValidationResult.collect (checkVariablesDefinedInDirective variableDefinitions path owner)
+        let checkArguments (path : FieldPath) (field : Field) () =
+            field.Arguments
+            |> ValidationResult.collect (fun arg ->
+                arg.Value
+                |> checkVariablesDefinedInValue variableDefinitions (fun varName ->
+                    AstError.AsResult (
+                        $"A variable '$%s{varName}' is referenced in argument '%s{arg.Name}' of field with alias or name '%s{field.AliasOrName}', but that variable is not defined in the operation.",
+                        path
                     )
                 )
-            variablesValid
-            @@ (field.SelectionSet
-                |> ValidationResult.collect (checkVariablesDefinedInSelection fragments spreadFragments variableDefinitions path))
-            @@ (field.Directives
-                |> ValidationResult.collect (checkVariablesDefinedInDirective variableDefinitions path (OfField field.AliasOrName)))
-        | InlineFragment frag ->
-            let variablesValid =
-                frag.SelectionSet
-                |> ValidationResult.collect (checkVariablesDefinedInSelection fragments spreadFragments variableDefinitions path)
-            variablesValid
-            @@ (frag.Directives
-                |> ValidationResult.collect (checkVariablesDefinedInDirective variableDefinitions path OfInlineFragment))
-        | FragmentSpread spread ->
-            let spreadValid =
-                spread.Directives
-                |> ValidationResult.collect (checkVariablesDefinedInDirective variableDefinitions path (OfFragmentSpread spread.Name))
-            match fragments.TryGetValue spread.Name with
-            | true, fragment when spreadFragments.Add spread.Name ->
-                spreadValid
-                @@ (fragment.SelectionSet
-                    |> ValidationResult.collect (checkVariablesDefinedInSelection fragments spreadFragments variableDefinitions path))
-                @@ (fragment.Directives
-                    |> ValidationResult.collect (checkVariablesDefinedInDirective variableDefinitions path (OfFragmentDefinition spread.Name)))
-            // A fragment that the document does not define is reported by the rule of the spreads
-            | _ -> spreadValid
+            )
+        seq {
+            let spreadFragments = HashSet<string> (StringComparer.Ordinal)
+            // Not sized: how deep the selections and the spreads of an operation go is known only by the walk
+            let pending = Stack<PendingVariableCheck> ()
+            pending.Push (PendingSelections (selections, path))
+            while pending.Count > 0 do
+                // What is pushed last is looked into first, so what follows is pushed below what comes before it
+                match pending.Pop () with
+                | PendingSelections ([], _) -> ()
+                | PendingSelections (selection :: following, path) ->
+                    pending.Push (PendingSelections (following, path))
+                    match selection with
+                    | Field field ->
+                        let path = box field.AliasOrName :: path
+                        pending.Push (PendingDirectives (field.Directives, OfField field.AliasOrName, path))
+                        pending.Push (PendingSelections (field.SelectionSet, path))
+                        yield checkArguments path field
+                    | InlineFragment frag ->
+                        pending.Push (PendingDirectives (frag.Directives, OfInlineFragment, path))
+                        pending.Push (PendingSelections (frag.SelectionSet, path))
+                    | FragmentSpread spread ->
+                        yield checkDirectives path (OfFragmentSpread spread.Name) spread.Directives
+                        match fragments.TryGetValue spread.Name with
+                        | true, fragment when spreadFragments.Add spread.Name ->
+                            pending.Push (PendingDirectives (fragment.Directives, OfFragmentDefinition spread.Name, path))
+                            pending.Push (PendingSelections (fragment.SelectionSet, path))
+                        // A fragment that the document does not define is reported by the rule of the spreads
+                        | _ -> ()
+                | PendingDirectives (directives, owner, path) -> yield checkDirectives path owner directives
+        }
 
     let internal validateVariablesUsesDefined (ctx : ValidationContext) =
         let fragmentDefinitions = getFragmentDefinitions ctx.Document
@@ -1944,9 +1960,9 @@ module Ast =
                     def.VariableDefinitions
                     |> Seq.map _.VariableName
                     |> Set.ofSeq
-                let spreadFragments = HashSet<string> (StringComparer.Ordinal)
                 def.SelectionSet
-                |> ValidationResult.collect (checkVariablesDefinedInSelection fragments spreadFragments varNames path)
+                |> getVariableDefinitionChecks fragments varNames path
+                |> ValidationResult.collect (fun check -> check ())
             | _ -> Success)
 
     let private argumentsContains (name : string) (args : Argument list) =
