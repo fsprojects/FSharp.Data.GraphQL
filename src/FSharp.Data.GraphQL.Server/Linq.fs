@@ -5,6 +5,7 @@ module FSharp.Data.GraphQL.Linq
 open System
 open System.Collections
 open System.Collections.Generic
+open System.Collections.Immutable
 open System.Linq
 open System.Linq.Expressions
 open FSharp.Data.GraphQL.Shared
@@ -97,10 +98,33 @@ let private mkTrack name src dst = { Name = Some name; ParentType = src; ReturnT
 /// Takes function with 2 parameters and applies them in reversed order
 let inline private flip fn a b = fn b a
 
-let inline private argVal inputContext vars argDef argOpt  =
+/// Tells whether a literal refers to a variable, wherever in it
+let rec private refersToVariable (value : Ast.InputValue) =
+    match value with
+    | Ast.VariableName _ -> true
+    | Ast.ListValue items -> items |> List.exists refersToVariable
+    | Ast.ObjectValue fields -> fields |> Map.exists (fun _ item -> refersToVariable item)
+    | _ -> false
+
+/// Gets the value that the query gives to an argument, or the default one of an argument that it leaves out. The variables are
+/// those of the request, and none when the caller gives none: an argument that refers to a variable cannot be read then
+let inline private argVal
+    inputContext
+    (vars : ImmutableDictionary<string, obj> voption)
+    (argDef : InputFieldDef)
+    (argOpt : Ast.Argument option)
+    =
     match argOpt with
     | Some arg ->
-        Execution.argumentValue inputContext vars argDef arg
+        let variables =
+            match vars with
+            | ValueSome variables -> variables
+            | ValueNone when refersToVariable arg.Value ->
+                invalidArg
+                    "variables"
+                    $"The argument '%s{argDef.Name}' refers to a variable, so the variables of the request are required, such as ResolveFieldContext.Variables."
+            | ValueNone -> ImmutableDictionary.Empty
+        Execution.argumentValue inputContext variables argDef arg
         // TODO: Improve error propagation
         |> Result.defaultWith (failwithf "%A")
         |> ValueSome
@@ -118,7 +142,6 @@ let rec private unwrapType =
     | other -> other.Type
 
 open System.Reflection
-open System.Collections.Immutable
 
 let private bindingFlags = BindingFlags.Instance|||BindingFlags.IgnoreCase|||BindingFlags.Public
 let private memberExpr (t: Type) name parameter =
@@ -596,6 +619,13 @@ let private defaultArgApplicators: Map<string, ArgApplication> =
         "first", applyFirst
         "last", applyLast ]
 
+/// Builds the tracker of an execution info, without the variables of the request when the caller gives none
+let private buildTracker inputContext (vars : ImmutableDictionary<string, obj> voption) (info : ExecutionInfo) : Tracker =
+    let ir = getTracks Set.empty info
+    let composed = compose inputContext vars ir
+    let (IR(_, trackers, children)) = composed
+    join trackers children |> Seq.head
+
 /// <summary>
 /// <para>
 /// Creates an intermediate representation of ExecutionInfo by
@@ -613,15 +643,12 @@ let private defaultArgApplicators: Map<string, ArgApplication> =
 /// and can can cause eager overfetching.
 /// </para>
 /// </summary>
-let rec tracker inputContext (vars: ImmutableDictionary<string, obj>) (info: ExecutionInfo) : Tracker  =
-    let ir = getTracks Set.empty info
-    let composed = compose inputContext vars ir
-    let (IR(_, trackers, children)) = composed
-    join trackers children |> Seq.head
+let tracker inputContext (vars: ImmutableDictionary<string, obj>) (info: ExecutionInfo) : Tracker  =
+    buildTracker inputContext (ValueSome vars) info
 
 let private toLinq info (query: IQueryable<'Source>) inputContext variables (argApplicators: Map<string, ArgApplication>) : IQueryable<'Source> =
     let parameter = Expression.Parameter (query.GetType())
-    let ir = tracker inputContext variables info
+    let ir = buildTracker inputContext variables info
     let expr = construct argApplicators ir parameter
     let compiled =
         match expr with
@@ -659,11 +686,14 @@ type System.Linq.IQueryable<'Source> with
     /// </summary>
     /// <param name="info">Execution info data to be applied on the queryable.</param>
     /// <param name="inputContext">Provider for getting input execution context.</param>
-    /// <param name="variables">Optional map with client-provided arguments used to resolve argument values.</param>
+    /// <param name="variables">
+    /// The variables of the request, such as <see cref="ResolveFieldContext.Variables"/>, which the arguments that refer to
+    /// variables are read with. Without them such an argument fails with an <see cref="T:System.ArgumentException"/>.
+    /// </param>
     /// <param name="applicators">Map of applicators used to define LINQ expression mutations based on GraphQL arguments.</param>
     member this.Apply(info: ExecutionInfo, inputContext : InputExecutionContextProvider, ?variables: ImmutableDictionary<string, obj>, ?applicators: Map<string, ArgApplication>) : IQueryable<'Source> =
         let apply =
             match applicators with
             | None -> defaultArgApplicators
             | Some a -> a |> Map.fold (fun acc key value -> Map.add (key.ToLowerInvariant()) value acc) defaultArgApplicators
-        toLinq info this inputContext (defaultArg variables ImmutableDictionary.Empty) apply
+        toLinq info this inputContext (ValueOption.ofOption variables) apply
