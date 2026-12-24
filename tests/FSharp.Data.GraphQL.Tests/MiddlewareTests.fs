@@ -1533,5 +1533,9 @@ let private executeLeaves (query : string) (variables : string) : IReadOnlyColle
 [<InlineData("{ tree { leaves(filter: null) { name } } }", "{}")>]
 [<InlineData("query Leaves($filter: ObjectListFilter) { tree { leaves(filter: $filter) { name } } }", "{}")>]
 [<InlineData("query Leaves($filter: ObjectListFilter) { tree { leaves(filter: $filter) { name } } }", """{ "filter": null }""")>]
-let ``Object list filter: Must return empty filter when there is no filter or it is null`` (query : string, variables : string) =
+// The only condition of these filters has a variable without a value, so nothing is left to filter by
+[<InlineData("query Leaves($name: String) { tree { leaves(filter: { name: $name }) { name } } }", "{}")>]
+[<InlineData("query Leaves($name: String) { tree { leaves(filter: { name: $name }) { name } } }", """{ "name": null }""")>]
+[<InlineData("query Leaves($name: String) { tree { leaves(filter: { not: { name: $name } }) { name } } }", "{}")>]
+let ``Object list filter: Must return empty filter when there is nothing to filter by`` (query : string, variables : string) =
     Assert.Single (executeLeaves query variables) |> equals ValueNone
