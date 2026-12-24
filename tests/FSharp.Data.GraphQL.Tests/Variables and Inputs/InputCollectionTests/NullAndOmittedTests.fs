@@ -6,6 +6,7 @@
 module FSharp.Data.GraphQL.Tests.InputCollectionTests.NullAndOmittedTests
 
 open System
+open System.Text.Json.Serialization
 open Xunit
 
 open FSharp.Data.GraphQL
@@ -40,6 +41,15 @@ let private sharedLimit = Define.Input ("limit", IntType, defaultValue = 5)
 type Shared = { Limit : int }
 
 let private sharedType = Define.InputObject<Shared>("Shared", [ sharedLimit ])
+
+/// Its skippable fields tell a missing value from a given one, and the second one tells a null as well
+type Patch = { Count : int Skippable; Limit : option<int> Skippable }
+
+let private patchType =
+    Define.InputObject<Patch>(
+        "Patch",
+        [ Define.SkippableInput ("count", IntType); Define.SkippableInput ("limit", Nullable IntType) ]
+    )
 
 /// A literal and a variable give the value of a nullable argument as it is, and its default is an option, so both are told
 let private describeLimit (limit : voption<obj>) =
@@ -225,6 +235,15 @@ let private schema =
                     let input = ctx.Arg<Shared> "input"
                     $"limit = %i{input.Limit}"
             )
+            Define.Field (
+                "patch",
+                StringType,
+                "",
+                [ Define.Input ("input", patchType) ],
+                fun ctx _ ->
+                    let input = ctx.Arg<Patch> "input"
+                    $"count = %A{input.Count}, limit = %A{input.Limit}"
+            )
         ]
 
 let private ensureResult (field : string) (expected : string) (query : string) (variables : string) =
@@ -286,6 +305,14 @@ let ``Omitted variable must leave fields of literal input object to their defaul
         "query Limited($count: Int, $limit: Int) { limits(input: { count: $count, limit: $limit }) }"
     ensureResult "limits" "count = Some 10, limit = 20" query "{}"
     ensureResult "limits" "count = Some 4, limit = 5" query """{ "count": 4, "limit": 5 }"""
+
+[<Fact>]
+let ``Omitted variable must skip skippable field of literal input object and null must not`` () =
+    let query = "query Patched($count: Int, $limit: Int) { patch(input: { count: $count, limit: $limit }) }"
+    ensureResult "patch" "count = Skip, limit = Skip" query "{}"
+    // A field of a type that is not an option has no value for a null
+    ensureResult "patch" "count = Skip, limit = Include None" query """{ "count": null, "limit": null }"""
+    ensureResult "patch" "count = Include 4, limit = Include (Some 5)" query """{ "count": 4, "limit": 5 }"""
 
 [<Fact>]
 let ``Null variable must not give nullable field of literal input object its default`` () =
