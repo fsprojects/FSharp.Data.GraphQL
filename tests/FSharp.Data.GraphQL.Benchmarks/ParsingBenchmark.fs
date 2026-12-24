@@ -93,7 +93,6 @@ let complexQuery = """query IntrospectionQuery {
 
 open BenchmarkDotNet.Attributes
 
-[<Config(typeof<GraphQLBenchConfig>)>]
 type ParsingBenchmark() =
     [<GlobalSetup>] member x.Setup () = ()
     [<Benchmark>] member x.ParseSimpleQuery () =  parse simpleQueryString

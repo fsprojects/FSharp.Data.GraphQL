@@ -13,8 +13,6 @@ open BenchmarkDotNet.Attributes
 open FSharp.Data.GraphQL.Benchmarks
 open FSharp.Data.GraphQL.Server.Middleware
 
-[<Config(typeof<GraphQLBenchConfig>)>]
-[<SimpleJob>]
 type SimpleExecutionWithMiddlewaresBenchmark() =
     let mutable schema : Schema<unit> = Unchecked.defaultof<Schema<unit>>
     let mutable middlewares : IExecutorMiddleware list = []
@@ -42,6 +40,8 @@ type SimpleExecutionWithMiddlewaresBenchmark() =
         nestedExecutionPlan <- schemaProcessor.CreateExecutionPlanOrFail(nestedAst)
         filteredAst <- parse QueryStrings.filtered
         filteredExecutionPlan <- schemaProcessor.CreateExecutionPlanOrFail(filteredAst)
+        for plan in [| simpleExecutionPlan; flatExecutionPlan; nestedExecutionPlan; filteredExecutionPlan |] do
+            schemaProcessor.AsyncExecute(plan, getInputContext) |> Async.RunSynchronously |> ensureSucceeded
 
     [<Benchmark>]
     member _.BenchmarkSimpleQueryUnparsed() = schemaProcessor.AsyncExecute(QueryStrings.simple, getInputContext) |> Async.RunSynchronously
