@@ -395,3 +395,5 @@
 * Fixed validation error accumulation, which was quadratic in the number of errors
 * Added `AstError.Create`, which creates a validation error
 * Fixed validation checking a field of a fragment again for every spread that selects it, and comparing the same two fields again on every path of spreads that leads to them, which grew exponentially with the nesting of the spreads
+* Fixed validation running forever, keeping a processor core busy, for a variable whose default value refers to a variable, such as `query($a: Int = $a) { field(arg: [$a]) }`. A default value is a constant, so a variable in one is now reported along with the definition of the variable, whether a field argument uses the variable or not, as in `query($a: Boolean = $a) { hello @include(if: $a) }`, which failed in execution
+* Fixed validation checking the literal arguments of a fragment field again in every operation that spreads the fragment, and the variables used in the arguments of a field again for every spread that selects it
