@@ -87,6 +87,13 @@ let schema =
                         let result = queryable.Apply (info, getMockInputContext) |> Seq.toList
                         result
                 )
+                Define.Field (
+                    "somePeople",
+                    ListOf Person,
+                    "",
+                    [ Define.Input ("ids", Nullable (ListOf IDType)) ],
+                    fun ctx () -> data.AsQueryable().Apply (ctx.ExecutionInfo, getMockInputContext) |> Seq.toList
+                )
             ]
         )
     )
@@ -298,3 +305,15 @@ let ``LINQ interpreter works with orderByDesc arg``() =
                        (7, "Jeneffer")
                        (4, "Ben") ]
 
+[<Theory>]
+[<InlineData("people", "query($take: Int) { people(take: $take) { id } }", "take")>]
+[<InlineData("somePeople", "query($id: ID!) { somePeople(ids: [$id]) { id } }", "ids")>]
+let ``LINQ interpreter needs the variables of the request for an arg that refers to a variable``
+    (field : string, query : string, argument : string)
+    =
+    let plan = schemaProcessor.CreateExecutionPlanOrFail query
+
+    let error =
+        Assert.Throws<ArgumentException> (fun () -> data.AsQueryable().Apply (plan.[field], getMockInputContext) |> ignore)
+
+    Assert.Contains ($"'%s{argument}'", error.Message, StringComparison.Ordinal)
