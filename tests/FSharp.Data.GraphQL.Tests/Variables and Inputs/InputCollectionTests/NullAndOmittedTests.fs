@@ -72,13 +72,13 @@ let private describeValueOption (limit : voption<int>) =
 /// Describes the arguments that the resolver gets. An argument that the query gives a null is one of them, unlike one that it
 /// leaves out
 let private describeEntries (args : Map<string, obj>) =
-    args
-    |> Map.map (fun name value ->
+    let describe name (value : obj) =
         match value with
         | null -> $"%s{name} = null"
         | value -> $"%s{name} = %A{value}"
-    )
-    |> Map.values
+
+    // Folded from the last entry to the first, so that the list is in the order of the names
+    Map.foldBack (fun name value texts -> describe name value :: texts) args []
     |> String.concat ", "
 
 // Lazy so that a type that cannot be converted fails the tests instead of the initialization of the module
@@ -317,7 +317,9 @@ let ``Omitted variable must leave fields of literal input object to their defaul
 // A field of a type that is not an option has no value for a null
 [<InlineData("""{ "count": null, "limit": null }""", "count = Skip, limit = Include None")>]
 [<InlineData("""{ "count": 4, "limit": 5 }""", "count = Include 4, limit = Include (Some 5)")>]
-let ``Omitted variable must skip skippable field of literal input object and null must not`` (variables : string, expected : string) =
+let ``Omitted variable must skip skippable field of literal input object, and null must skip only one whose type is not an option``
+    (variables : string, expected : string)
+    =
     let query = "query Patched($count: Int, $limit: Int) { patch(input: { count: $count, limit: $limit }) }"
     ensureResult "patch" expected query variables
 
