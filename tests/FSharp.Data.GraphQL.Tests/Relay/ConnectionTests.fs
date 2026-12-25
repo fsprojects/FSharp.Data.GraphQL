@@ -13,6 +13,7 @@ open FSharp.Data.GraphQL.Types
 open FSharp.Data.GraphQL.Execution
 open FSharp.Data.GraphQL.Server.Relay
 open FSharp.Data.GraphQL.Shared
+open ErrorHelpers
 
 type Pet =
     | Cat of name : string * barks : bool
@@ -223,8 +224,10 @@ let ``Connection definition includes connection and edge fields for complex case
 [<Fact>]
 let ``Connection doesn't allow to use List node type`` () = throws<Exception> (fun () -> ConnectionOf (ListOf StringType) |> ignore)
 
-[<Fact>]
-let ``Connection starts from the beginning when the cursor is null`` () =
+[<Theory>]
+[<InlineData("{ strings(first: 2, after: null) { edges { node } } }", "{}")>]
+[<InlineData("query Strings($after: String) { strings(first: 2, after: $after) { edges { node } } }", """{ "after": null }""")>]
+let ``Connection starts from the beginning when the cursor is null`` (query : string, variables : string) =
     let expected =
         NameValueLookup.ofList [
             "strings", NameValueLookup.ofList [
@@ -234,20 +237,10 @@ let ``Connection starts from the beginning when the cursor is null`` () =
                 ]
             ]
         ]
+    use document = JsonDocument.Parse variables
+    let variables = document.RootElement.Deserialize<ImmutableDictionary<string, JsonElement>> serializerOptions
 
-    let ensureFirstTwo (result : GQLExecutionResult) =
-        match result with
-        | Direct (ValueSome data, errors) ->
-            empty errors
-            data |> equals expected
-        | Direct (ValueNone, _) -> fail "Expected a Direct GQLResponse with data"
-        | _ -> fail "Expected a Direct GQLResponse"
-
-    let literal = sync <| Executor(schema).AsyncExecute ("{ strings(first: 2, after: null) { edges { node } } }", getMockInputContext)
-    ensureFirstTwo literal
-
-    let query = "query Strings($after: String) { strings(first: 2, after: $after) { edges { node } } }"
-    let nullCursor = JsonDocument.Parse("null").RootElement
-    let variables = ImmutableDictionary<string, JsonElement>.Empty.Add ("after", nullCursor)
-    let variable = sync <| Executor(schema).AsyncExecute (query, getMockInputContext, variables = variables)
-    ensureFirstTwo variable
+    ensureDirect (sync <| Executor(schema).AsyncExecute (query, getMockInputContext, variables = variables))
+    <| fun data errors ->
+        empty errors
+        data |> equals expected

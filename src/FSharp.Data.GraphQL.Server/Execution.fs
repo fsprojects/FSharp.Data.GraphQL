@@ -56,7 +56,8 @@ let internal argumentValue inputContext (variables : IReadOnlyDictionary<string,
         | ValueNone -> Ok null
     else
         match argDef.ExecuteInput inputContext argument.Value variables with
-        // The definition says whether the argument takes a null, and the .NET type of its values, which may be an option, does not
+        // Only the GraphQL definition tells whether a null is allowed. An option as the .NET type of the argument does not allow it:
+        // the values of a mandatory custom scalar may be options themselves
         | Ok null when not (argDef.TypeDef :? NullableDef) ->
             Error [
                 {

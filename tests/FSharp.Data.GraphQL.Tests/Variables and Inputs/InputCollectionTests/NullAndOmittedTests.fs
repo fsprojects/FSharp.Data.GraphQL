@@ -51,7 +51,8 @@ let private patchType =
         [ Define.SkippableInput ("count", IntType); Define.SkippableInput ("limit", Nullable IntType) ]
     )
 
-/// A literal and a variable give the value of a nullable argument as it is, and its default is an option, so both are told
+/// Describes the value of a nullable argument, which is a number when a literal or a variable gives it, and an option of a number
+/// when it is the default
 let private describeLimit (limit : voption<obj>) =
     match limit with
     | ValueSome (:? int as limit) -> $"limit = %i{limit}"
@@ -68,14 +69,16 @@ let private describeValueOption (limit : voption<int>) =
     | ValueSome limit -> $"limit = %i{limit}"
     | ValueNone -> "no limit"
 
-/// Describes the arguments that the resolver gets: the null that the query gives is among them, an argument that it leaves out is not
+/// Describes the arguments that the resolver gets. An argument that the query gives a null is one of them, unlike one that it
+/// leaves out
 let private describeEntries (args : Map<string, obj>) =
     args
-    |> Seq.map (fun (KeyValue (name, value)) ->
+    |> Map.map (fun name value ->
         match value with
         | null -> $"%s{name} = null"
         | value -> $"%s{name} = %A{value}"
     )
+    |> Map.values
     |> String.concat ", "
 
 // Lazy so that a type that cannot be converted fails the tests instead of the initialization of the module
@@ -256,36 +259,38 @@ let private ensureNullable = ensureResult "nullable"
 /// accepted. Validation rejects them, and the coercion does not rely on that
 let private executeWithoutValidation (query : string) (variables : string) = executeUnvalidatedOn schema.Value query variables
 
-[<Fact>]
-let ``Omitted nullable argument must get its default`` () =
-    ensureNullable "limit = 10" "{ nullable }" "{}"
-    ensureNullable "limit = 5" "{ nullable(limit: 5) }" "{}"
+[<Theory>]
+[<InlineData("{ nullable }", "limit = 10")>]
+[<InlineData("{ nullable(limit: 5) }", "limit = 5")>]
+let ``Omitted nullable argument must get its default`` (query : string, expected : string) = ensureNullable expected query "{}"
 
 [<Fact>]
 let ``Null of nullable argument must not get its default`` () = ensureNullable "no limit" "{ nullable(limit: null) }" "{}"
 
-[<Fact>]
-let ``Omitted variable must leave nullable argument to its default`` () =
-    let query = "query Limited($limit: Int) { nullable(limit: $limit) }"
-    ensureNullable "limit = 10" query "{}"
-    ensureNullable "limit = 5" query """{ "limit": 5 }"""
+[<Theory>]
+[<InlineData("{}", "limit = 10")>]
+[<InlineData("""{ "limit": 5 }""", "limit = 5")>]
+let ``Omitted variable must leave nullable argument to its default`` (variables : string, expected : string) =
+    ensureNullable expected "query Limited($limit: Int) { nullable(limit: $limit) }" variables
 
 [<Fact>]
 let ``Null variable must not give nullable argument its default`` () =
     let query = "query Limited($limit: Int) { nullable(limit: $limit) }"
     ensureNullable "no limit" query """{ "limit": null }"""
 
-[<Fact>]
-let ``Omitted variable that has a default must give its default to nullable argument and null must not`` () =
-    let query = "query Limited($limit: Int = 3) { nullable(limit: $limit) }"
-    ensureNullable "limit = 3" query "{}"
-    ensureNullable "no limit" query """{ "limit": null }"""
+[<Theory>]
+[<InlineData("{}", "limit = 3")>]
+[<InlineData("""{ "limit": null }""", "no limit")>]
+let ``Omitted variable that has a default must give its default to nullable argument and null must not``
+    (variables : string, expected : string)
+    =
+    ensureNullable expected "query Limited($limit: Int = 3) { nullable(limit: $limit) }" variables
 
-[<Fact>]
-let ``Omitted variable must leave mandatory argument to its default`` () =
-    let query = "query Limited($limit: Int) { mandatory(limit: $limit) }"
-    ensureResult "mandatory" "limit = 10" query "{}"
-    ensureResult "mandatory" "limit = 5" query """{ "limit": 5 }"""
+[<Theory>]
+[<InlineData("{}", "limit = 10")>]
+[<InlineData("""{ "limit": 5 }""", "limit = 5")>]
+let ``Omitted variable must leave mandatory argument to its default`` (variables : string, expected : string) =
+    ensureResult "mandatory" expected "query Limited($limit: Int) { mandatory(limit: $limit) }" variables
 
 [<Fact>]
 let ``Null variable must be rejected as mandatory argument that has a default`` () =
@@ -299,20 +304,22 @@ let ``Null variable must be rejected as mandatory argument that has a default`` 
             "Non-nullable argument 'limit' expected value of type 'Int!', but got 'null'."
             "Int!"
 
-[<Fact>]
-let ``Omitted variable must leave fields of literal input object to their defaults`` () =
+[<Theory>]
+[<InlineData("{}", "count = Some 10, limit = 20")>]
+[<InlineData("""{ "count": 4, "limit": 5 }""", "count = Some 4, limit = 5")>]
+let ``Omitted variable must leave fields of literal input object to their defaults`` (variables : string, expected : string) =
     let query =
         "query Limited($count: Int, $limit: Int) { limits(input: { count: $count, limit: $limit }) }"
-    ensureResult "limits" "count = Some 10, limit = 20" query "{}"
-    ensureResult "limits" "count = Some 4, limit = 5" query """{ "count": 4, "limit": 5 }"""
+    ensureResult "limits" expected query variables
 
-[<Fact>]
-let ``Omitted variable must skip skippable field of literal input object and null must not`` () =
+[<Theory>]
+[<InlineData("{}", "count = Skip, limit = Skip")>]
+// A field of a type that is not an option has no value for a null
+[<InlineData("""{ "count": null, "limit": null }""", "count = Skip, limit = Include None")>]
+[<InlineData("""{ "count": 4, "limit": 5 }""", "count = Include 4, limit = Include (Some 5)")>]
+let ``Omitted variable must skip skippable field of literal input object and null must not`` (variables : string, expected : string) =
     let query = "query Patched($count: Int, $limit: Int) { patch(input: { count: $count, limit: $limit }) }"
-    ensureResult "patch" "count = Skip, limit = Skip" query "{}"
-    // A field of a type that is not an option has no value for a null
-    ensureResult "patch" "count = Skip, limit = Include None" query """{ "count": null, "limit": null }"""
-    ensureResult "patch" "count = Include 4, limit = Include (Some 5)" query """{ "count": 4, "limit": 5 }"""
+    ensureResult "patch" expected query variables
 
 [<Fact>]
 let ``Null variable must not give nullable field of literal input object its default`` () =
@@ -331,17 +338,19 @@ let ``Null variable must be rejected as mandatory field of literal input object 
             [ "limit" ]
             "Non-nullable field 'limit' expected value of type 'Int!', but got 'null'."
 
-[<Fact>]
-let ``Null and omitted fields of literal input object must be told apart`` () =
-    ensureResult "limits" "count = Some 10, limit = 20" "{ limits(input: { }) }" "{}"
-    ensureResult "limits" "count = None, limit = 20" "{ limits(input: { count: null }) }" "{}"
+[<Theory>]
+[<InlineData("{ limits(input: { }) }", "count = Some 10, limit = 20")>]
+[<InlineData("{ limits(input: { count: null }) }", "count = None, limit = 20")>]
+let ``Null and omitted fields of literal input object must be told apart`` (query : string, expected : string) =
+    ensureResult "limits" expected query "{}"
 
-[<Fact>]
-let ``Omitted variable must have no entry among the variables and null must have one`` () =
+[<Theory>]
+[<InlineData("{}", "")>]
+[<InlineData("""{ "limit": null }""", "limit")>]
+[<InlineData("""{ "limit": 1, "other": null }""", "limit,other")>]
+let ``Omitted variable must have no entry among the variables and null must have one`` (variables : string, expected : string) =
     let query = "query Limited($limit: Int, $other: Int) { variables(limit: $limit, other: $other) }"
-    ensureResult "variables" "" query "{}"
-    ensureResult "variables" "limit" query """{ "limit": null }"""
-    ensureResult "variables" "limit,other" query """{ "limit": 1, "other": null }"""
+    ensureResult "variables" expected query variables
 
 [<Theory>]
 [<InlineData("option")>]
@@ -361,22 +370,26 @@ let ``Null variable must be an entry of nullable argument that the resolver gets
     ensureResult field "no limit" query """{ "limit": null }"""
 
 [<Theory>]
-[<InlineData("option")>]
-[<InlineData("valueOption")>]
-let ``Omitted argument and omitted variable must give the default to the resolver as the option of its definition`` (field : string) =
-    ensureResult field "limit = 10" $"{{ %s{field} }}" "{}"
-    let query = $"query Limited($limit: Int) {{ %s{field}(limit: $limit) }}"
+[<InlineData("option", "{ option }")>]
+[<InlineData("option", "query Limited($limit: Int) { option(limit: $limit) }")>]
+[<InlineData("valueOption", "{ valueOption }")>]
+[<InlineData("valueOption", "query Limited($limit: Int) { valueOption(limit: $limit) }")>]
+let ``Omitted argument and omitted variable must give the default to the resolver as the option of its definition``
+    (field : string, query : string)
+    =
     ensureResult field "limit = 10" query "{}"
 
-[<Fact>]
-let ``Null of nullable argument must be no value for a resolver that looks for the value`` () =
-    ensureResult "found" "no limit" "{ found }" "{}"
-    ensureResult "found" "no limit" "{ found(limit: null) }" "{}"
-    ensureResult "found" "limit = 5" "{ found(limit: 5) }" "{}"
-    let query = "query Limited($limit: Int) { found(limit: $limit) }"
-    ensureResult "found" "no limit" query "{}"
-    ensureResult "found" "no limit" query """{ "limit": null }"""
-    ensureResult "found" "limit = 5" query """{ "limit": 5 }"""
+[<Theory>]
+[<InlineData("{ found }", "{}", "no limit")>]
+[<InlineData("{ found(limit: null) }", "{}", "no limit")>]
+[<InlineData("{ found(limit: 5) }", "{}", "limit = 5")>]
+[<InlineData("query Limited($limit: Int) { found(limit: $limit) }", "{}", "no limit")>]
+[<InlineData("query Limited($limit: Int) { found(limit: $limit) }", """{ "limit": null }""", "no limit")>]
+[<InlineData("query Limited($limit: Int) { found(limit: $limit) }", """{ "limit": 5 }""", "limit = 5")>]
+let ``Null of nullable argument must be no value for a resolver that looks for the value``
+    (query : string, variables : string, expected : string)
+    =
+    ensureResult "found" expected query variables
 
 [<Theory>]
 [<InlineData("{ entries }", "{}", "other = Some 7")>]
@@ -393,10 +406,11 @@ let ``Null of nullable argument must be no value for a resolver that looks for t
 let ``Arguments must have an entry for a null and none for an argument that is left out`` (query : string, variables : string, expected : string) =
     ensureResult "entries" expected query variables
 
-[<Fact>]
-let ``Omitted argument and omitted variable must give a null default to the resolver`` () =
-    ensureResult "nullDefault" "no limit" "{ nullDefault }" "{}"
-    ensureResult "nullDefault" "no limit" "query Limited($limit: Int) { nullDefault(limit: $limit) }" "{}"
+[<Theory>]
+[<InlineData("{ nullDefault }")>]
+[<InlineData("query Limited($limit: Int) { nullDefault(limit: $limit) }")>]
+let ``Omitted argument and omitted variable must give a null default to the resolver`` (query : string) =
+    ensureResult "nullDefault" "no limit" query "{}"
 
 [<Theory>]
 [<InlineData("mandatoryList", "limits", "[Int]!")>]
@@ -482,32 +496,35 @@ let ``Variable that is not declared must not leave nullable argument to its defa
     executeOn schema.Value "{ nullable(limit: $undeclared) }" "{}"
     |> ensureUndeclaredVariable "undeclared" "limit" "nullable"
 
-[<Fact>]
-let ``Variable that is not declared must not leave fields of literal input object to their defaults`` () =
-    for field in [| "count"; "limit" |] do
-        executeOn schema.Value $"{{ limits(input: {{ %s{field}: $undeclared }}) }}" "{}"
-        |> ensureUndeclaredVariable "undeclared" "input" "limits"
+[<Theory>]
+[<InlineData("count")>]
+[<InlineData("limit")>]
+let ``Variable that is not declared must not leave fields of literal input object to their defaults`` (field : string) =
+    executeOn schema.Value $"{{ limits(input: {{ %s{field}: $undeclared }}) }}" "{}"
+    |> ensureUndeclaredVariable "undeclared" "input" "limits"
 
-[<Fact>]
-let ``Variable that is not declared must not leave nullable argument of a fragment to its default`` () =
+[<Theory>]
+[<InlineData("query Limited { ...limited } fragment limited on Query { nullable(limit: $undeclared) }")>]
+[<InlineData("query Limited { ...first } fragment first on Query { ...second } fragment second on Query { nullable(limit: $undeclared) }")>]
+let ``Variable that is not declared must not leave nullable argument of a fragment to its default`` (query : string) =
     // The operation that spreads a fragment is the one that declares the variables of the fragment, and a fragment of a fragment is the same
-    executeOn schema.Value "query Limited { ...limited } fragment limited on Query { nullable(limit: $undeclared) }" "{}"
+    executeOn schema.Value query "{}"
     |> ensureUndeclaredVariable "undeclared" "limit" "nullable"
-    executeOn
-        schema.Value
-        "query Limited { ...first } fragment first on Query { ...second } fragment second on Query { nullable(limit: $undeclared) }"
-        "{}"
-    |> ensureUndeclaredVariable "undeclared" "limit" "nullable"
+
+[<Theory>]
+[<InlineData("{}", "limit = 10")>]
+[<InlineData("""{ "limit": 5 }""", "limit = 5")>]
+let ``Declared variable must give nullable argument of a fragment its value or its default`` (variables : string, expected : string) =
     // The operation that declares the variable gives it to the fragment, so the argument gets its default for an omitted one
     let query = "query Limited($limit: Int) { ...limited } fragment limited on Query { nullable(limit: $limit) }"
-    ensureNullable "limit = 10" query "{}"
-    ensureNullable "limit = 5" query """{ "limit": 5 }"""
+    ensureNullable expected query variables
 
-[<Fact>]
-let ``Variable that is not declared must not leave fields of literal input object of a fragment to their defaults`` () =
-    for field in [| "count"; "limit" |] do
-        executeOn
-            schema.Value
-            $"query Limited {{ ...limited }} fragment limited on Query {{ limits(input: {{ %s{field}: $undeclared }}) }}"
-            "{}"
-        |> ensureUndeclaredVariable "undeclared" "input" "limits"
+[<Theory>]
+[<InlineData("count")>]
+[<InlineData("limit")>]
+let ``Variable that is not declared must not leave fields of literal input object of a fragment to their defaults`` (field : string) =
+    executeOn
+        schema.Value
+        $"query Limited {{ ...limited }} fragment limited on Query {{ limits(input: {{ %s{field}: $undeclared }}) }}"
+        "{}"
+    |> ensureUndeclaredVariable "undeclared" "input" "limits"

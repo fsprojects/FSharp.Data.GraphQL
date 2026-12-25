@@ -262,7 +262,8 @@ let private (|ListItems|_|) (collectionType : Type) (value : obj) : voption<IEnu
 /// </remarks>
 let private createItemNormalizer (itemDef : InputDef) : obj -> Result<obj, IGQLError list> =
     let itemType = itemDef.Type
-    // The definition says whether the list takes a null item, and the .NET type of its items, which may be an option, does not
+    // Only the GraphQL definition tells whether a null item is allowed. An option as the .NET type of the items does not allow it:
+    // the values of a mandatory custom scalar may be options themselves
     let isNullable = itemDef :? NullableDef
     fun value ->
         let item =
@@ -524,12 +525,18 @@ let rec internal compileByType
             | ValueSome (VariableName variableName) when not (variables.ContainsKey variableName) -> ValueNone
             | literal -> literal
 
-        /// Coerces the value that a literal input object has for a field. A null is a value, so a mandatory field refuses it even if the
-        /// field has a default value. Validation lets a nullable variable through for such a field, and a validation cache of the server
-        /// can let any document through, so the null is refused here
+        /// <summary>
+        /// Coerces the value that a literal input object has for a field, and rejects a null for a mandatory field.
+        /// </summary>
+        /// <remarks>
+        /// As the specification says, validation accepts a nullable variable for a mandatory field that has a default value, such as
+        /// <c>$limit: Int</c> in <c>limits(input: { limit: $limit })</c>. So a request can send a null for the field, and that null is
+        /// rejected here. The default value does not replace it, as a default value is only for a field that has no value.
+        /// </remarks>
         let coerceFieldLiteral getInputContext (field : InputFieldDef) literal variables =
             match field.ExecuteInput getInputContext literal variables with
-            // The definition says whether the field takes a null, and the .NET type of its values, which may be an option, does not
+            // Only the GraphQL definition tells whether a null is allowed. An option as the .NET type of the field does not allow it:
+            // the values of a mandatory custom scalar may be options themselves
             | Ok null when not (field.TypeDef :? NullableDef) ->
                 Error (createCoercionError (describeNullField field.Name field.TypeDef))
             | result -> result
@@ -578,6 +585,8 @@ let rec internal compileByType
                             | ValueNone ->
                                 match field.DefaultValue with
                                 | ValueSome defaultValue -> createArgument field param convertCollection (Ok defaultValue)
+                                // A nullable field may be left out of a literal, or have a variable that the request omits. It has
+                                // no value then, and no default value either, so its parameter gets none
                                 | ValueNone when (field.TypeDef :? NullableDef) ->
                                     Ok (wrapOptionalNone param.ParameterType field.TypeDef.Type)
                                 // Validation requires a mandatory field in a literal, so its variable is omitted

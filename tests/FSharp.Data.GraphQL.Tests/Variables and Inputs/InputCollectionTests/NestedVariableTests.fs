@@ -181,23 +181,24 @@ let ``Variable of a scalar that is a collection must be rejected by a list`` () 
     executeWithoutValidation "query Numbers($items: Series!) { jagged(values: [[1], $items]) }" series
     |> ensureRejected (Argument "values") [ 1 ] "A variable '$items' is not a list"
 
-[<Fact>]
-let ``Variable that is not declared must be rejected as a mandatory field of a literal input object`` () =
+[<Theory>]
+[<InlineData("list")>]
+[<InlineData("array")>]
+[<InlineData("converted")>]
+let ``Variable that is not declared must be rejected as a mandatory field of a literal input object`` (field : string) =
     // A variable that the request omits has no entry among the variables, as the one that is not declared has none, so only
     // validation can tell them apart, and it looks for the variables inside a literal as well
-    for field in numbersFields do
-        execute $"{{ %s{field}(input: {{ items: $items }}) }}" "{}"
-        |> ensureUndeclaredVariable "items" "input" field
+    execute $"{{ %s{field}(input: {{ items: $items }}) }}" "{}"
+    |> ensureUndeclaredVariable "items" "input" field
 
-[<Fact>]
-let ``Variable that is not declared must be rejected as an item of a literal list`` () =
-    // A declared variable that the request omits is a missing item of a list of nullable items, and the one that is not declared is not
-    execute "{ nullableNumbers(values: [1, $item]) }" "{}"
-    |> ensureUndeclaredVariable "item" "values" "nullableNumbers"
-    execute "{ numbers(values: [1, $item]) }" "{}"
-    |> ensureUndeclaredVariable "item" "values" "numbers"
-    execute "{ jagged(values: [[1], [$item]]) }" "{}"
-    |> ensureUndeclaredVariable "item" "values" "jagged"
+[<Theory>]
+[<InlineData("{ nullableNumbers(values: [1, $item]) }", "nullableNumbers")>]
+[<InlineData("{ numbers(values: [1, $item]) }", "numbers")>]
+[<InlineData("{ jagged(values: [[1], [$item]]) }", "jagged")>]
+let ``Variable that is not declared must be rejected as an item of a literal list`` (query : string, field : string) =
+    // A variable that is declared and omitted is a missing item of a list of nullable items, while one that is not declared is rejected
+    execute query "{}"
+    |> ensureUndeclaredVariable "item" "values" field
 
 [<Fact>]
 let ``Variable that is not declared must be rejected in a fragment that the operation spreads`` () =
@@ -221,12 +222,12 @@ let ``Variable that is declared by the operation must be an item of a literal li
         empty errors
         Assert.EndsWith (": Some(1), Some(2)", string data["nullableNumbers"], StringComparison.Ordinal)
 
-[<Fact>]
-let ``Variable that is not declared must be rejected whatever the request gives for it`` () =
+[<Theory>]
+[<InlineData("""{ "item": 2 }""")>]
+[<InlineData("""{ "item": null }""")>]
+let ``Variable that is not declared must be rejected whatever the request gives for it`` (variables : string) =
     // The request has a value for the name, but it is the value of a variable, and the operation declares none
-    execute "{ nullableNumbers(values: [1, $item]) }" """{ "item": 2 }"""
-    |> ensureUndeclaredVariable "item" "values" "nullableNumbers"
-    execute "{ nullableNumbers(values: [1, $item]) }" """{ "item": null }"""
+    execute "{ nullableNumbers(values: [1, $item]) }" variables
     |> ensureUndeclaredVariable "item" "values" "nullableNumbers"
 
 [<Fact>]
@@ -234,12 +235,11 @@ let ``Variable that is not declared must be rejected in a field of an input obje
     execute "{ bounds(input: { low: 1, high: { value: $value } }) }" "{}"
     |> ensureUndeclaredVariable "value" "input" "bounds"
 
-[<Fact>]
-let ``Only the variable that is not declared must be rejected among the variables of a literal list`` () =
-    let query = "query Numbers($item: Int) { nullableNumbers(values: [$item, $other]) }"
-    execute query "{}"
-    |> ensureUndeclaredVariable "other" "values" "nullableNumbers"
-    execute query """{ "item": 1, "other": 2 }"""
+[<Theory>]
+[<InlineData("{}")>]
+[<InlineData("""{ "item": 1, "other": 2 }""")>]
+let ``Only the variable that is not declared must be rejected among the variables of a literal list`` (variables : string) =
+    execute "query Numbers($item: Int) { nullableNumbers(values: [$item, $other]) }" variables
     |> ensureUndeclaredVariable "other" "values" "nullableNumbers"
 
 [<Fact>]

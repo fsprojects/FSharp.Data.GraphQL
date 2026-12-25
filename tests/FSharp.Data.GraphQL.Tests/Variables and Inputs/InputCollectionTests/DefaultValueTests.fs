@@ -184,21 +184,20 @@ let ``Omitted variables must leave the mandatory fields of a literal input objec
     executeOn schema.Value query "{}"
     |> ensureData (NameValueLookup.ofList [ "mandatory", "List`1: 1, 2 | 5" ])
 
-[<Fact>]
-let ``Null variables must be rejected as the mandatory fields of a literal input object that have defaults`` () =
+[<Theory>]
+[<InlineData("items", "[Int!]!", """{ "items": null }""")>]
+[<InlineData("count", "Int!", """{ "count": null }""")>]
+let ``Null variables must be rejected as the mandatory fields of a literal input object that have defaults``
+    (field : string, fieldType : string, variables : string)
+    =
     let query =
         "query Defaults($items: [Int!], $count: Int) { mandatory(input: { items: $items, count: $count }) }"
 
     // A null is a value, so the default is not for it
-    for struct (field, fieldType, variables) in
-        [|
-            struct ("items", "[Int!]!", """{ "items": null }""")
-            struct ("count", "Int!", """{ "count": null }""")
-        |] do
-        ensureRequestError (executeOn schema.Value query variables)
-        <| fun errors ->
-            Assert.Single errors
-            |> ensureCoercionErrorAt
-                (ErrorSource.Argument "input")
-                [ field ]
-                $"Non-nullable field '%s{field}' expected value of type '%s{fieldType}', but got 'null'."
+    ensureRequestError (executeOn schema.Value query variables)
+    <| fun errors ->
+        Assert.Single errors
+        |> ensureCoercionErrorAt
+            (ErrorSource.Argument "input")
+            [ field ]
+            $"Non-nullable field '%s{field}' expected value of type '%s{fieldType}', but got 'null'."

@@ -1663,8 +1663,8 @@ module Ast =
     /// define.
     /// </summary>
     /// <remarks>
-    /// A variable that the request omits is not an error, so the coercion of the value takes it as no value. It cannot tell such a
-    /// variable from one that the operation does not declare, so this is the place to reject the latter.
+    /// A variable that the request omits is not an error, so the coercion of the value takes it as no value. The coercion cannot
+    /// tell such a variable from one that the operation does not declare, so this is the place to reject the latter.
     /// </remarks>
     let rec private checkVariablesDefinedInValue
         (variableDefinitions : Set<string>)

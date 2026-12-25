@@ -18,8 +18,8 @@ type ResolveFieldContext with
     /// <exception cref="GraphQLException">When argument with the name not found in the Args.</exception>
     member x.Arg(name : string) : 't =
         match Map.tryFind name x.Args with
-        // The entry of an argument that the query gives a null holds the null, which a value option cannot be cast from, though
-        // its none is what the argument is
+        // A null argument has an entry that holds the null. A value option is a struct, which a null cannot be cast to, so such
+        // an argument is ValueNone, the default of the struct
         | Some null when ReflectionHelper.isValueOptionType typeof<'t> -> Unchecked.defaultof<'t>
         | Some found -> downcast found
         | None -> raise (GQLMessageException $"Argument '%s{name}' was not provided within context of a field '%s{x.ExecutionInfo.Identifier}'. Check if it was supplied within GraphQL query.")
