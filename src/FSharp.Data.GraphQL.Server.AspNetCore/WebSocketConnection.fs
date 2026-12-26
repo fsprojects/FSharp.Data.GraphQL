@@ -2,6 +2,7 @@ namespace FSharp.Data.GraphQL.Server.AspNetCore
 
 open System
 open System.Collections.Generic
+open System.Diagnostics
 open System.Net.WebSockets
 open System.Text.Json.Serialization
 open System.Threading
@@ -190,14 +191,25 @@ type internal GraphQLWebSocketConnection<'Root>
     /// meanwhile, so the reader may have to wait too, and then nothing shows whether the client has left: one that takes nothing
     /// for the whole time is given up on, as if it had. A fragment of a message counts, so that a client that takes a large one slowly is not.
     let waitForClient (room : Task) : Task = task {
-        while not room.IsCompleted do
-            let sentFragments = sender.SentFragments
-            try
-                do! room.WaitAsync stalledClientTimeout
-            with :? TimeoutException ->
-                if not isReading && sender.SentFragments = sentFragments then
-                    logger.LogWarning ("Aborting the WebSocket of a client that has taken nothing of what waits for it for {timeout}", stalledClientTimeout)
-                    sendCancellation.Cancel ()
+        let waitStarted = Stopwatch.GetTimestamp ()
+        // Once the sends are cancelled, the sender drops what waits, which makes the room
+        while not room.IsCompleted && not sendCancellation.IsCancellationRequested do
+            // Counted from the last fragment the client has taken, or from the start of this wait
+            let idle = Stopwatch.GetElapsedTime (max waitStarted sender.LastFragmentSentAt)
+            if idle >= stalledClientTimeout && not isReading then
+                logger.LogWarning (
+                    "Aborting the WebSocket of a client that has taken nothing of what waits for it for {timeout}",
+                    stalledClientTimeout
+                )
+                sendCancellation.Cancel ()
+            else
+                // A reader that reads shows whether the client has left, so the client gets another whole time then. Rounded up
+                // to the milliseconds that the wait counts in, as a shorter one would end at once
+                let remaining = if idle < stalledClientTimeout then stalledClientTimeout - idle else stalledClientTimeout
+                try
+                    do! room.WaitAsync (TimeSpan.FromMilliseconds (ceil remaining.TotalMilliseconds))
+                with :? TimeoutException ->
+                    ()
         do! room
     }
 
@@ -326,6 +338,12 @@ type internal GraphQLWebSocketConnection<'Root>
             match workers.TryGetValue generation with
             | true, handle ->
                 workers.Remove generation |> ignore
+                // The worker queues its last message right after it reports its end, and has nothing else left to wait for. The
+                // id is freed only after that, so no message of a subscription that takes it can go first
+                try
+                    do! handle.Worker
+                with ex ->
+                    logger.LogError (ex, "The worker of the subscription with Id = '{id}' did not stop cleanly", id)
                 handle.Cancellation.Dispose ()
             | false, _ -> ()
             match active.TryGetValue id with

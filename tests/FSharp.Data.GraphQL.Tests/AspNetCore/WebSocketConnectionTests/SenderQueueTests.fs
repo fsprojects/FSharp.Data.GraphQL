@@ -116,7 +116,7 @@ let ``A send that fails because it was cancelled before it started aborts the so
 [<InlineData(101, 2)>]
 [<InlineData(200, 2)>]
 [<InlineData(250, 3)>]
-let ``A message is sent in fragments of at most the fragment size, each of which counts`` (messageSize : int, fragments : int) : Task = task {
+let ``A message is sent in fragments of at most the fragment size`` (messageSize : int, fragments : int) : Task = task {
     use socket = new FakeWebSocket ()
     let queue = senderQueueFor 1
     let sender = WebSocketMessageSender (socket, 100, timeout, NullLogger.Instance)
@@ -128,7 +128,8 @@ let ``A message is sent in fragments of at most the fragment size, each of which
     do! sender.RunAsync (queue.Reader, CancellationToken.None)
 
     // The client receives the fragments as one message, and none of them is empty
-    Assert.Equal (fragments, sender.SentFragments)
+    Assert.Equal (fragments, socket.SentFrames)
+    Assert.NotEqual (0L, sender.LastFragmentSentAt)
     let! received = socket.Sent.ReadAsync().AsTask().WaitAsync timeout
     Assert.Equal (messageSize, Encoding.UTF8.GetByteCount received)
 }
