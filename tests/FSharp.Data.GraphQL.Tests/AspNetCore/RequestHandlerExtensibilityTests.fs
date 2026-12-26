@@ -1,6 +1,7 @@
 module FSharp.Data.GraphQL.Tests.AspNetCore.RequestHandlerExtensibilityTests
 
 open System
+open System.Collections.Generic
 open System.IO
 open System.Text
 open System.Text.Json
@@ -151,6 +152,7 @@ let ``POST operation query is dispatched to overridden ExecuteOperation`` () : T
 [<InlineData("query A { __typename } query B { __typename }", "",
              "The document has several operations, so the request must have the name of the one to execute.")>]
 [<InlineData("fragment F on Query { __typename }", "A", "The document has no operation named 'A'.")>]
+[<InlineData("", "A", "The document has no operation named 'A'.")>]
 let ``POST request for an operation that the document does not have is rejected``
     (query : string, operationName : string, expectedMessage : string)
     : Task =
@@ -206,6 +208,39 @@ let ``POST introspection query with an empty operation name is dispatched to Exe
     Assert.Single recorder.IntrospectionCalls |> ignore
     Assert.Empty recorder.OperationCalls
     Assert.Equal (Skip, (wantResponse outcome).Errors)
+}
+
+[<Fact>]
+let ``POST request with an empty document and no operation name gets the schema`` () : Task = task {
+    let handler, recorder, scope = createHandler<RecordingHandler> HttpMethods.Post (ValueSome (requestBody ""))
+    use _ = scope
+
+    let! outcome = handler.HandleAsync ()
+
+    Assert.Equal (ValueNone, Assert.Single recorder.IntrospectionCalls)
+    Assert.Empty recorder.OperationCalls
+    Assert.Equal (Skip, (wantResponse outcome).Errors)
+}
+
+[<Theory>]
+[<InlineData "Query">]
+[<InlineData "Human">]
+let ``POST introspection query is executed with its variables`` (typeName : string) : Task = task {
+    let body =
+        JsonSerializer.Serialize {|
+            query = "query ($name: String!) { __type(name: $name) { name } }"
+            variables = {| name = typeName |}
+        |}
+    let handler, _, scope = createHandler<RecordingHandler> HttpMethods.Post (ValueSome body)
+    use _ = scope
+
+    let! outcome = handler.HandleAsync ()
+
+    let response = wantResponse outcome
+    Assert.Equal (Skip, response.Errors)
+    let data = response.Data |> Skippable.toValueOption |> ValueOption.flatten |> wantValueSome
+    let introspectedType = Assert.IsAssignableFrom<IDictionary<string, obj>> data["__type"]
+    Assert.Equal (typeName, Assert.IsType<string> introspectedType["name"])
 }
 
 [<Fact>]

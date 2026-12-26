@@ -414,3 +414,4 @@
 * Fixed a request with an `operationName` that no operation of the document has running the only operation of the document, or getting the introspection of the schema over HTTP when the document has several operations, as a request that names none of them did. Such a request is rejected with an error, as the specification requires. An empty name is taken for no name
 * Fixed `graphql-transport-ws` ignoring the `operationName` of a `subscribe` message, so that a client could not run one of several operations of a document
 * Fixed a request over HTTP for one of several operations failing when the operation selects only introspection fields, such as `A` of `query A { __typename } query B { hero { name } }`
+* Fixed an introspection query over HTTP losing its variables, so that `query ($name: String!) { __type(name: $name) { kind } }` was rejected for a missing variable

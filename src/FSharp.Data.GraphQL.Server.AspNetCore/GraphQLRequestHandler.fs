@@ -197,7 +197,7 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
                 OperationName = gqlRequest.OperationName
                 Variables = gqlRequest.Variables
             }
-            if ast.IsEmpty then
+            if ast.IsEmpty && operationName.IsNone then
                 logger.LogTrace ("Request is not GET, but 'query' field is an empty string. Must be an introspection query")
                 return IntrospectionQuery <| ValueNone
             else
@@ -220,10 +220,12 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
                                 (fun field -> logger.LogTrace ("Operation Selection in Field with name: {fieldName}", field.Name))
                                 (fun _ -> logger.LogTrace "Operation Selection is non-Field type")
                                 op
-                        // An introspection query is executed without the name of the operation, so it has to be the only one
+                        // `ExecuteIntrospectionQuery` takes neither the name of the operation nor the variables,
+                        // so it can execute only an operation that needs none of them
                         let isOnlyOperation = (Ast.tryFindOperationByName ValueNone ast).IsSome
+                        let hasVariables = not op.VariableDefinitions.IsEmpty
 
-                        if hasNonMetaFields || not isOnlyOperation then
+                        if hasNonMetaFields || hasVariables || not isOnlyOperation then
                             return createParsedContent () |> OperationQuery
                         else
                             return IntrospectionQuery <| ValueSome ast
