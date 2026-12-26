@@ -1148,7 +1148,26 @@ and private coerceVariableInputObject (ctx : CoerceVariableInputContext, getInpu
                     |> ValueSome)
             |> ImmutableDictionary.CreateRange
 
-        let! mapped = mappedResult |> splitObjectErrorsList
+        // The specification refuses an entry that no field of the type has the name of, as validation does for a literal. All
+        // of them are reported, along with the errors of the fields that the type has
+        let unknownFieldErrors = [
+            for property in ctx.Input.EnumerateObject () do
+                if not (ctx.ObjectDef.Fields |> Array.exists (fun field -> property.NameEquals field.Name)) then
+                    {
+                        InputSource = InputSource.Variable ctx.VarDef
+                        Message = $"A field '%s{property.Name}' is not defined in input object '%s{ctx.ObjectDef.Name}'."
+                        ErrorKind = InputCoercion
+                        Path = (box property.Name) :: ctx.InputObjectPath
+                        FieldErrorDetails = ValueSome { ObjectDef = ctx.OriginalObjectDef; FieldDef = ValueNone }
+                    }
+                    :> IGQLError
+        ]
+
+        let! mapped =
+            match splitObjectErrorsList mappedResult with
+            | Ok mapped when unknownFieldErrors.IsEmpty -> Ok mapped
+            | Ok _ -> Error unknownFieldErrors
+            | Error errors -> Error [ yield! errors; yield! unknownFieldErrors ]
         // TODO: Improve without creating a dictionary
         let variables =
             seq { KeyValuePair (ctx.VarDef.Name, mapped :> obj) }

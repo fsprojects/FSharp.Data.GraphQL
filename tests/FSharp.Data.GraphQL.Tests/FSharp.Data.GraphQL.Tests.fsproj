@@ -96,6 +96,7 @@
     <Compile Include="Variables and Inputs\InputCollectionTests\StructureDefaultTests.fs" />
     <Compile Include="Variables and Inputs\InputCollectionTests\NestedVariableTests.fs" />
     <Compile Include="Variables and Inputs\InputCollectionTests\ErrorPlaceTests.fs" />
+    <Compile Include="Variables and Inputs\InputCollectionTests\UnknownFieldTests.fs" />
     <Compile Include="Variables and Inputs\InputCollectionTests\SelfEnumeratingItemTests.fs" />
     <None Include="Variables and Inputs\InputCollectionTests\SelfEnumeratingItems.fsx" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="SelectLinqTests.fs" />
