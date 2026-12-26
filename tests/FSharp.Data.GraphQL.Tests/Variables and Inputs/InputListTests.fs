@@ -7,6 +7,7 @@ open Xunit
 open System
 open System.Collections.Immutable
 open System.Text.Json
+open System.Text.Json.Serialization
 
 #nowarn "25"
 
@@ -53,27 +54,40 @@ let ``Execute handles a single value in place of a list as a list of one item`` 
         empty errors
         data |> equals (upcast NameValueLookup.ofList [ field, upcast expected ])
 
+/// Coerces every value to null
+let private blankAsNullType =
+    Define.Scalar<string> (
+        name = "BlankAsNull",
+        coerceInput = (fun _ -> Ok Unchecked.defaultof<string> : Result<string, string>),
+        coerceOutput = (string >> Some)
+    )
+
+/// Passes the input to a field that takes a list of the type given
+let private executeWithList (listType : InputDef<'List>) (input : string) =
+    let queryType =
+        Define.Object<unit> (name = "Query", fields = [ Define.Field ("list", StringType, "", [ Define.Input ("input", listType) ], stringifyInput) ])
+    sync
+    <| Executor(Schema queryType).AsyncExecute ($"{{ list(input: %s{input}) }}", getMockInputContext)
+
 [<Theory>]
 [<InlineData "\"\"">]
 [<InlineData "[\"\"]">]
 let ``Execute keeps the only item of a list when its type coerces the value to null`` (input : string) =
-    let blankAsNullType =
-        Define.Scalar<string> (
-            name = "BlankAsNull",
-            coerceInput = (fun _ -> Ok Unchecked.defaultof<string> : Result<string, string>),
-            coerceOutput = (string >> Some)
-        )
-    let queryType =
-        Define.Object<unit> (
-            name = "Query",
-            fields = [ Define.Field ("list", StringType, "", [ Define.Input ("input", Nullable (ListOf (Nullable blankAsNullType))) ], stringifyInput) ]
-        )
-    let result =
-        sync
-        <| Executor(Schema queryType).AsyncExecute ($"{{ list(input: %s{input}) }}", getMockInputContext)
+    let result = executeWithList (Nullable (ListOf (Nullable blankAsNullType))) input
     ensureDirect result <| fun data errors ->
         empty errors
         data |> equals (upcast NameValueLookup.ofList [ "list", upcast "[null]" ])
+
+[<Theory>]
+[<InlineData "\"\"">]
+[<InlineData "[\"\"]">]
+let ``Execute rejects an item that its type coerces to null in a list of non-null items`` (input : string) =
+    let result = executeWithList (Nullable (ListOf blankAsNullType)) input
+    ensureRequestError result <| fun [ error ] ->
+        let message = "Non-nullable list item expected value of type 'BlankAsNull!', but got 'null'."
+        error |> ensureInputCoercionError (Argument "input") message "[BlankAsNull!]"
+        let (Include extensions) = error.Extensions
+        ensureInputPath [ 0 ] extensions
 
 [<Fact>]
 let ``Execute handles list inputs and nullability and allows lists to be null`` () =
