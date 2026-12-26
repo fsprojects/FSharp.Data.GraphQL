@@ -229,5 +229,7 @@ let ``A line terminator after a backslash in a string starts a new line`` () =
 
 [<Fact>]
 let ``The lines of a block string count for the position of a nesting violation`` () =
+    // The check reports the line and the column of the first bracket that is nested too deep, here the third one.
+    // The string before it holds the ends of three lines, LF, CR and CRLF, so the bracket is on the fourth line
     Parser.tryFindNestingViolation 2 "\"\"\"a\nb\rc\r\n\"\"\" {{{"
     |> equals (ValueSome (struct (4, 7)))

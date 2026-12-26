@@ -90,6 +90,9 @@ module internal Internal =
     [<Literal>]
     let BlockStringQuotes = "\"\"\""
 
+    /// The length of the indentation of a line of a block string, where only these two are white space, unlike between the tokens
+    let indentOf (line : ReadOnlySpan<char>) = line.Length - line.TrimStart(" \t".AsSpan ()).Length
+
     /// <summary>
     /// The value of a block string by the characters between its quotes, see
     /// <see href="https://spec.graphql.org/September2025/#BlockStringValue()">BlockStringValue</see>: without the indentation that
@@ -97,28 +100,41 @@ module internal Internal =
     /// </summary>
     /// <param name="rawValue">The characters between the quotes, in which every line ends with a line feed.</param>
     let blockStringValue (rawValue : string) =
-        // Only these two are white space here, unlike between the tokens
-        let indentOf (line : string) = line.Length - line.AsSpan().TrimStart(" \t".AsSpan ()).Length
-        let hasText (line : string) = indentOf line < line.Length
-        let lines = rawValue.Split '\n'
-        match Array.FindIndex (lines, hasText) with
-        | -1 -> ""
-        | firstLine ->
-            // The text of the first line starts right after the quotes, so its white space is not an indentation
-            let commonIndent =
-                lines
-                |> Seq.skip 1
-                |> Seq.filter hasText
-                |> Seq.map indentOf
-                |> Seq.fold min Int32.MaxValue
-            let value = StringBuilder rawValue.Length
-            for index in firstLine .. Array.FindLastIndex (lines, hasText) do
-                let line = lines[index]
+        let endOfLine (start : int) =
+            match rawValue.IndexOf ('\n', start) with
+            | -1 -> rawValue.Length
+            | index -> index
+        let mutable commonIndent = Int32.MaxValue
+        // Where the first line that has a text starts and where the last one ends
+        let mutable textStart = -1
+        let mutable textEnd = -1
+        let mutable lineStart = 0
+        while lineStart <= rawValue.Length do
+            let lineEnd = endOfLine lineStart
+            let length = lineEnd - lineStart
+            let indent = indentOf (rawValue.AsSpan (lineStart, length))
+            if indent < length then
+                if textStart < 0 then
+                    textStart <- lineStart
+                textEnd <- lineEnd
+                // The text of the first line starts right after the quotes, so its white space is not an indentation
+                if lineStart > 0 then
+                    commonIndent <- min commonIndent indent
+            lineStart <- lineEnd + 1
+        if textStart < 0 then
+            ""
+        else
+            let value = StringBuilder (textEnd - textStart)
+            lineStart <- textStart
+            while lineStart <= textEnd do
+                let lineEnd = endOfLine lineStart
+                let length = lineEnd - lineStart
                 // A blank line may be shorter than the indentation
-                let start = if index = 0 then 0 else min commonIndent line.Length
-                if index > firstLine then
+                let indent = if lineStart = 0 then 0 else min commonIndent length
+                if lineStart > textStart then
                     value.Append '\n' |> ignore
-                value.Append (line, start, line.Length - start) |> ignore
+                value.Append (rawValue, lineStart + indent, length - indent) |> ignore
+                lineStart <- lineEnd + 1
             value.ToString ()
 
     // 2.9.4 StringValue
@@ -174,14 +190,14 @@ module internal Internal =
         let blockString =
             let quotes = skipString BlockStringQuotes
             let blockStringCharacters =
-                choice [
+                choice [|
                     // FParsec turns every line terminator of the specification into a line feed
                     many1Satisfy (isNoneOf [| '"'; '\\' |])
                     // The only escape sequence of a block string
                     stringReturn ("\\" + BlockStringQuotes) BlockStringQuotes
                     pstring "\\"
                     notFollowedByString BlockStringQuotes >>. pstring "\""
-                ]
+                |]
             between quotes quotes (manyStrings blockStringCharacters)
             |>> blockStringValue
 
