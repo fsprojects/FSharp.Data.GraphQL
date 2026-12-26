@@ -451,20 +451,6 @@ let ``Single literal must be normalized into the nullable items of its collectio
     executeOn schema "{ numbers(values: 3) }" "{}"
     |> ensureData expected
 
-/// A scalar whose values are options of numbers themselves. Its numbers are written as texts, as the literal of a custom
-/// scalar is a text
-let private defineNumberOption<'Value> (name : string) (wrap : int -> 'Value) : ScalarDefinition<'Value> =
-    let coerceInput (value : InputParameterValue) : Result<'Value, IGQLError list> =
-        match value with
-        | InputParameterValue.InlineConstant (Ast.StringValue text) -> Ok (wrap (int text))
-        | InputParameterValue.Variable element -> Ok (wrap (int (element.GetString ())))
-        | _ -> Error []
-    Define.Scalar (name, coerceInput, tryUnbox<'Value>)
-
-/// Its values are options themselves, such as a number that may be unknown, so the option of its nullable definition holds an
-/// option
-let private maybeNumberType = defineNumberOption "MaybeNumber" Some
-
 let private describeNumberOption =
     function
     | Some (Some number) -> $"Some(Some(%i{number}))"

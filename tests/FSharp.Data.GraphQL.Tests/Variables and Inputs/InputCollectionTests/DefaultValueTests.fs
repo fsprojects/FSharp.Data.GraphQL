@@ -177,12 +177,27 @@ let ``Supplied and null input object fields must not get their defaults when the
     ensureDefaultedAsInterface "None | ValueNone" "{ readable: null, sequence: null }" """{ "readable": null, "sequence": null }"""
 
 [<Fact>]
-let ``Null variables must leave the mandatory fields of a literal input object to their defaults`` () =
+let ``Omitted variables must leave the mandatory fields of a literal input object to their defaults`` () =
     let query =
         "query Defaults($items: [Int!], $count: Int) { mandatory(input: { items: $items, count: $count }) }"
-    let expected = NameValueLookup.ofList [ "mandatory", upcast "List`1: 1, 2 | 5" ]
 
-    executeOn schema.Value query """{ "items": null, "count": null }"""
-    |> ensureData expected
     executeOn schema.Value query "{}"
-    |> ensureData expected
+    |> ensureData (NameValueLookup.ofList [ "mandatory", "List`1: 1, 2 | 5" ])
+
+[<Theory>]
+[<InlineData("items", "[Int!]!", """{ "items": null }""")>]
+[<InlineData("count", "Int!", """{ "count": null }""")>]
+let ``Null variables must be rejected as the mandatory fields of a literal input object that have defaults``
+    (field : string, fieldType : string, variables : string)
+    =
+    let query =
+        "query Defaults($items: [Int!], $count: Int) { mandatory(input: { items: $items, count: $count }) }"
+
+    // A null is a value, so the default is not for it
+    ensureRequestError (executeOn schema.Value query variables)
+    <| fun errors ->
+        Assert.Single errors
+        |> ensureCoercionErrorAt
+            (ErrorSource.Argument "input")
+            [ field ]
+            $"Non-nullable field '%s{field}' expected value of type '%s{fieldType}', but got 'null'."

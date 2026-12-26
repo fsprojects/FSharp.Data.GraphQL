@@ -23,13 +23,53 @@ let private collectDefaultArgValue acc (argDef : InputFieldDef) =
     | ValueSome defVal -> Map.add argDef.Name defVal acc
     | ValueNone -> acc
 
-let internal argumentValue inputContext variables (argDef : InputFieldDef) (argument : Argument) =
-    match argDef.ExecuteInput inputContext argument.Value variables with
-    | Ok null ->
+/// <summary>
+/// Tells whether the query gives an argument a variable that the request omits.
+/// </summary>
+/// <remarks>
+/// Such a variable is not a value, so the argument is as if it was not written. A variable that the operation does not declare has
+/// no entry among the variables either, so it looks the same here: validation rejects it before any argument is coerced.
+/// </remarks>
+let private isOmittedVariable (variables : IReadOnlyDictionary<string, obj>) (argument : Argument) =
+    match argument.Value with
+    | VariableName variableName -> not (variables.ContainsKey variableName)
+    | _ -> false
+
+/// <summary>
+/// Coerces the value that the query gives to an argument.
+/// </summary>
+/// <remarks>
+/// <para>
+/// The default value is for an argument that has no value: a variable that the request omits is not a value, so the argument is
+/// as if it was not written. A <see langword="null"/> is a value, the one of a literal and the one of a variable alike.
+/// </para>
+/// <para>
+/// So a mandatory argument refuses a <see langword="null"/> even if it has a default value: validation lets a nullable variable
+/// through for such an argument. This is checked here and not in the function that the argument is compiled into, as an input object
+/// that has the same definition for a field replaces that function.
+/// </para>
+/// </remarks>
+let internal argumentValue inputContext (variables : IReadOnlyDictionary<string, obj>) (argDef : InputFieldDef) (argument : Argument) =
+    if isOmittedVariable variables argument then
         match argDef.DefaultValue with
         | ValueSome value -> Ok value
         | ValueNone -> Ok null
-    | result -> result
+    else
+        match argDef.ExecuteInput inputContext argument.Value variables with
+        // Only the GraphQL definition tells whether a null is allowed. An option as the .NET type of the argument does not allow it:
+        // the values of a mandatory custom scalar may be options themselves
+        | Ok null when not (argDef.TypeDef :? NullableDef) ->
+            Error [
+                {
+                    CoercionError.InputSource = Argument argDef
+                    Message = $"Non-nullable argument '%s{argDef.Name}' expected value of type '%s{string argDef.TypeDef}', but got 'null'."
+                    ErrorKind = InputCoercion
+                    Path = []
+                    FieldErrorDetails = ValueNone
+                }
+                :> IGQLError
+            ]
+        | result -> result
 
 let private getArgumentValues
     (argDefs : InputFieldDef[])
@@ -46,13 +86,17 @@ let private getArgumentValues
                 let! acc = acc
                 and! arg = argumentValue inputContext variables argdef argument
                 match arg with
-                | null -> return acc
+                // A variable that the request omits gives no value, and there is no default value to take its place: the argument is as
+                // if it was not written. A default value may be a null itself, which is as much a value as any other
+                | null when isOmittedVariable variables argument && argdef.DefaultValue.IsValueNone -> return acc
+                // A null is a value, so the argument has an entry that holds it, and a resolver tells it from an argument that is not there
                 | v -> return Map.add argdef.Name v acc
               }
             | ValueNone -> validation {
                 let! acc = acc
                 return collectDefaultArgValue acc argdef
-              })
+              }
+        )
         (Ok Map.empty)
 
 let private getOperation def =
@@ -1209,21 +1253,25 @@ let internal coerceVariables
     (inputContext : InputExecutionContextProvider)
     (vars : ImmutableDictionary<string, JsonElement>)
     = result {
-    let variables, inlineValues, nulls =
+    // The variables that the request omits, and that have to be there, are errors
+    let struct (variables, inlineValues, missing) =
         variables
         |> List.fold
-            (fun (valiables, inlineValues, missing) varDef ->
+            (fun struct (supplied, inlineValues, missing : Result<unit, IGQLError list> list) varDef ->
                 match vars.TryGetValue varDef.Name with
                 | false, _ ->
                     match varDef.DefaultValue with
                     | Some defaultValue ->
                         let item = struct (varDef, defaultValue)
-                        (valiables, item :: inlineValues, missing)
+                        struct (supplied, item :: inlineValues, missing)
                     | None ->
-                        let item =
-                            match varDef.TypeDef with
-                            | Nullable _ -> Ok <| KeyValuePair (varDef.Name, null)
-                            | Named typeDef ->
+                        match varDef.TypeDef with
+                        // A nullable variable that the request omits has no entry, as the specification says: an argument and
+                        // a field of an input object then tell it from a null, which is a value, and take their default values
+                        // for the omitted one only
+                        | Nullable _ -> struct (supplied, inlineValues, missing)
+                        | Named typeDef ->
+                            let error =
                                 Error [
                                     {
                                         Message =
@@ -1235,14 +1283,15 @@ let internal coerceVariables
                                     }
                                     :> IGQLError
                                 ]
-                            | _ ->
-                                System.Diagnostics.Debug.Fail $"{varDef.TypeDef.GetType().Name} is not Named"
-                                failwith "Impossible case"
-                        (valiables, inlineValues, item :: missing)
+                            struct (supplied, inlineValues, error :: missing)
+                        | _ ->
+                            Debug.Fail $"{varDef.TypeDef.GetType().Name} is not Named"
+                            failwith "Impossible case"
                 | true, jsonElement ->
                     let item = struct (varDef, jsonElement)
-                    (item :: valiables, inlineValues, missing))
-            ([], [], [])
+                    struct (item :: supplied, inlineValues, missing)
+            )
+            struct ([], [], [])
 
     // First we need to coerce variables
     let! variablesBuilder =
@@ -1287,9 +1336,7 @@ let internal coerceVariables
             })
             (variablesBuilder |> Ok)
 
-    let! nulls = nulls |> splitSeqErrorsList
-
-    nulls |> Array.iter variablesBuilder.Add
+    let! _ = missing |> splitSeqErrorsList
 
     return variablesBuilder.ToImmutable ()
 }

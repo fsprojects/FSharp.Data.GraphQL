@@ -140,7 +140,8 @@ let rec private coerceObjectListFilterInput (variables : Variables) inputValue :
         | condition, VariableName variableName ->
             match variables.TryGetValue variableName with
             | true, value -> mapFilter condition (value |> InputValue.OfObject)
-            | false, _ -> Errors.Variables.getVariableNotFoundError variableName
+            // The request omits the variable, so it gives no condition, as a null does
+            | false, _ -> Ok ValueNone
         | _ -> Ok ValueNone
 
     and mapInput value =

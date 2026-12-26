@@ -6,11 +6,14 @@ module FSharp.Data.GraphQL.Tests.Relay.ConnectionTests
 #nowarn "25"
 
 open System
+open System.Collections.Immutable
+open System.Text.Json
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Types
 open FSharp.Data.GraphQL.Execution
 open FSharp.Data.GraphQL.Server.Relay
 open FSharp.Data.GraphQL.Shared
+open ErrorHelpers
 
 type Pet =
     | Cat of name : string * barks : bool
@@ -220,3 +223,24 @@ let ``Connection definition includes connection and edge fields for complex case
 
 [<Fact>]
 let ``Connection doesn't allow to use List node type`` () = throws<Exception> (fun () -> ConnectionOf (ListOf StringType) |> ignore)
+
+[<Theory>]
+[<InlineData("{ strings(first: 2, after: null) { edges { node } } }", "{}")>]
+[<InlineData("query Strings($after: String) { strings(first: 2, after: $after) { edges { node } } }", """{ "after": null }""")>]
+let ``Connection starts from the beginning when the cursor is null`` (query : string, variables : string) =
+    let expected =
+        NameValueLookup.ofList [
+            "strings", NameValueLookup.ofList [
+                "edges", [
+                    NameValueLookup.ofList [ "node", "one" ]
+                    NameValueLookup.ofList [ "node", "two" ]
+                ]
+            ]
+        ]
+    use document = JsonDocument.Parse variables
+    let variables = document.RootElement.Deserialize<ImmutableDictionary<string, JsonElement>> serializerOptions
+
+    ensureDirect (sync <| Executor(schema).AsyncExecute (query, getMockInputContext, variables = variables))
+    <| fun data errors ->
+        empty errors
+        data |> equals expected

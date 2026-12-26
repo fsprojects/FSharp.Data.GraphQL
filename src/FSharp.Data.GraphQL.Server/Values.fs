@@ -262,15 +262,17 @@ let private (|ListItems|_|) (collectionType : Type) (value : obj) : voption<IEnu
 /// </remarks>
 let private createItemNormalizer (itemDef : InputDef) : obj -> Result<obj, IGQLError list> =
     let itemType = itemDef.Type
-    let isOptional = ReflectionHelper.isTypeOptional itemType
+    // Only the GraphQL definition tells whether a null item is allowed. An option as the .NET type of the items does not allow it:
+    // the values of a mandatory custom scalar may be options themselves
+    let isNullable = itemDef :? NullableDef
     fun value ->
         let item =
             match value with
             // The default of a value type is a value of its own, such as 0
-            | null when not isOptional -> null
+            | null when not isNullable -> null
             | value -> normalizeOptional itemType value
         match item with
-        | null when isOptional -> Ok null
+        | null when isNullable -> Ok null
         | null -> Error (createCoercionError $"Non-nullable list item expected value of type '%s{string itemDef}', but got 'null'.")
         | item when itemType.IsInstanceOfType item -> Ok item
         | _ -> Error (createCoercionError $"List item expected value of type '%s{string itemDef}', but got a value of another type.")
@@ -516,15 +518,27 @@ let rec internal compileByType
                 nestErrors [ box field.Name ] (ValueSome { ObjectDef = originalInputDef; FieldDef = ValueSome field }) errors
             )
 
-        /// Coerces the value that a literal input object has for a field. Nothing else checks the null of a variable there: the variable
-        /// itself may be nullable, and validation compares its type with the type of an argument only, not with that of a field.
-        /// A mandatory field with a default value gets the default then, as an argument does
+        /// Finds the literal that an input object has for a field. A variable that the request omits is not a value, so the field is
+        /// as if it was not written, and has its default value, as an argument does
+        let tryFindFieldLiteral (variables : IReadOnlyDictionary<string, obj>) (field : InputFieldDef) props =
+            match Map.vtryFind field.Name props with
+            | ValueSome (VariableName variableName) when not (variables.ContainsKey variableName) -> ValueNone
+            | literal -> literal
+
+        /// <summary>
+        /// Coerces the value that a literal input object has for a field, and rejects a null for a mandatory field.
+        /// </summary>
+        /// <remarks>
+        /// As the specification says, validation accepts a nullable variable for a mandatory field that has a default value, such as
+        /// <c>$limit: Int</c> in <c>limits(input: { limit: $limit })</c>. So a request can send a null for the field, and that null is
+        /// rejected here. The default value does not replace it, as a default value is only for a field that has no value.
+        /// </remarks>
         let coerceFieldLiteral getInputContext (field : InputFieldDef) literal variables =
             match field.ExecuteInput getInputContext literal variables with
-            | Ok null when literal.IsVariableName && not (ReflectionHelper.isTypeOptional field.TypeDef.Type) ->
-                match field.DefaultValue with
-                | ValueSome defaultValue -> Ok defaultValue
-                | ValueNone -> Error (createCoercionError (describeNullField field.Name field.TypeDef))
+            // Only the GraphQL definition tells whether a null is allowed. An option as the .NET type of the field does not allow it:
+            // the values of a mandatory custom scalar may be options themselves
+            | Ok null when not (field.TypeDef :? NullableDef) ->
+                Error (createCoercionError (describeNullField field.Name field.TypeDef))
             | result -> result
 
         /// Creates the argument for the constructor parameter from the coerced value of its field, which is of the type of the field
@@ -566,12 +580,19 @@ let rec internal compileByType
                     |> Seq.map (fun struct (field, param, convertCollection) ->
                         match field with
                         | ValueSome field ->
-                            match Map.vtryFind field.Name props with
+                            match tryFindFieldLiteral variables field props with
                             | ValueNone when field.IsSkippable -> Ok (Activator.CreateInstance param.ParameterType)
                             | ValueNone ->
                                 match field.DefaultValue with
                                 | ValueSome defaultValue -> createArgument field param convertCollection (Ok defaultValue)
-                                | ValueNone -> Ok (wrapOptionalNone param.ParameterType field.TypeDef.Type)
+                                // A nullable field may be left out of a literal, or have a variable that the request omits. It has
+                                // no value then, and no default value either, so its parameter gets none
+                                | ValueNone when (field.TypeDef :? NullableDef) ->
+                                    Ok (wrapOptionalNone param.ParameterType field.TypeDef.Type)
+                                // Validation requires a mandatory field in a literal, so its variable is omitted
+                                | ValueNone ->
+                                    Error (createCoercionError (describeNullField field.Name field.TypeDef))
+                                    |> attachFieldErrorExtensions field
                             | ValueSome prop ->
                                 let value = coerceFieldLiteral getInputContext field prop variables
                                 createArgument field param convertCollection value
@@ -652,7 +673,8 @@ let rec internal compileByType
                     | null -> Ok null
                     | ListItems collectionType items -> convertVariable items
                     | _ -> Error (createCoercionError $"A variable '$%s{variableName}' is not a list")
-                | false, _ -> Error (createCoercionError $"A variable '$%s{variableName}' not found")
+                // The request omits the variable, which has no entry then
+                | false, _ -> Ok null
             // Null is no list at all rather than a list with a null item
             | NullValue -> Ok null
             | _ -> result {
@@ -677,12 +699,8 @@ let rec internal compileByType
             | VariableName variableName ->
                 match variables.TryGetValue variableName with
                 | true, var -> Ok var
-                | false, _ ->
-                    Error [
-                        { new IGQLError with
-                            member _.Message = $"A variable '${variableName}' not found"
-                        }
-                    ]
+                // The request omits the variable, which has no entry then
+                | false, _ -> Ok null
             | _ -> result {
                 let! coerced = coerceEnumInput value
 
