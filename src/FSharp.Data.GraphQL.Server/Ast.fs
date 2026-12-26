@@ -18,12 +18,14 @@ let private getOperation astDef =
     | Ast.OperationDefinition odef -> Some odef
     | _ -> None
 
-/// Find an operation by its name.
+/// Finds the operation of the given name or, when no name is given, the only operation of the document.
+/// A document of several operations has none to find without a name.
 [<CompiledName "TryFindOperationByName">]
 let tryFindOperationByName operationName (astDoc: Ast.Document)  =
-    match astDoc.Definitions |> List.choose getOperation, operationName with
-    | [ def ], _ -> Some def
-    | defs, name -> defs |> List.tryFind (fun def -> def.Name = name)
+    let operations = astDoc.Definitions |> Seq.choose getOperation
+    match operationName with
+    | ValueSome _ -> operations |> Seq.tryFind (fun operation -> operation.Name = operationName)
+    | ValueNone -> operations |> Seq.tryExactlyOne
 
 /// Determines if the operation contains fields beyond the allowed fields.
 /// And executes actions based on the result.

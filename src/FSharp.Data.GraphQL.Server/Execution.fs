@@ -99,19 +99,6 @@ let private getArgumentValues
         )
         (Ok Map.empty)
 
-let private getOperation def =
-    match def with
-    | OperationDefinition odef -> ValueSome odef
-    | _ -> ValueNone
-
-
-/// Search through the Definitions in the given Document for an OperationDefinition with the given name.
-/// Or, if there was no name given, and there is only one OperationDefinition in the Document, return that.
-let internal findOperation doc opName =
-    match doc.Definitions |> List.vchoose getOperation, opName with
-    | [ def ], _ -> ValueSome def
-    | defs, name -> defs |> List.vtryFind (fun def -> def.Name = name)
-
 let private defaultResolveType possibleTypesFn abstractDef : obj -> ObjectDef =
     let possibleTypes = possibleTypesFn abstractDef
     let mapper =

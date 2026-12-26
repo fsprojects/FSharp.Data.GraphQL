@@ -185,7 +185,11 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
         let checkAnonymousFieldsOnly (ctx : HttpContext) = taskResult {
             let! gqlRequest = ctx.TryBindJsonAsync<GQLRequestContent>(GQLRequestContent.expectedJSON)
             let! ast = Parser.parseOrIResult ctx.Request.Path.Value gqlRequest.Query
-            let operationName = gqlRequest.OperationName |> Skippable.toValueOption
+            // No operation can have an empty name, and clients send one for no name
+            let operationName =
+                gqlRequest.OperationName
+                |> Skippable.toValueOption
+                |> ValueOption.filter (not << String.IsNullOrEmpty)
 
             let createParsedContent () = {
                 Query = gqlRequest.Query
@@ -198,6 +202,10 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
                 return IntrospectionQuery <| ValueNone
             else
                 match Ast.tryFindOperationByName operationName ast with
+                | None when operationName.IsSome || ast.Definitions |> List.exists _.IsOperationDefinition ->
+                    logger.LogTrace "Document does not have the operation that the request asks for"
+                    // The executor finds none either and answers with the error
+                    return createParsedContent () |> OperationQuery
                 | None ->
                     logger.LogTrace "Document has no operation"
                     return IntrospectionQuery <| ValueNone
@@ -212,8 +220,10 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
                                 (fun field -> logger.LogTrace ("Operation Selection in Field with name: {fieldName}", field.Name))
                                 (fun _ -> logger.LogTrace "Operation Selection is non-Field type")
                                 op
+                        // An introspection query is executed without the name of the operation, so it has to be the only one
+                        let isOnlyOperation = (Ast.tryFindOperationByName ValueNone ast).IsSome
 
-                        if hasNonMetaFields then
+                        if hasNonMetaFields || not isOnlyOperation then
                             return createParsedContent () |> OperationQuery
                         else
                             return IntrospectionQuery <| ValueSome ast

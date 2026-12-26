@@ -4,6 +4,7 @@ open System
 open System.IO
 open System.Text
 open System.Text.Json
+open System.Text.Json.Serialization
 open System.Threading.Tasks
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.DependencyInjection
@@ -46,6 +47,9 @@ type private SentinelHandler
 
 let private requestBody (query : string) = JsonSerializer.Serialize {| query = query |}
 
+let private requestBodyWithOperationName (operationName : string) (query : string) =
+    JsonSerializer.Serialize {| query = query; operationName = operationName |}
+
 /// Builds a handler of the given type wired through the real `AddGraphQL` DI registration (the same path
 /// a hosted app uses), backed by an `HttpContext` with the given method and JSON body. Returns it both as
 /// the base type (to prove `HandleAsync` dispatches virtually) and downcast to the concrete type (to
@@ -79,12 +83,24 @@ let private createHandler<'Handler when 'Handler :> GraphQLRequestHandler<Root> 
     let handler = serviceProvider.GetRequiredService<GraphQLRequestHandler<Root>>()
     handler, (handler :?> 'Handler), (scope :> IDisposable)
 
-let private assertOkResponse (outcome : Result<IResult, IResult>) =
+let private wantResponse (outcome : Result<IResult, IResult>) =
     match outcome with
     | Ok iresult ->
-        Assert.IsType<Microsoft.AspNetCore.Http.HttpResults.Ok<GQLResponse>> iresult
-        |> ignore
-    | Error iresult -> fail $"Expected HandleAsync to succeed, but it returned an error result: %A{iresult}"
+        let ok = Assert.IsType<Microsoft.AspNetCore.Http.HttpResults.Ok<GQLResponse>> iresult
+        nonNull ok.Value
+    | Error iresult ->
+        fail $"Expected HandleAsync to succeed, but it returned an error result: %A{iresult}"
+        Unchecked.defaultof<_>
+
+let private assertOkResponse (outcome : Result<IResult, IResult>) = wantResponse outcome |> ignore
+
+/// Checks that the request was rejected before execution with one error of the given message
+let private assertRequestError (expectedMessage : string) (outcome : Result<IResult, IResult>) =
+    let response = wantResponse outcome
+    Assert.Equal (Skip, response.Data)
+    match response.Errors with
+    | Include errors -> Assert.Equal<string list> ([ expectedMessage ], errors |> List.map _.Message)
+    | Skip -> fail "Expected the request to be rejected, but the response has no errors"
 
 [<Fact>]
 let ``GET request is dispatched to overridden ExecuteIntrospectionQuery`` () : Task = task {
@@ -127,6 +143,69 @@ let ``POST operation query is dispatched to overridden ExecuteOperation`` () : T
     Assert.Equal (1, recorder.OperationCalls.Count)
     Assert.Equal (query, recorder.OperationCalls[0].Query)
     assertOkResponse outcome
+}
+
+[<Theory>]
+[<InlineData("query A { __typename }", "B", "The document has no operation named 'B'.")>]
+[<InlineData("query A { __typename } query B { __typename }", "C", "The document has no operation named 'C'.")>]
+[<InlineData("query A { __typename } query B { __typename }", "",
+             "The document has several operations, so the request must have the name of the one to execute.")>]
+[<InlineData("fragment F on Query { __typename }", "A", "The document has no operation named 'A'.")>]
+let ``POST request for an operation that the document does not have is rejected``
+    (query : string, operationName : string, expectedMessage : string)
+    : Task =
+    task {
+        let body = query |> requestBodyWithOperationName operationName
+        let handler, recorder, scope = createHandler<RecordingHandler> HttpMethods.Post (ValueSome body)
+        use _ = scope
+
+        let! outcome = handler.HandleAsync ()
+
+        assertRequestError expectedMessage outcome
+        Assert.Empty recorder.IntrospectionCalls
+    }
+
+[<Fact>]
+let ``POST request without the name of one of several operations is rejected`` () : Task = task {
+    let body = requestBody "query A { __typename } query B { __typename }"
+    let handler, recorder, scope = createHandler<RecordingHandler> HttpMethods.Post (ValueSome body)
+    use _ = scope
+
+    let! outcome = handler.HandleAsync ()
+
+    assertRequestError "The document has several operations, so the request must have the name of the one to execute." outcome
+    Assert.Empty recorder.IntrospectionCalls
+}
+
+[<Theory>]
+[<InlineData "A">]
+[<InlineData "B">]
+let ``POST request runs the operation that it names, also when it is an introspection query`` (operationName : string) : Task = task {
+    let body =
+        """query A { A: __typename } query B { B: hero(id: "1000") { name } }"""
+        |> requestBodyWithOperationName operationName
+    let handler, _, scope = createHandler<RecordingHandler> HttpMethods.Post (ValueSome body)
+    use _ = scope
+
+    let! outcome = handler.HandleAsync ()
+
+    let response = wantResponse outcome
+    Assert.Equal (Skip, response.Errors)
+    let data = response.Data |> Skippable.toValueOption |> ValueOption.flatten |> wantValueSome
+    Assert.Equal<string> ([| operationName |], data.Keys)
+}
+
+[<Fact>]
+let ``POST introspection query with an empty operation name is dispatched to ExecuteIntrospectionQuery`` () : Task = task {
+    let body = "query A { __typename }" |> requestBodyWithOperationName ""
+    let handler, recorder, scope = createHandler<RecordingHandler> HttpMethods.Post (ValueSome body)
+    use _ = scope
+
+    let! outcome = handler.HandleAsync ()
+
+    Assert.Single recorder.IntrospectionCalls |> ignore
+    Assert.Empty recorder.OperationCalls
+    Assert.Equal (Skip, (wantResponse outcome).Errors)
 }
 
 [<Fact>]

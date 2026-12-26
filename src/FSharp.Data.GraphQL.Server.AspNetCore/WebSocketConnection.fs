@@ -103,10 +103,17 @@ type internal GraphQLWebSocketConnection<'Root>
             return false
         else
             try
+                let operationName = query.OperationName |> Skippable.toValueOption
                 let variables = query.Variables |> Skippable.toValueOption
                 let root = options.RootFactory httpContext
                 let! executionResult =
-                    options.SchemaExecutor.AsyncExecute (query.Query, getInputContext, root, ?variables = variables)
+                    options.SchemaExecutor.AsyncExecute (
+                        query.Query,
+                        getInputContext,
+                        root,
+                        ?variables = variables,
+                        ?operationName = operationName
+                    )
                 match executionResult.Content with
                 | Direct (data, errors) ->
                     // An execution result, whose data is null when a non-null root field failed during execution;

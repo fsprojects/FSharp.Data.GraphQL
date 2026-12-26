@@ -127,6 +127,10 @@ let private hasProperty (name : string) (element : JsonElement) =
 let private subscribe (session : Session) (id : string) (query : string) =
     session.Socket.EnqueueText (JsonSerializer.Serialize {| id = id; ``type`` = "subscribe"; payload = {| query = query |} |})
 
+let private subscribeToOperation (session : Session) (id : string) (operationName : string) (query : string) =
+    let payload = {| query = query; operationName = operationName |}
+    session.Socket.EnqueueText (JsonSerializer.Serialize {| id = id; ``type`` = "subscribe"; payload = payload |})
+
 let private initialize (session : Session) : Task = task {
     session.Socket.EnqueueText """{"type":"connection_init"}"""
     use! ack = receive session
@@ -218,6 +222,36 @@ let ``A query is answered with next and complete`` () : Task = task {
     messages |> List.map typeOf |> equals [ "next"; "complete" ]
     (payloadOf messages.Head).GetProperty("data").GetProperty("hero").GetProperty("name").GetString ()
     |> equals "Luke Skywalker"
+    do! closeFromClient session
+}
+
+[<Fact>]
+let ``The operation that the payload names is the one that runs`` () : Task = task {
+    let session = start ()
+    use _ = session.Scope
+    do! initialize session
+    """query A { a: hero(id: "1000") { name } } query B { b: hero(id: "1001") { name } }"""
+    |> subscribeToOperation session "1" "B"
+    let! messages = receiveUntilTerminal session "1"
+    messages |> List.map typeOf |> equals [ "next"; "complete" ]
+    (payloadOf messages.Head).GetProperty("data").GetProperty("b").GetProperty("name").GetString ()
+    |> equals "Darth Vader"
+    do! closeFromClient session
+}
+
+[<Fact>]
+let ``A name that no operation has is answered with an error message`` () : Task = task {
+    let session = start ()
+    use _ = session.Scope
+    do! initialize session
+    """query A { hero(id: "1000") { name } }"""
+    |> subscribeToOperation session "1" "B"
+    let! messages = receiveUntilTerminal session "1"
+    let error = List.exactlyOne messages
+    typeOf error |> equals "error"
+    let payload = payloadOf error
+    payload[0].GetProperty("message").GetString ()
+    |> equals "The document has no operation named 'B'."
     do! closeFromClient session
 }
 

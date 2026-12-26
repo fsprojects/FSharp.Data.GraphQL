@@ -347,6 +347,37 @@ let ``Execution handles basic tasks: uses the named operation if operation name 
         data |> equals (upcast NameValueLookup.ofList ["second", "b" :> obj])
 
 [<Fact>]
+let ``Execution handles basic tasks: uses the only operation if the operation name is empty`` () =
+    let schema =
+        Schema(Define.Object<InlineTest>(
+                "Type", [
+                    Define.Field("a", StringType, fun _ x -> x.A)
+                ]))
+    let result = sync <| Executor(schema).AsyncExecute(parse "query Example { a }", getMockInputContext, { A = "b" }, operationName = "")
+    ensureDirect result <| fun data errors ->
+        empty errors
+        data |> equals (upcast NameValueLookup.ofList ["a", "b" :> obj])
+
+[<Theory>]
+[<InlineData("query Example { a }", "Other", "The document has no operation named 'Other'.")>]
+[<InlineData("{ a }", "Other", "The document has no operation named 'Other'.")>]
+[<InlineData("query Example { a } query OtherExample { a }", "example", "The document has no operation named 'example'.")>]
+[<InlineData("query Example { a } query OtherExample { a }", "", "The document has several operations, so the request must have the name of the one to execute.")>]
+[<InlineData("fragment Example on Type { a }", "Example", "The document has no operation named 'Example'.")>]
+[<InlineData("fragment Example on Type { a }", "", "The document has no operation to execute.")>]
+let ``Execution handles basic tasks: rejects a request for an operation that the document does not have``
+    (query : string, operationName : string, expectedMessage : string)
+    =
+    let schema =
+        Schema(Define.Object<InlineTest>(
+                "Type", [
+                    Define.Field("a", StringType, fun _ x -> x.A)
+                ]))
+    let result = sync <| Executor(schema).AsyncExecute(parse query, getMockInputContext, { A = "b" }, operationName = operationName)
+    ensureRequestError result <| fun errors ->
+        errors |> List.map _.Message |> equals [ expectedMessage ]
+
+[<Fact>]
 let ``Execution handles basic tasks: list of scalars`` () =
     let schema =
         Schema(Define.Object<InlineTest>(
