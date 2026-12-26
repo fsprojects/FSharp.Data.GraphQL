@@ -4,7 +4,7 @@
     <SystemVersion>10.0.*</SystemVersion>
     <MicrosoftExtensionsVersion>10.0.*</MicrosoftExtensionsVersion>
     <AspNetCoreVersion>10.0.*</AspNetCoreVersion>
-    <FSharpCoreVersion>10.1.401</FSharpCoreVersion>
+    <FSharpCoreVersion>11.0.102</FSharpCoreVersion>
     <FsToolkitVersion>5.*</FsToolkitVersion>
     <XUnitVersion>4.*</XUnitVersion>
     <FAKEVersion>6.*</FAKEVersion>
