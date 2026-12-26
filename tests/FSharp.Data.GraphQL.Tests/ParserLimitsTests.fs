@@ -192,10 +192,25 @@ let ``Runs of quotes do not hide nesting`` () =
 [<Theory>]
 [<InlineData(0x2028)>]
 [<InlineData(0x2029)>]
-let ``Comments ended by a Unicode line or paragraph separator do not hide nesting`` (separator : int) =
-    // The grammar ends a comment at these separators, so the braces after them are nested selection sets.
+let ``Brackets after a Unicode line or paragraph separator in a comment or a string do not count as nesting`` (separator : int) =
+    // These separators do not end a line in GraphQL, so what follows them still belongs to the comment or the string.
     // The separator is built from its code because Fantomas would write an escape of it out as the raw character.
-    parseIsolated $"# c%c{char separator}%s{nestedSelections 200}"
+    let separator = char separator
+    parseIsolated $"# c%c{separator}%s{nestedSelections 200}\n{{ a }}"
+    |> wantDocument
+    |> ignore
+    let brackets = String.replicate 200 "["
+    parseIsolated $"{{ f(a: \"s%c{separator}%s{brackets}\") }}"
+    |> wantDocument
+    |> ignore
+
+[<Theory>]
+[<InlineData(0x2028)>]
+[<InlineData(0x2029)>]
+let ``A string with a Unicode line or paragraph separator does not hide the nesting after it`` (separator : int) =
+    let opening = String.replicate 200 "["
+    let closing = String.replicate 200 "]"
+    parseIsolated $"{{ f(a: [\"s%c{char separator}\", %s{opening}1%s{closing}]) }}"
     |> wantError
     |> assertNestedTooDeeply
 
