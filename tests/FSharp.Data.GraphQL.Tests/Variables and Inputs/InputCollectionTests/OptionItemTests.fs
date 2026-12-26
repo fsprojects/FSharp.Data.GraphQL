@@ -675,6 +675,9 @@ let private nonOptionalSchema =
             // The field cannot be null, while the parameter is an option, which holds the option of the scalar
             valueInputField<option<obj>> "optionField" (Define.Input ("value", objectOptionType))
             valueInputField<voption<obj>> "valueOptionField" (Define.Input ("value", objectValueOptionType))
+            // The values of the scalar are options, and here its type says so
+            valueInputField<option<obj>> "maybeField" (Define.Input ("value", maybeNumberType))
+            valueInputField<voption<obj>> "maybeValueField" (Define.Input ("value", maybeNumberType))
             valueInputField<obj> "defaulted" (Define.Input ("value", Nullable objectOptionType, defaultValue = Some (box 5)))
             valueInputField<Skippable<obj>> "skippable" (Define.SkippableInput ("value", Nullable objectOptionType))
         ]
@@ -707,7 +710,9 @@ let ``A mandatory item of a literal list must be what the scalar of objects give
 [<InlineData("valueField", "ObjectValueOption", "ValueSome 3")>]
 [<InlineData("optionField", "ObjectOption", "Some (Some 3)")>]
 [<InlineData("valueOptionField", "ObjectValueOption", "ValueSome (ValueSome 3)")>]
-let ``A mandatory field of an input object must give its parameter what the scalar of objects gives``
+[<InlineData("maybeField", "MaybeNumber", "Some (Some 3)")>]
+[<InlineData("maybeValueField", "MaybeNumber", "ValueSome (Some 3)")>]
+let ``A mandatory field of an input object must give its parameter what the scalar gives``
     (field : string)
     (scalar : string)
     (expected : string)

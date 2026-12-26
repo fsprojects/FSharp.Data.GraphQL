@@ -572,8 +572,8 @@ let private createCollectionConverter (fieldDef : InputDef) (parameterType : Typ
 /// the option that a scalar of objects gives for the option of the parameter or of the definition.
 /// </para>
 /// <para>
-/// A value of the very type of the definition, such as the default value of a nullable field, is left to them, and so are the
-/// value of a parameter that is not optional and <see cref="ValueNone"/> for a field that cannot be null, which is no value.
+/// A value of the very type of a nullable definition, such as its default value, is left to them, and so are the value of a
+/// parameter that is not optional and <see cref="ValueNone"/> for a field that cannot be null, which is no value.
 /// </para>
 /// </remarks>
 let private createFieldValueWrapper (fieldDef : InputDef) (parameterType : Type) : obj -> obj =
@@ -584,7 +584,7 @@ let private createFieldValueWrapper (fieldDef : InputDef) (parameterType : Type)
         fun value ->
             match withNull value with
             | null -> wrap null
-            | value when Type.(=) (value.GetType (), definitionType) -> value
+            | value when isNullable && Type.(=) (value.GetType (), definitionType) -> value
             | value when not isNullable && isValueNone value -> value
             | value -> wrap value
     else
@@ -886,13 +886,11 @@ let rec internal compileByType
                 | false, _ -> Ok null
             // Null is no list at all rather than a list with a null item
             | NullValue -> Ok null
+            // A single value is a list of one item, which is coerced and checked as an item of a list literal is. It stays an
+            // item even if its type coerces it to null, which a list of non-null items rejects
             | _ -> result {
-                // try to construct a list from single element
-                let! single = coerceValue getInputContext value variables |> nestItemErrors 0
-
-                // The item is wrapped even if its type coerces the value to null, and an item of a list of nullable items is an
-                // option, just like the items of a list literal above
-                return! buildCollection [| convertLiteralItem single |]
+                let! item = coerceItem getInputContext variables 0 value
+                return! buildCollection [| item |]
               }
 
     | Nullable (Input innerDef) ->
