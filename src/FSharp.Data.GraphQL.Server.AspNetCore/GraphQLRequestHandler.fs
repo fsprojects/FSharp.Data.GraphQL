@@ -1,6 +1,8 @@
 namespace FSharp.Data.GraphQL.Server.AspNetCore
 
 open System
+open System.Collections.Generic
+open System.Collections.Immutable
 open System.IO
 open System.Text.Json
 open System.Text.Json.Serialization
@@ -9,6 +11,7 @@ open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Logging
 open Microsoft.Extensions.Options
+open Microsoft.Extensions.Primitives
 
 open FSharp.Data.GraphQL
 open FsToolkit.ErrorHandling
@@ -21,6 +24,197 @@ module private DeferredEventLogging =
 
     /// The path of a deferred event as one string for the log, its segments joined as GraphQL error paths print them
     let formatPath (path : obj list) = String.Join<obj> ("/", path)
+
+/// <summary>
+/// Recognizes requests for Apollo automatic persisted queries, which this server does not support.
+/// </summary>
+/// <remarks>
+/// <para>
+/// Apollo Client's persisted query link first sends only a hash of the query in <c>extensions.persistedQuery</c>, and sends
+/// the full query instead once the server answers with the <c>PersistedQueryNotSupported</c> error.
+/// </para>
+/// <para>
+/// The answer follows Apollo Server 5.5.1 with persisted queries disabled: <c>processGraphQLRequest</c> in
+/// <c>packages/server/src/requestPipeline.ts</c> rejects every request whose <c>extensions.persistedQuery</c> is truthy,
+/// whether it carries the query too or not, before looking at anything else, with the <c>PersistedQueryNotSupportedError</c>
+/// of <c>packages/server/src/internalErrorClasses.ts</c>: HTTP 200 and <c>cache-control: private, no-cache, must-revalidate</c>.
+/// </para>
+/// <para>
+/// The <c>subscribe</c> message of <c>graphql-transport-ws</c> is deliberately not checked: the protocol requires its payload
+/// to carry the query, a payload without one is already rejected, and its query is always executed, never answered with the
+/// introspection result. Apollo Client's <c>GraphQLWsLink</c> sends the full query together with the operation's extensions,
+/// a persisted query hash included, and the <c>graphql-ws</c> reference server Apollo Server's subscription setup relies on
+/// does not process persisted queries either, so rejecting such a payload would only break subscriptions that work.
+/// </para>
+/// </remarks>
+module internal PersistedQueries =
+
+    [<Literal>]
+    let NotSupportedMessage = "PersistedQueryNotSupported"
+
+    [<Literal>]
+    let NotSupportedCode = "PERSISTED_QUERY_NOT_SUPPORTED"
+
+    /// The member of the request extensions carrying the persisted query hash
+    [<Literal>]
+    let ExtensionName = "persistedQuery"
+
+    /// The query string parameter of a GET request carrying the request extensions as JSON
+    [<Literal>]
+    let ExtensionsParameterName = "extensions"
+
+    /// The member of a request body carrying the request extensions
+    [<Literal>]
+    let ExtensionsMemberName = "extensions"
+
+    /// Forbids caching the answer, so that the full query the client sends next is not answered from a cache
+    let notSupportedCacheControl = StringValues "private, no-cache, must-revalidate"
+
+    /// The error Apollo Server answers with. Shared by every request, which is safe because both the record and its
+    /// immutable extensions dictionary cannot be changed.
+    let notSupportedError =
+        let extensions = ImmutableDictionary.CreateRange (StringComparer.Ordinal, [ kvpObj "code" NotSupportedCode ])
+        GQLProblemDetails.Create (NotSupportedMessage, extensions)
+
+/// <summary>
+/// Whether the <c>extensions</c> of a request ask for an Apollo automatic persisted query: whether their
+/// <c>persistedQuery</c> member is truthy in JavaScript, which is how Apollo Server tests it.
+/// </summary>
+/// <remarks>
+/// <para>
+/// <see cref="PersistedQueryRequestConverter"/> reads it straight from the JSON of the request and skips every other value,
+/// so that extensions of any size are never copied: a client could otherwise make every request allocate a copy of a
+/// body as large as the server accepts.
+/// </para>
+/// <para>
+/// It is a struct rather than a record: the converters of the serializer options take precedence over the converter of a
+/// type, and the F# converter among them would read a record as one.
+/// </para>
+/// </remarks>
+[<Struct; JsonConverter(typeof<PersistedQueryRequestConverter>)>]
+type internal PersistedQueryRequest
+    /// <param name="isRequested">Whether the extensions ask for a persisted query.</param>
+    (isRequested : bool) =
+
+    /// Whether the extensions ask for a persisted query
+    member _.IsRequested = isRequested
+
+    /// <summary>
+    /// Whether the <c>extensions</c> query string parameter of a GET request asks for a persisted query. A value that is not
+    /// valid JSON is ignored, as the GET request handling ignores every other parameter.
+    /// </summary>
+    static member IsRequestedByQueryString (extensions : StringValues) =
+        // Few requests have the parameter, and Seq.exists boxes both the values and their enumerator
+        extensions.Count > 0
+        && extensions
+           |> Seq.exists (fun value ->
+               match value with
+               | null -> false
+               | value ->
+                   try
+                       (JsonSerializer.Deserialize<PersistedQueryRequest> value).IsRequested
+                   with :? JsonException ->
+                       false
+           )
+
+/// <summary>Reads a <see cref="PersistedQueryRequest"/> from the <c>extensions</c> of a request.</summary>
+and [<Sealed>] internal PersistedQueryRequestConverter () =
+    inherit JsonConverter<PersistedQueryRequest> ()
+
+    let persistedQueryHashPath = [ PersistedQueries.ExtensionName ]
+
+    /// <summary>Moves the reader to the end of the JSON value it is at.</summary>
+    /// <remarks>
+    /// <see cref="Utf8JsonReader.Skip"/> throws unless the reader knows that nothing follows what it has. The serializer gives a
+    /// converter the complete value, but a body that fills its buffer exactly, such as one of 16 KiB, hides from it that the
+    /// body ends there.
+    /// </remarks>
+    static member SkipValue (reader : byref<Utf8JsonReader>) =
+        if not (reader.TrySkip ()) then
+            raise (JsonException "The JSON value is incomplete.")
+
+    /// <summary>
+    /// Whether the JSON value the reader is at is truthy in JavaScript, leaving the reader at the end of the value
+    /// </summary>
+    static member private IsTruthy (reader : byref<Utf8JsonReader>) =
+        match reader.TokenType with
+        | JsonTokenType.StartObject
+        | JsonTokenType.StartArray ->
+            PersistedQueryRequestConverter.SkipValue (&reader)
+            true
+        | JsonTokenType.True -> true
+        // The empty string is the only one that is not truthy
+        | JsonTokenType.String -> not (reader.ValueTextEquals "")
+        | JsonTokenType.Number ->
+            match reader.TryGetDouble () with
+            | true, number -> number <> 0.0
+            // Out of the range of a double, so not zero
+            | false, _ -> true
+        | _ -> false
+
+    /// <summary>
+    /// Whether the member <paramref name="path"/> leads to from the JSON value the reader is at is truthy in JavaScript,
+    /// leaving the reader at the end of that value. With duplicate members the last one counts, as in JSON.parse.
+    /// </summary>
+    static member IsTruthyAt (reader : byref<Utf8JsonReader>, path : string list) : bool =
+        match path with
+        | [] -> PersistedQueryRequestConverter.IsTruthy (&reader)
+        | name :: rest ->
+            let mutable isTruthy = false
+            if reader.TokenType = JsonTokenType.StartObject then
+                // Each property name is followed by its value
+                while reader.Read () && reader.TokenType <> JsonTokenType.EndObject do
+                    let isNext = reader.ValueTextEquals name
+                    reader.Read () |> ignore
+                    if isNext then
+                        isTruthy <- PersistedQueryRequestConverter.IsTruthyAt (&reader, rest)
+                    else
+                        PersistedQueryRequestConverter.SkipValue (&reader)
+            else
+                // A value that is not an object holds no member
+                PersistedQueryRequestConverter.SkipValue (&reader)
+            isTruthy
+
+    override _.Read (reader, _, _) =
+        PersistedQueryRequest (PersistedQueryRequestConverter.IsTruthyAt (&reader, persistedQueryHashPath))
+
+    override _.Write (_, _, _) = raise (NotSupportedException "Persisted query requests are only read.")
+
+/// <summary>
+/// A GraphQL over HTTP request body as the request handler reads it: a <see cref="GQLRequestContent"/>, unless its
+/// <c>extensions</c> ask for a persisted query, which leaves out the query <see cref="GQLRequestContent"/> requires.
+/// </summary>
+/// <remarks>
+/// <para>It lets the handler deserialize a request once and leaves the public request type unchanged.</para>
+/// <para>It is a struct rather than a union for the reason <see cref="PersistedQueryRequest"/> is not a record.</para>
+/// </remarks>
+[<Struct; JsonConverter(typeof<GQLRequestEnvelopeConverter>)>]
+type internal GQLRequestEnvelope
+    /// <param name="request">The request, or <see cref="ValueNone"/> when it asks for a persisted query.</param>
+    (request : GQLRequestContent voption) =
+
+    /// The request, or ValueNone when it asks for a persisted query
+    member _.Request = request
+
+/// <summary>Reads a <see cref="GQLRequestEnvelope"/> from the body of a request.</summary>
+and [<Sealed>] internal GQLRequestEnvelopeConverter () =
+    inherit JsonConverter<GQLRequestEnvelope> ()
+
+    let persistedQueryHashPath = [ PersistedQueries.ExtensionsMemberName; PersistedQueries.ExtensionName ]
+
+    // A null body goes to the deserializer of GQLRequestContent too, which reports it as any other value but an object
+    override _.HandleNull = true
+
+    override _.Read (reader, _, options) =
+        // A copy of the reader looks ahead for the persisted query hash, so that the request is deserialized only once
+        let mutable lookahead = reader
+        if PersistedQueryRequestConverter.IsTruthyAt (&lookahead, persistedQueryHashPath) then
+            PersistedQueryRequestConverter.SkipValue (&reader)
+            GQLRequestEnvelope ValueNone
+        else
+            GQLRequestEnvelope (ValueSome (JsonSerializer.Deserialize<GQLRequestContent> (&reader, options)))
+
+    override _.Write (_, _, _) = raise (NotSupportedException "GraphQL request envelopes are only read.")
 
 /// Handles GraphQL requests using a provided root schema.
 type DefaultGraphQLRequestHandler<'Root>
@@ -155,6 +349,18 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
             return bytesRead > 0
     }
 
+    /// Rejects a request for an Apollo automatic persisted query with the answer Apollo Server gives when they are disabled,
+    /// so that Apollo Client's persisted query link sends the full query instead (see the PersistedQueries module)
+    let rejectPersistedQuery () : Result<'Accepted, IResult> =
+        logger.LogDebug "Request asks for an automatic persisted query, which is not supported"
+        ctx.Response.Headers.CacheControl <- PersistedQueries.notSupportedCacheControl
+        // Only the errors, as Apollo Server answers: Apollo Client 4 takes a result with any other top-level member than
+        // data, errors and extensions for no GraphQL result at all, and then never falls back to the full query
+        let response = struct {| errors = [ PersistedQueries.notSupportedError ] |}
+        // HTTP 200 as Apollo Server answers, so that the client's handling of other statuses cannot mask the error;
+        // the error result stops the request from going any further
+        Error (TypedResults.Ok response :> IResult)
+
     /// Execute default or custom introspection query
     abstract ExecuteIntrospectionQuery : ast : Ast.Document voption -> Task<IResult>
 
@@ -175,16 +381,33 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
     /// and lastly by parsing document AST for introspection operation definition.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// This consumes the request body: after JSON binding, the body stream position stays at its end,
     /// so calling this more than once (e.g. once from a derived handler and again from
     /// <see cref="HandleAsync"/>) will fail to bind the request on the second call.
+    /// </para>
+    /// <para>
+    /// Apollo automatic persisted queries are not supported. A request whose <c>extensions.persistedQuery</c> is set to anything
+    /// but <c>null</c>, <c>false</c>, <c>0</c> or <c>""</c> (the values JavaScript treats as false, as Apollo Server tests it),
+    /// in the JSON body or in the <c>extensions</c> query string parameter of a <c>GET</c> request, whether it carries the query
+    /// too or not, is answered as Apollo Server answers it with persisted queries disabled: the error result is an HTTP 200
+    /// response with a single <c>PersistedQueryNotSupported</c> error whose <c>extensions.code</c> is
+    /// <c>PERSISTED_QUERY_NOT_SUPPORTED</c>, and the <c>Cache-Control</c> header of the response is set to
+    /// <c>private, no-cache, must-revalidate</c>.
+    /// </para>
     /// </remarks>
     /// <returns>Result of check of <see cref="OperationType"/></returns>
     member _.CheckOperationType () = taskResult {
 
         let checkAnonymousFieldsOnly (ctx : HttpContext) = taskResult {
-            let! gqlRequest = ctx.TryBindJsonAsync<GQLRequestContent>(GQLRequestContent.expectedJSON)
-            let! ast = Parser.parseOrIResult ctx.Request.Path.Value gqlRequest.Query
+            let! envelope = ctx.TryBindJsonAsync<GQLRequestEnvelope>(GQLRequestContent.expectedJSON)
+            // One binding for both outcomes, since each binding of a Result allocates a task
+            let! ast =
+                match envelope.Request with
+                // The envelope carries no request when it asks for a persisted query
+                | ValueNone -> rejectPersistedQuery ()
+                | ValueSome gqlRequest -> Parser.parseOrIResult ctx.Request.Path.Value gqlRequest.Query
+            let gqlRequest = envelope.Request.Value
             let operationName = gqlRequest.OperationName |> Skippable.toValueOption
 
             let createParsedContent () = {
@@ -222,8 +445,11 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
         let request = ctx.Request
 
         if HttpMethods.Get = request.Method then
-            logger.LogTrace ("Request is GET. Must be an introspection query")
-            return IntrospectionQuery <| ValueNone
+            if PersistedQueryRequest.IsRequestedByQueryString request.Query[PersistedQueries.ExtensionsParameterName] then
+                return! rejectPersistedQuery ()
+            else
+                logger.LogTrace ("Request is GET. Must be an introspection query")
+                return IntrospectionQuery <| ValueNone
         else
             let! hasBody = checkIfHasBody request
 
