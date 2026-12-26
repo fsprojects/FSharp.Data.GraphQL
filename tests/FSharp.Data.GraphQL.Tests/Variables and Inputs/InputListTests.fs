@@ -262,6 +262,17 @@ let ``Execute handles list inputs and nullability and does not allow non-null li
         empty errors
         data |> equals (upcast expected)
 
+[<Theory>]
+[<InlineData "list">]
+[<InlineData "nnList">]
+let ``Execute takes a single literal value for a list of nullable items as a list of one item`` (field : string) =
+    let ast = parse $"""{{ %s{field}(input: "A") }}"""
+    let result = sync <| Executor(schema).AsyncExecute (ast, getMockInputContext)
+    let expected = NameValueLookup.ofList [ field, upcast """["A"]""" ]
+    ensureDirect result <| fun data errors ->
+        empty errors
+        data |> equals (upcast expected)
+
 [<Fact>]
 let ``Execute handles list inputs and nullability and does not allow non-null lists of non-nulls to contain null`` () =
     let ast =

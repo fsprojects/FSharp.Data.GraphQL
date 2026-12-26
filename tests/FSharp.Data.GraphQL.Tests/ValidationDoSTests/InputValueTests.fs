@@ -82,9 +82,6 @@ let ``Validation of variable defaults that refer to each other terminates`` () =
 let ``Validation rejects the default of a variable that refers to a variable however it is used`` (document : string) (message : string) =
     validate document |> errorMessages |> equals [| message |]
 
-/// A list that holds the list below it twice, so it has as many paths to its innermost list as two to the number of levels
-let private sharedLists (levels : int) (innermost : InputValue) =
-    Seq.fold (fun (value : InputValue) _ -> ListValue [ value; value ]) innermost (seq { 1..levels })
 
 /// The context of the document with the type and the default value of its first variable replaced, as a document built in code may have them
 let private withFirstVariable (inputType : InputType) (defaultValue : InputValue) (query : string) =
