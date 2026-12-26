@@ -2933,12 +2933,18 @@ module Ast =
     ]
 
     /// <summary>
-    /// Runs all validations against the document, unless the document exceeds the size limits. The information about the
-    /// schema is built only for a document within the limits.
+    /// Runs all validations against the document, unless the document exceeds the size limits,
+    /// and stops once more than <paramref name="maxErrors"/> errors are found. The information about the schema is built only
+    /// for a document within the limits.
     /// </summary>
+    /// <remarks>
+    /// Like graphql-js, the result then holds the first <paramref name="maxErrors"/> errors followed by an error saying
+    /// that validation was aborted.
+    /// </remarks>
     let private validateWithinLimits
         (maxRecursiveSelections : int)
         (maxNestingDepth : int)
+        (maxErrors : int)
         (getSchemaInfo : unit -> SchemaInfo)
         (ast : Document)
         =
@@ -2946,17 +2952,54 @@ module Ast =
         | ValidationError _ as limitExceeded -> limitExceeded
         | Success ->
             let context = getValidationContext (getSchemaInfo ()) ast
-            allValidations
-            |> ValidationResult.collect (fun validate -> validate context)
+            // Both a rule and the collection of the errors of all the rules stop once more errors are found than are reported, so
+            // that the thousands of errors that a small document can cause are not built, as in a field with many unknown
+            // arguments selected by many fragment spreads
+            use _ = ErrorLimit.within maxErrors
+            match allValidations |> ValidationResult.collect (fun validate -> validate context) with
+            | ValidationError errors when errors.Length > maxErrors ->
+                ValidationError [
+                    yield! List.take maxErrors errors
+                    AstError.Create ErrorLimit.AbortedMessage
+                ]
+            | result -> result
 
-    /// Runs all validations against the document, unless the document exceeds the size limits.
+    /// <summary>
+    /// Runs all validations against the document, unless the document exceeds the size limits,
+    /// and stops once more than <paramref name="maxErrors"/> errors are found.
+    /// </summary>
     let internal validateDocumentWithLimits
         (maxRecursiveSelections : int)
         (maxNestingDepth : int)
+        (maxErrors : int)
         (schema : IntrospectionSchema)
         (ast : Document)
         =
-        validateWithinLimits maxRecursiveSelections maxNestingDepth (fun () -> SchemaInfo.FromIntrospectionSchema schema) ast
+        validateWithinLimits maxRecursiveSelections maxNestingDepth maxErrors (fun () -> SchemaInfo.FromIntrospectionSchema schema) ast
+
+    /// <summary>
+    /// Runs all validations against the document, unless the document exceeds the default size limits,
+    /// and stops once more than <paramref name="maxErrors"/> errors are found.
+    /// </summary>
+    let internal validateDocumentWithMaxErrors (maxErrors : int) (schema : IntrospectionSchema) (ast : Document) =
+        validateDocumentWithLimits
+            DocumentLimitsDefaults.MaxRecursiveSelections
+            DocumentLimitsDefaults.MaxNestingDepth
+            maxErrors
+            schema
+            ast
+
+    /// <summary>
+    /// Does what <see cref="validateDocumentWithMaxErrors"/> does and also checks the literals of a custom scalar against the
+    /// ones that it declares in <see cref="ScalarDef.AcceptedLiterals"/>.
+    /// </summary>
+    let internal validateDocumentAgainstSchemaWithMaxErrors (maxErrors : int) (schema : ISchema) (ast : Document) =
+        validateWithinLimits
+            DocumentLimitsDefaults.MaxRecursiveSelections
+            DocumentLimitsDefaults.MaxNestingDepth
+            maxErrors
+            (fun () -> SchemaInfo.FromSchema schema)
+            ast
 
     /// <summary>
     /// Run all available Ast validations against the given Document and IntrospectionSchema, unless the document exceeds the
@@ -2964,11 +3007,7 @@ module Ast =
     /// valid. Use <see cref="validateDocumentAgainstSchema"/> where the schema itself is available.
     /// </summary>
     let validateDocument (schema : IntrospectionSchema) (ast : Document) =
-        validateDocumentWithLimits
-            DocumentLimitsDefaults.MaxRecursiveSelections
-            DocumentLimitsDefaults.MaxNestingDepth
-            schema
-            ast
+        validateDocumentWithMaxErrors DocumentLimitsDefaults.MaxValidationErrors schema ast
 
     /// <summary>
     /// Run all available Ast validations against the given Document and schema, unless the document exceeds the default size
@@ -2976,8 +3015,4 @@ module Ast =
     /// <see cref="ScalarDef.AcceptedLiterals"/>.
     /// </summary>
     let validateDocumentAgainstSchema (schema : ISchema) (ast : Document) =
-        validateWithinLimits
-            DocumentLimitsDefaults.MaxRecursiveSelections
-            DocumentLimitsDefaults.MaxNestingDepth
-            (fun () -> SchemaInfo.FromSchema schema)
-            ast
+        validateDocumentAgainstSchemaWithMaxErrors DocumentLimitsDefaults.MaxValidationErrors schema ast

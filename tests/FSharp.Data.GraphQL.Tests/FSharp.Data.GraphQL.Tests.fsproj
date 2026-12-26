@@ -127,6 +127,7 @@
     <Compile Include="ValidationDoSTests\Common.fs" />
     <Compile Include="ValidationDoSTests\FragmentCycleTests.fs" />
     <Compile Include="ValidationDoSTests\DocumentSizeTests.fs" />
+    <Compile Include="ValidationDoSTests\ErrorLimitTests.fs" />
     <Compile Include="AssemblyInfo.fs" />
   </ItemGroup>
 
