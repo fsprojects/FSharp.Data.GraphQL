@@ -226,8 +226,6 @@ module SchemaDefinitions =
             match e.TryGetInt32() with
             | true, value -> Ok value
             | false, _ -> e.GetDeserializeError(destinationType, Int32.MinValue, Int32.MaxValue)
-        | Variable e when e.ValueKind = JsonValueKind.True -> Ok 1
-        | Variable e when e.ValueKind = JsonValueKind.False -> Ok 0
         | Variable e -> e.GetDeserializeError (destinationType, Int32.MinValue, Int32.MaxValue)
         // A literal outside of the range is left to the error below, instead of overflowing into another number
         | InlineConstant (IntValue i) when i >= int64 Int32.MinValue && i <= int64 Int32.MaxValue -> Ok (int i)
@@ -242,8 +240,6 @@ module SchemaDefinitions =
             match e.TryGetInt64() with
             | true, value -> Ok value
             | false, _ -> e.GetDeserializeError(destinationType, Int64.MinValue, Int64.MaxValue)
-        | Variable e when e.ValueKind = JsonValueKind.True -> Ok 1L
-        | Variable e when e.ValueKind = JsonValueKind.False -> Ok 0L
         | Variable e -> e.GetDeserializeError (destinationType, Int64.MinValue, Int64.MaxValue)
         | InlineConstant (IntValue i) -> Ok (int64 i)
         | InlineConstant (BooleanValue b) -> Ok(if b then 1L else 0L)
@@ -254,8 +250,6 @@ module SchemaDefinitions =
         let destinationType = "float"
         function
         | Variable e when e.ValueKind = JsonValueKind.Number -> Ok (e.GetDouble())
-        | Variable e when e.ValueKind = JsonValueKind.True -> Ok 1.
-        | Variable e when e.ValueKind = JsonValueKind.False -> Ok 0.
         | Variable e -> e.GetDeserializeError (destinationType, Double.MinValue, Double.MaxValue)
         | InlineConstant (IntValue i) -> Ok(double i)
         | InlineConstant (FloatValue f) -> Ok f
@@ -266,13 +260,8 @@ module SchemaDefinitions =
     let coerceStringInput =
         let destinationType = "string"
         function
-        | Variable e ->
-            match e.ValueKind with
-            | JsonValueKind.String -> Ok (e.GetString())
-            | JsonValueKind.True
-            | JsonValueKind.False
-            | JsonValueKind.Number -> Ok (e.GetRawText())
-            | _ -> e.GetDeserializeError destinationType
+        | Variable e when e.ValueKind = JsonValueKind.String -> Ok (e.GetString())
+        | Variable e -> e.GetDeserializeError destinationType
         | InlineConstant (IntValue i) -> Ok(i.ToString(CultureInfo.InvariantCulture))
         | InlineConstant (FloatValue f) -> Ok(f.ToString(CultureInfo.InvariantCulture))
         | InlineConstant (StringValue s) -> Ok s
@@ -291,7 +280,6 @@ module SchemaDefinitions =
         function
         | Variable e when e.ValueKind = JsonValueKind.True -> Ok true
         | Variable e when e.ValueKind = JsonValueKind.False -> Ok false
-        | Variable e when e.ValueKind = JsonValueKind.Number -> Ok (if e.GetDouble() = 0. then false else true)
         | Variable e -> e.GetDeserializeError destinationType
         | InlineConstant (IntValue i) -> Ok(if i = 0L then false else true)
         | InlineConstant (FloatValue f) -> Ok(if f = 0. then false else true)
