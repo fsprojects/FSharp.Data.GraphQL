@@ -385,6 +385,20 @@ let ``Parser must skip ignored tokens after the last definition`` (ignoredTokens
     test expected $"{{ a }}%s{ignoredTokens}"
 
 [<Fact>]
+let ``Input objects with two fields of the same name are syntax errors`` () =
+    // Only the last one of the fields would be left of the object, so validation would never see the variable
+    let message =
+        tryParse "query ($q: String, $v: Item = { name: $q, name: \"x\" }) { f(a: $v) }"
+        |> wantError
+    Assert.Contains ("There can be only one input field named 'name'.", message, StringComparison.Ordinal)
+
+[<Fact>]
+let ``Input objects may use the name of a field again at another level`` () =
+    tryParse "{ f(a: { name: { name: 1 }, items: [{ name: 2 }, { name: 3 }] }) }"
+    |> wantDocument
+    |> ignore
+
+[<Fact>]
 let ``Parser must parse query with multiple arguments``() =
     let profilePic =
         [ argInt "width" 100; argInt "height" 50 ]
