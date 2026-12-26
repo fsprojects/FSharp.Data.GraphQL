@@ -131,6 +131,7 @@
     <Compile Include="ValidationDoSTests\SharedFieldTests.fs" />
     <Compile Include="ValidationDoSTests\InputValueTests.fs" />
     <Compile Include="ValidationDoSTests\OperationTests.fs" />
+    <Compile Include="ParserLimitsTests.fs" />
     <Compile Include="AssemblyInfo.fs" />
   </ItemGroup>
 

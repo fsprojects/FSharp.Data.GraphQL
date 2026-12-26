@@ -66,11 +66,7 @@ let sharedLists (levels : int) (innermost : InputValue) =
 /// Generous enough for slow CI machines, yet far below the minutes or hours that an exponential validation takes
 let timeout = TimeSpan.FromSeconds 10.0
 
-/// <summary>
-/// Runs the function on a thread with a 1 MiB stack, the smallest default thread stack among the supported platforms,
-/// and fails when the function does not complete within the timeout.
-/// </summary>
-let runIsolated (f : unit -> 'T) : 'T = runOnThread (1024 * 1024) timeout f
+let runIsolated (f : unit -> 'T) : 'T = runOnSmallStack timeout f
 
 let errorMessages (result : ValidationResult<GQLProblemDetails>) =
     match result with

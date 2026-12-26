@@ -347,6 +347,45 @@ let ``Parser must parse query with arguments 1``() =
       }
     }"""
 
+let private queryWithArgumentValue value =
+    fieldWithNameAndArgs "rate" [ arg "by" value ]
+    |> queryWithSelection
+    |> doc1
+
+[<Theory>]
+[<InlineData("0", 0)>]
+[<InlineData("-0", 0)>]
+[<InlineData("120", 120)>]
+[<InlineData("-120", -120)>]
+let ``Parser must parse integers`` (literal : string) (expected : int) =
+    test (queryWithArgumentValue (IntValue (int64 expected))) $"{{ rate(by: %s{literal}) }}"
+
+let floats : TheoryData<string, float> =
+    TheoryData<string, float> [|
+        struct ("1.5", 1.5)
+        struct ("-1.5", -1.5)
+        struct ("-0.5", -0.5)
+        struct ("1e3", 1000.0)
+        struct ("1E+3", 1000.0)
+        struct ("1.5e7", 15000000.0)
+        struct ("1.5E-07", 0.00000015)
+        struct ("-0.5e1", -5.0)
+    |]
+
+[<Theory>]
+[<MemberData(nameof floats)>]
+let ``Parser must parse floats`` (literal : string) (expected : float) =
+    test (queryWithArgumentValue (FloatValue expected)) $"{{ rate(by: %s{literal}) }}"
+
+[<Theory>]
+[<InlineData "-">]
+[<InlineData "01">]
+[<InlineData "1.">]
+[<InlineData "1.5e">]
+let ``Parser must reject malformed numbers`` (literal : string) =
+    Assert.Throws<FormatException> (fun () -> parse $"{{ rate(by: %s{literal}) }}" |> ignore)
+    |> ignore
+
 [<Fact>]
 let ``Parser must parse query with multiple arguments``() =
     let profilePic =
