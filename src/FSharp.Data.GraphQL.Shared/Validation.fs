@@ -1227,6 +1227,15 @@ module Ast =
             path
         )
 
+    /// Whether the scalar can hold the number. A literal is a 64-bit number, which scalars such as Long take, but an Int has
+    /// 32 bits only, see https://spec.graphql.org/September2025/#sec-Int.Input-Coercion
+    let private isInRangeOfScalar (tref : IntrospectionTypeRef) (value : InputValue) =
+        match tref.Name, value with
+        | ValueSome name, IntValue number when String.Equals (name, IntType.Name, StringComparison.Ordinal) ->
+            number >= Int64.MinInt32Value
+            && number <= Int64.MaxInt32Value
+        | _ -> true
+
     /// Checks that the value can be coerced to the type, leaving each variable that it references to the given check.
     let private checkIsCoercible
         (schemaInfo : SchemaInfo)
@@ -1252,7 +1261,11 @@ module Ast =
             | _ when tref.Kind = TypeKind.LIST -> check tref.OfType.Value argName value
             | _ ->
                 match schemaInfo.TryGetAcceptedLiterals tref with
-                | ValueSome acceptedLiterals when acceptedLiterals.HasFlag value.LiteralKind -> Success
+                | ValueSome acceptedLiterals when
+                    acceptedLiterals.HasFlag value.LiteralKind
+                    && isInRangeOfScalar tref value
+                    ->
+                    Success
                 | ValueSome _ -> canNotCoerceError path argName
                 | ValueNone ->
                     match value with

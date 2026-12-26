@@ -512,6 +512,7 @@ type NestedArgumentFilter = { Min : int }
 [<InlineData ("{}", "Can not coerce argument 'filter'. Argument definition 'NestedArgumentFilter' have a required field 'min', but that field does not exist in the literal value for the argument.")>]
 [<InlineData ("{ min: 1, max: 2 }", "Can not coerce argument 'filter'. The field 'max' is not a valid field in the argument definition.")>]
 [<InlineData ("1", "Argument field or value named 'filter' can not be coerced. It does not match a valid literal representation for the type.")>]
+[<InlineData ("{ min: 2147483648 }", "Argument field or value named 'min' can not be coerced. It does not match a valid literal representation for the type.")>]
 let ``Execution rejects an invalid input object of a field below the root before running any resolver`` (filter : string, message : string) =
     let resolverCalls = ref 0
     let countResolverCall () = resolverCalls.Value <- resolverCalls.Value + 1

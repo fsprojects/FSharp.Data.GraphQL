@@ -1343,6 +1343,23 @@ let ``Validation by the introspection should reject the literals that the specif
     validateLiteral literalsClientInfo argument
     |> equals (literalError argumentName)
 
+[<Theory>]
+[<InlineData "int: 2147483648">]
+[<InlineData "int: -2147483649">]
+let ``Validation should reject an Int literal outside of the 32-bit range`` (argument : string) =
+    validateLiteral literalsServerInfo argument |> equals (literalError "int")
+    validateLiteral literalsClientInfo argument |> equals (literalError "int")
+
+[<Theory>]
+[<InlineData "int: 2147483647">]
+[<InlineData "int: -2147483648">]
+[<InlineData "long: 2147483648">]
+[<InlineData "float: 2147483648">]
+[<InlineData "id: 2147483648">]
+let ``Validation should accept a number that is in the range of its scalar`` (argument : string) =
+    validateLiteral literalsServerInfo argument |> equals Success
+    validateLiteral literalsClientInfo argument |> equals Success
+
 [<Fact>]
 let ``Executors that share a validation cache should not take the results of schemas with other accepted literals`` () =
     let schemaWith acceptedLiterals =
