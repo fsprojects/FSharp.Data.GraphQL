@@ -1,4 +1,4 @@
-/// The schema and the helpers that several files of these tests use
+/// The schema, the documents and the limits that several files of these tests use
 [<AutoOpen>]
 module internal FSharp.Data.GraphQL.Tests.ValidationDoSTests.Common
 
@@ -37,6 +37,7 @@ and QueryType : ObjectDef<obj> =
                 Define.Field ("user", UserType, (fun _ root -> root))
                 for name in [| "a"; "b"; "c"; "d"; "e" |] do
                     Define.Field (name, StringType, (fun _ _ -> ""))
+                Define.Field ("list", StringType, [ Define.Input ("x", ListOf IntType) ], (fun _ _ -> ""))
             ]
     )
 

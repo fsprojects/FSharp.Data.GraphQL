@@ -1,0 +1,28 @@
+/// Default limits on the work that an untrusted document can cause while it is validated.
+[<RequireQualifiedAccess>]
+module FSharp.Data.GraphQL.DocumentLimitsDefaults
+
+/// <summary>
+/// The maximum nesting depth of a document once its fragment spreads are inlined.
+/// <para>
+/// Every selection set of a field, every inline fragment, every fragment spread, and every list and object of an
+/// argument adds one level. The default value and the type of a variable are nested no deeper either.
+/// </para>
+/// </summary>
+[<Literal>]
+let MaxNestingDepth = 128
+
+/// <summary>
+/// The maximum number of selections that the validation of a document may inline.
+/// <para>
+/// Fields, inline fragments, fragment spreads, the directives of each of them and of each spread fragment, and the arguments
+/// of those directives are counted after fragment spreads are inlined, over all the operations and fragment definitions of the
+/// document.
+/// </para>
+/// <para>
+/// The work of validating and planning a document grows with this number, so a higher limit lets a small document
+/// keep a server busy for longer.
+/// </para>
+/// </summary>
+[<Literal>]
+let MaxRecursiveSelections = 25_000
