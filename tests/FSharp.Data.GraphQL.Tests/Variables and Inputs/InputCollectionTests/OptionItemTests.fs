@@ -581,7 +581,6 @@ let ``A value of a scalar that is an option of an option must reach the paramete
     |> ensureData expected
 
 type ValueInput<'Value> = { Value : 'Value }
-type SkippableValueInput<'Value> = { Value : Skippable<'Value> }
 
 /// The value of the only field of the input object is written with its cases, which tell whether the option that the scalar
 /// gives is kept as it is
@@ -599,13 +598,7 @@ let private objectOptionInputSchema =
             valueInputField<voption<obj>> "optionsForValueOptions" (Define.Input ("value", Nullable objectOptionType))
             valueInputField<option<option<int>>> "maybeNumbers" (Define.Input ("value", Nullable maybeNumberType))
             valueInputField<option<obj>> "defaulted" (Define.Input ("value", Nullable objectOptionType, defaultValue = Some (box 5)))
-            inputField
-                "skippable"
-                (Define.InputObject<SkippableValueInput<option<obj>>> (
-                    "skippableInput",
-                    [ Define.SkippableInput ("value", Nullable objectOptionType) ]
-                ))
-                (fun input -> $"%A{input.Value}")
+            valueInputField<Skippable<option<obj>>> "skippable" (Define.SkippableInput ("value", Nullable objectOptionType))
         ]
 
 [<Theory>]
