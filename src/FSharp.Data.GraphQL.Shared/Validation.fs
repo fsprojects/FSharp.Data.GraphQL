@@ -2871,7 +2871,7 @@ module Ast =
     /// </remarks>
     let private checkVariablesDefinedInArguments
         (referenced : Dictionary<Argument list, ReferencedVariables>)
-        (variableDefinitions : Set<string>)
+        (variableDefinitions : HashSet<string>)
         (reportUndefined : string -> string -> ValidationResult<GQLProblemDetails>)
         (arguments : Argument list)
         =
@@ -2908,7 +2908,7 @@ module Ast =
 
     let private checkVariablesDefinedInDirective
         (referenced : Dictionary<Argument list, ReferencedVariables>)
-        (variableDefinitions : Set<string>)
+        (variableDefinitions : HashSet<string>)
         (path : FieldPath)
         (owner : DirectiveOwner)
         (directive : Directive)
@@ -2952,7 +2952,7 @@ module Ast =
     let private getVariableDefinitionChecks
         (fragments : IReadOnlyDictionary<string, FragmentDefinition>)
         (referenced : Dictionary<Argument list, ReferencedVariables>)
-        (variableDefinitions : Set<string>)
+        (variableDefinitions : HashSet<string>)
         (path : FieldPath)
         (selections : Selection list)
         : (unit -> ValidationResult<GQLProblemDetails>) seq =
@@ -3111,7 +3111,7 @@ module Ast =
     /// </summary>
     let private checkVariablesDefinedInOperationDirective
         (values : ValueVariables)
-        (variableDefinitions : Set<string>)
+        (variableDefinitions : HashSet<string>)
         (operation : OperationDefinition)
         (path : FieldPath)
         (directive : Directive)
@@ -3150,10 +3150,11 @@ module Ast =
         |> ValidationResult.collect (function
             | OperationDefinition def ->
                 let path = operationPath def
-                let varNames =
-                    def.VariableDefinitions
-                    |> Seq.map _.VariableName
-                    |> Set.ofSeq
+                // Filled once and then only looked up: a HashSet takes less memory for that than Set and ImmutableHashSet, and
+                // less time as well once there are more than two variables
+                let varNames = HashSet.ordinalNames def.VariableDefinitions.Length
+                for definition in def.VariableDefinitions do
+                    varNames.Add definition.VariableName |> ignore
                 // The directives of the operation come before its selection set in the document
                 (def.Directives
                  |> ValidationResult.collect (checkVariablesDefinedInOperationDirective values varNames def path))
