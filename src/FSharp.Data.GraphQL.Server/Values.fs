@@ -225,6 +225,23 @@ let private getNullableItemWrapper (itemType : Type) : objnull -> objnull =
     | false, _ -> nullableItemWrappers.GetOrAdd (itemType, createNullableItemWrapper itemType)
 
 /// <summary>
+/// Creates the function that puts a value that a literal or a variable is coerced to into the option, or into the value option,
+/// of the type given, as it is.
+/// </summary>
+/// <remarks>
+/// The value of a scalar of objects may be an option itself, which <see cref="normalizeOptional"/> would take for the option of
+/// the type. A value that the option cannot hold as it is, such as one of another type, is left for what follows to convert or
+/// to reject.
+/// </remarks>
+let private createCoercedValueWrapper (optionalType : Type) : objnull -> objnull =
+    let valueType = optionalType.GenericTypeArguments[0]
+    let wrap = getNullableItemWrapper optionalType
+    function
+    | null -> wrap null
+    | value when valueType.IsInstanceOfType value -> wrap value
+    | value -> value
+
+/// <summary>
 /// Creates the function that puts the value of a skippable field into the <see cref="T:System.Text.Json.Serialization.Skippable`1"/>
 /// that the constructor parameter has for it. The members of the type are looked up here, once for the parameter, and not for
 /// every value of the field.
@@ -365,14 +382,27 @@ let private (|ListItems|_|) (collectionType : Type) (value : obj) : voption<IEnu
     | _ -> ValueNone
 
 /// <summary>
-/// Creates the function that converts a coerced value into the type of the items of a list, such as an option, which the value
-/// is wrapped into.
+/// Creates the function that puts a value that a literal is coerced to, the variables in it included, into the type of the items
+/// of a list: an item of a list literal, or the single value that is taken for a list.
+/// </summary>
+/// <remarks>
+/// An item of a nullable list is wrapped as it is, as one of a variable list is. There is no default value among these values,
+/// so none of them is an option of another kind that is to be changed into that of the definition.
+/// </remarks>
+let private createLiteralItemWrapper (itemDef : InputDef) : objnull -> objnull =
+    match itemDef with
+    | :? NullableDef -> createCoercedValueWrapper itemDef.Type
+    | _ -> normalizeOptional itemDef.Type
+
+/// <summary>
+/// Creates the function that converts a coerced value into the type of the items of a list with the function given, such as one
+/// that wraps the value into an option, and checks that it can be an item.
 /// </summary>
 /// <remarks>
 /// A value that cannot be an item is an error. Validation compares the type of a variable with the type of an argument only,
 /// so a variable inside a literal may have a <see langword="null"/> for a list of non-null items, or a value of another type.
 /// </remarks>
-let private createItemNormalizer (itemDef : InputDef) : obj -> Result<obj, IGQLError list> =
+let private createItemNormalizer (normalize : objnull -> objnull) (itemDef : InputDef) : obj -> Result<obj, IGQLError list> =
     let itemType = itemDef.Type
     // Only the GraphQL definition tells whether a null item is allowed. An option as the .NET type of the items does not allow it:
     // the values of a mandatory custom scalar may be options themselves
@@ -382,7 +412,7 @@ let private createItemNormalizer (itemDef : InputDef) : obj -> Result<obj, IGQLE
             match value with
             // The default of a value type is a value of its own, such as 0
             | null when not isNullable -> null
-            | value -> normalizeOptional itemType value
+            | value -> normalize value
         match item with
         | null when isNullable -> Ok null
         | null -> Error (createCoercionError $"Non-nullable list item expected value of type '%s{string itemDef}', but got 'null'.")
@@ -446,7 +476,9 @@ let rec private createListConverter
 /// Creates the function that converts an item of a list that a variable holds into the type that the definition of the list
 /// the variable is passed to has for its items.
 and private createItemConverter (itemDef : InputDef) : obj -> Result<obj, IGQLError list> =
-    let toItem = createItemNormalizer itemDef
+    // The items of a variable list or of a default value are options of their own definitions already, which may be of another
+    // kind than the options of this one
+    let toItem = createItemNormalizer (normalizeOptional itemDef.Type) itemDef
     let convertList = voption {
         // Only an item that is a list by its definition is converted, so a collection of its own items is not converted forever
         let! nestedItemDef = tryGetListItemDef itemDef
@@ -493,6 +525,32 @@ let private createCollectionConverter (fieldDef : InputDef) (parameterType : Typ
                 | value -> value
         )
         |> ValueOption.defaultValue id
+
+/// <summary>
+/// Creates the function that puts the value that a nullable field of an input object is coerced to into the option, or into the
+/// value option, that the parameter of the field has.
+/// </summary>
+/// <remarks>
+/// <para>
+/// It is put there before <see cref="createCollectionConverter"/> and <see cref="normalizeOptional"/> get it, which would take
+/// the option that a scalar of objects gives for the option of the definition, and take it off.
+/// </para>
+/// <para>
+/// A default value is the option of the definition already, and the value of a parameter that is not optional needs no option,
+/// so those are left to them.
+/// </para>
+/// </remarks>
+let private createFieldValueWrapper (fieldDef : InputDef) (parameterType : Type) : obj -> obj =
+    match fieldDef with
+    | :? NullableDef when ReflectionHelper.isTypeOptional parameterType ->
+        let definitionType = fieldDef.Type
+        let wrap = createCoercedValueWrapper parameterType
+        fun value ->
+            match withNull value with
+            | null -> wrap null
+            | value when Type.(=) (value.GetType (), definitionType) -> value
+            | value -> wrap value
+    | _ -> id
 
 /// Tries to convert type defined in AST into one of the type defs known in schema.
 let inline tryConvertAst schema ast =
@@ -574,7 +632,10 @@ let rec internal compileByType
                                             createSkippableWrapper param.ParameterType
                                         else
                                             normalizeOptional param.ParameterType
-                                    allParameters.Add (struct (ValueSome field, nothing, createCollectionConverter inputDef paramType, wrap))
+                                    let convert =
+                                        createFieldValueWrapper inputDef paramType
+                                        >> createCollectionConverter inputDef paramType
+                                    allParameters.Add (struct (ValueSome field, nothing, convert, wrap))
                                 else
                                     let expectedType = inputDef.Type.ToString ()
                                     let actualType = paramType.ToString ()
@@ -759,7 +820,8 @@ let rec internal compileByType
         let collectionType = inputDef.Type
         let convertVariable = createListConverter collectionType createCollection innerDef
         let coerceValue = compileByType (innerDef, innerDef) getInputContext
-        let toItem = createItemNormalizer innerDef
+        let wrapLiteralItem = createLiteralItemWrapper innerDef
+        let toItem = createItemNormalizer wrapLiteralItem innerDef
         let coerceItem getInputContext variables index value =
             coerceValue getInputContext value variables
             |> Result.bind toItem
@@ -790,7 +852,7 @@ let rec internal compileByType
 
                 // The item is wrapped even if its type coerces the value to null, and an item of a list of nullable items is an
                 // option, just like the items of a list literal above
-                return! buildCollection [| normalizeOptional itemType single |]
+                return! buildCollection [| wrapLiteralItem single |]
               }
 
     | Nullable (Input innerDef) ->
