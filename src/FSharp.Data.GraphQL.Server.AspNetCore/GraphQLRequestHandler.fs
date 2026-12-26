@@ -185,7 +185,11 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
         let checkAnonymousFieldsOnly (ctx : HttpContext) = taskResult {
             let! gqlRequest = ctx.TryBindJsonAsync<GQLRequestContent>(GQLRequestContent.expectedJSON)
             let! ast = Parser.parseOrIResult ctx.Request.Path.Value gqlRequest.Query
-            let operationName = gqlRequest.OperationName |> Skippable.toValueOption
+            // No operation can have an empty name, and clients send one for no name
+            let operationName =
+                gqlRequest.OperationName
+                |> Skippable.toValueOption
+                |> ValueOption.filter (not << String.IsNullOrEmpty)
 
             let createParsedContent () = {
                 Query = gqlRequest.Query
@@ -193,15 +197,19 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
                 OperationName = gqlRequest.OperationName
                 Variables = gqlRequest.Variables
             }
-            if ast.IsEmpty then
+            if ast.IsEmpty && operationName.IsNone then
                 logger.LogTrace ("Request is not GET, but 'query' field is an empty string. Must be an introspection query")
                 return IntrospectionQuery <| ValueNone
             else
                 match Ast.tryFindOperationByName operationName ast with
-                | None ->
+                | ValueNone when operationName.IsSome || ast.Definitions |> List.exists _.IsOperationDefinition ->
+                    logger.LogTrace "Document does not have the operation that the request asks for"
+                    // The executor finds none either and answers with the error
+                    return createParsedContent () |> OperationQuery
+                | ValueNone ->
                     logger.LogTrace "Document has no operation"
                     return IntrospectionQuery <| ValueNone
-                | Some op ->
+                | ValueSome op ->
                     if not (op.OperationType = Ast.Query) then
                         logger.LogTrace "Document operation is not of type Query"
                         return createParsedContent () |> OperationQuery
@@ -212,8 +220,12 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
                                 (fun field -> logger.LogTrace ("Operation Selection in Field with name: {fieldName}", field.Name))
                                 (fun _ -> logger.LogTrace "Operation Selection is non-Field type")
                                 op
+                        // `ExecuteIntrospectionQuery` takes neither the name of the operation nor the variables,
+                        // so it can execute only an operation that needs none of them
+                        let isOnlyOperation = (Ast.tryFindOperationByName ValueNone ast).IsSome
+                        let hasVariables = not op.VariableDefinitions.IsEmpty
 
-                        if hasNonMetaFields then
+                        if hasNonMetaFields || hasVariables || not isOnlyOperation then
                             return createParsedContent () |> OperationQuery
                         else
                             return IntrospectionQuery <| ValueSome ast

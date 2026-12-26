@@ -28,6 +28,17 @@ module internal Seq =
                 last <- enumerator.Current
             ValueSome last
 
+    let vtryExactlyOne (source : 'T seq) =
+        use enumerator = source.GetEnumerator ()
+        if not (enumerator.MoveNext ()) then
+            ValueNone
+        else
+            let item = enumerator.Current
+            if enumerator.MoveNext () then
+                ValueNone
+            else
+                ValueSome item
+
     let vchoose mapping seq =
         seq
         |> Seq.map mapping

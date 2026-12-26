@@ -15,15 +15,17 @@ let metaTypeFields =
 
 let private getOperation astDef =
     match astDef with
-    | Ast.OperationDefinition odef -> Some odef
-    | _ -> None
+    | Ast.OperationDefinition odef -> ValueSome odef
+    | _ -> ValueNone
 
-/// Find an operation by its name.
+/// Finds the operation of the given name or, when no name is given, the only operation of the document.
+/// A document of several operations has none to find without a name.
 [<CompiledName "TryFindOperationByName">]
 let tryFindOperationByName operationName (astDoc: Ast.Document)  =
-    match astDoc.Definitions |> List.choose getOperation, operationName with
-    | [ def ], _ -> Some def
-    | defs, name -> defs |> List.tryFind (fun def -> def.Name = name)
+    let operations = astDoc.Definitions |> Seq.vchoose getOperation
+    match operationName with
+    | ValueSome _ -> operations |> Seq.vtryFind (fun operation -> operation.Name = operationName)
+    | ValueNone -> operations |> Seq.vtryExactlyOne
 
 /// Determines if the operation contains fields beyond the allowed fields.
 /// And executes actions based on the result.

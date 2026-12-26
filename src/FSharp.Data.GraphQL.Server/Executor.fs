@@ -187,8 +187,10 @@ type Executor<'Root>
 
     let createExecutionPlan (ast: Document, operationName: string voption, meta : Metadata) =
         let documentId = ast.GetHashCode()
+        // No operation can have an empty name, and clients send one for no name
+        let operationName = operationName |> ValueOption.filter (not << String.IsNullOrEmpty)
         result {
-            match findOperation ast operationName with
+            match Server.Ast.tryFindOperationByName operationName ast with
             | ValueSome operation ->
                 let! rootDef =
                     match operation.OperationType with
@@ -225,10 +227,14 @@ type Executor<'Root>
                     return runMiddlewares _.PlanOperation planningCtx planOperation
                 with :? PlanMergeException as ex ->
                     return! Error <| [ GQLProblemDetails.CreateWithKind (ex.Message, ErrorKind.Validation) ]
-            | ValueNone -> return! Error <| [ GQLProblemDetails.CreateWithKind (
-                "No operation with specified name has been found for provided document",
-                ErrorKind.Validation
-            )]
+            | ValueNone ->
+                let message =
+                    match operationName with
+                    | ValueSome name -> $"The document has no operation named '%s{name}'."
+                    | ValueNone when ast.Definitions |> List.exists _.IsOperationDefinition ->
+                        "The document has several operations, so the request must have the name of the one to execute."
+                    | ValueNone -> "The document has no operation to execute."
+                return! Error <| [ GQLProblemDetails.CreateWithKind (message, ErrorKind.Validation) ]
         }
         |> Result.mapError (fun errs -> struct (documentId, errs))
 
