@@ -605,6 +605,7 @@ let private objectOptionInputSchema =
 [<InlineData("options", "ObjectOption", "Some (Some 3)", "None")>]
 [<InlineData("valueOptions", "ObjectValueOption", "Some (ValueSome 3)", "None")>]
 [<InlineData("optionsInValueOptions", "ObjectOption", "ValueSome (Some 3)", "ValueNone")>]
+// The scalar gives the very option of the definition, which is taken for it, as for an item of a nullable list
 [<InlineData("itemOptions", "ItemOption", "Some 3", "None")>]
 [<InlineData("optionsForValueOptions", "ObjectOption", "ValueSome (Some 3)", "ValueNone")>]
 [<InlineData("maybeNumbers", "MaybeNumber", "Some (Some 3)", "None")>]
@@ -662,3 +663,94 @@ let ``An option that a scalar of objects gives to a nullable argument must reach
     |> ensureData expected
     executeOn objectOptionArgumentSchema.Value "{ value(value: null) }" "{}"
     |> ensureData (NameValueLookup.ofList [ "value", upcast "ValueNone" ])
+
+/// The positions that have no option of the definition: items and fields that cannot be null, and parameters that are not options
+let private nonOptionalSchema =
+    lazy
+        createSchema [
+            writtenItemsField "items" (ListOf objectOptionType)
+            writtenItemsField "valueItems" (ListOf objectValueOptionType)
+            valueInputField<obj> "field" (Define.Input ("value", objectOptionType))
+            valueInputField<obj> "valueField" (Define.Input ("value", objectValueOptionType))
+            // The field cannot be null, while the parameter is an option, which holds the option of the scalar
+            valueInputField<option<obj>> "optionField" (Define.Input ("value", objectOptionType))
+            valueInputField<voption<obj>> "valueOptionField" (Define.Input ("value", objectValueOptionType))
+            valueInputField<obj> "defaulted" (Define.Input ("value", Nullable objectOptionType, defaultValue = Some (box 5)))
+            valueInputField<Skippable<obj>> "skippable" (Define.SkippableInput ("value", Nullable objectOptionType))
+        ]
+
+[<Theory>]
+[<InlineData("items", "ObjectOption", "[Some 3]")>]
+[<InlineData("valueItems", "ObjectValueOption", "[ValueSome 3]")>]
+let ``A mandatory item of a literal list must be what the scalar of objects gives, as the item of a variable list is``
+    (field : string)
+    (scalar : string)
+    (expected : string)
+    =
+    let query = $"query Items($values: [%s{scalar}!]!) {{ %s{field}(values: $values) }}"
+    let itemQuery = $"query Item($value: %s{scalar}!) {{ %s{field}(values: [$value]) }}"
+    let expected = NameValueLookup.ofList [ field, upcast expected ]
+
+    executeOn nonOptionalSchema.Value $"""{{ %s{field}(values: ["3"]) }}""" "{}"
+    |> ensureData expected
+    executeOn nonOptionalSchema.Value $"""{{ %s{field}(values: "3") }}""" "{}"
+    |> ensureData expected
+    executeOn nonOptionalSchema.Value itemQuery """{ "value": "3" }"""
+    |> ensureData expected
+    executeOn nonOptionalSchema.Value query """{ "values": ["3"] }"""
+    |> ensureData expected
+    executeOn nonOptionalSchema.Value query """{ "values": "3" }"""
+    |> ensureData expected
+
+[<Theory>]
+[<InlineData("field", "ObjectOption", "Some 3")>]
+[<InlineData("valueField", "ObjectValueOption", "ValueSome 3")>]
+[<InlineData("optionField", "ObjectOption", "Some (Some 3)")>]
+[<InlineData("valueOptionField", "ObjectValueOption", "ValueSome (ValueSome 3)")>]
+let ``A mandatory field of an input object must give its parameter what the scalar of objects gives``
+    (field : string)
+    (scalar : string)
+    (expected : string)
+    =
+    let valueQuery = $"query Value($value: %s{scalar}!) {{ %s{field}(input: {{ value: $value }}) }}"
+    let inputQuery = $"query Input($input: %s{field}Input!) {{ %s{field}(input: $input) }}"
+    let expected = NameValueLookup.ofList [ field, upcast expected ]
+
+    executeOn nonOptionalSchema.Value $"""{{ %s{field}(input: {{ value: "3" }}) }}""" "{}"
+    |> ensureData expected
+    executeOn nonOptionalSchema.Value valueQuery """{ "value": "3" }"""
+    |> ensureData expected
+    executeOn nonOptionalSchema.Value inputQuery """{ "input": { "value": "3" } }"""
+    |> ensureData expected
+
+[<Fact>]
+let ``A nullable field with a default must give a parameter that is not an option what the scalar of objects gives`` () =
+    let query = "query Input($input: defaultedInput!) { defaulted(input: $input) }"
+    let given = NameValueLookup.ofList [ "defaulted", upcast "Some 3" ]
+    let byDefault = NameValueLookup.ofList [ "defaulted", upcast "5" ]
+
+    executeOn nonOptionalSchema.Value """{ defaulted(input: { value: "3" }) }""" "{}"
+    |> ensureData given
+    executeOn nonOptionalSchema.Value query """{ "input": { "value": "3" } }"""
+    |> ensureData given
+    executeOn nonOptionalSchema.Value "{ defaulted(input: {}) }" "{}"
+    |> ensureData byDefault
+    executeOn nonOptionalSchema.Value query """{ "input": {} }"""
+    |> ensureData byDefault
+
+[<Fact>]
+let ``A skippable field must give a parameter that is not an option what the scalar of objects gives`` () =
+    let query = "query Input($input: skippableInput!) { skippable(input: $input) }"
+    let given = NameValueLookup.ofList [ "skippable", upcast "Include (Some 3)" ]
+    let skipped = NameValueLookup.ofList [ "skippable", upcast "Skip" ]
+
+    executeOn nonOptionalSchema.Value """{ skippable(input: { value: "3" }) }""" "{}"
+    |> ensureData given
+    executeOn nonOptionalSchema.Value "query Value($value: ObjectOption) { skippable(input: { value: $value }) }" """{ "value": "3" }"""
+    |> ensureData given
+    executeOn nonOptionalSchema.Value query """{ "input": { "value": "3" } }"""
+    |> ensureData given
+    executeOn nonOptionalSchema.Value "{ skippable(input: { value: null }) }" "{}"
+    |> ensureData skipped
+    executeOn nonOptionalSchema.Value "{ skippable(input: {}) }" "{}"
+    |> ensureData skipped

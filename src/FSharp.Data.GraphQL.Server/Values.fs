@@ -62,6 +62,13 @@ let private getNothingFactory (t : Type) : unit -> objnull =
 let private getNothing (t : Type) : objnull = getNothingFactory t ()
 
 /// <summary>
+/// Whether the value is <see cref="ValueNone"/>, which is a structure, so it is not <see langword="null"/> when it is boxed.
+/// </summary>
+let private isValueNone (value : obj) : bool =
+    let valueType = value.GetType ()
+    ReflectionHelper.isValueOptionType valueType && value.Equals (getNothing valueType)
+
+/// <summary>
 /// The conversions between the values of a type and the options of them, for a type that is known at run time only.
 /// </summary>
 /// <remarks>
@@ -242,21 +249,49 @@ let private createCoercedValueWrapper (optionalType : Type) : objnull -> objnull
     | value -> value
 
 /// <summary>
+/// Creates the function that puts a value that a literal or a variable is coerced to, or a default value, into a type that holds
+/// no option of the definition: that of an item of a list that cannot be null, or of a parameter that is not an option.
+/// </summary>
+/// <remarks>
+/// <para>
+/// The value of a scalar of objects may be an option itself, which such a type takes as it is, while
+/// <see cref="normalizeOptional"/> would take the option off. Only the option of a nullable definition, such as that of its
+/// default value, is taken off.
+/// </para>
+/// <para>
+/// <see cref="ValueNone"/> is no value for a definition that cannot be null, as it is none for an item of a variable list.
+/// </para>
+/// </remarks>
+let private createNonOptionalValueConversion (definition : InputDef) (targetType : Type) : objnull -> objnull =
+    // Tells a value that the type can hold, but that is not to be taken as it is
+    let isToBeConverted : obj -> bool =
+        match definition with
+        | :? NullableDef ->
+            let definitionType = definition.Type
+            fun value -> Type.(=) (value.GetType (), definitionType)
+        | _ -> isValueNone
+    function
+    | null -> normalizeOptional targetType null
+    | value when targetType.IsInstanceOfType value && not (isToBeConverted value) -> value
+    | value -> normalizeOptional targetType value
+
+/// <summary>
 /// Creates the function that puts the value of a skippable field into the <see cref="T:System.Text.Json.Serialization.Skippable`1"/>
 /// that the constructor parameter has for it. The members of the type are looked up here, once for the parameter, and not for
 /// every value of the field.
 /// </summary>
-let private createSkippableWrapper (parameterType : Type) : objnull -> objnull =
+let private createSkippableWrapper (fieldDef : InputDef) (parameterType : Type) : objnull -> objnull =
     let ``include``, skip = ReflectionHelper.ofSkippable parameterType
     let valueType = parameterType.GenericTypeArguments[0]
     if ReflectionHelper.isTypeOptional valueType then
         fun value -> ``include`` (normalizeOptional valueType value)
     else
+        let convert = createNonOptionalValueConversion fieldDef valueType
         // The field is in the request, so only a coercion to `null` means that there is no value: `0`, `false` and an empty
         // `Guid` are values as well. A parameter that is not optional cannot hold a null, so the field is skipped then
         function
         | null -> skip
-        | value -> ``include`` (normalizeOptional valueType value)
+        | value -> ``include`` (convert value)
 
 /// Creates the function that builds a collection of the type of a GraphQL list from its coerced items. A list of a type
 /// that no collection can be built for is rejected when the schema is created, instead of failing every request that has it.
@@ -386,13 +421,14 @@ let private (|ListItems|_|) (collectionType : Type) (value : obj) : voption<IEnu
 /// of a list: an item of a list literal, or the single value that is taken for a list.
 /// </summary>
 /// <remarks>
-/// An item of a nullable list is wrapped as it is, as one of a variable list is. There is no default value among these values,
-/// so none of them is an option of another kind that is to be changed into that of the definition.
+/// An item of a nullable list is wrapped as it is, and one of a list that cannot have nulls is taken as it is, as those of a
+/// variable list are. There is no default value among these values, so none of them is an option of another kind that is to be
+/// changed into that of the definition.
 /// </remarks>
-let private createLiteralItemWrapper (itemDef : InputDef) : objnull -> objnull =
+let private createLiteralItemConversion (itemDef : InputDef) : objnull -> objnull =
     match itemDef with
     | :? NullableDef -> createCoercedValueWrapper itemDef.Type
-    | _ -> normalizeOptional itemDef.Type
+    | _ -> createNonOptionalValueConversion itemDef itemDef.Type
 
 /// <summary>
 /// Creates the function that converts a coerced value into the type of the items of a list with the function given, such as one
@@ -527,30 +563,32 @@ let private createCollectionConverter (fieldDef : InputDef) (parameterType : Typ
         |> ValueOption.defaultValue id
 
 /// <summary>
-/// Creates the function that puts the value that a nullable field of an input object is coerced to into the option, or into the
-/// value option, that the parameter of the field has.
+/// Creates the function that puts the value that a field of an input object is coerced to into the option, or into the value
+/// option, that the parameter of the field has.
 /// </summary>
 /// <remarks>
 /// <para>
 /// It is put there before <see cref="createCollectionConverter"/> and <see cref="normalizeOptional"/> get it, which would take
-/// the option that a scalar of objects gives for the option of the definition, and take it off.
+/// the option that a scalar of objects gives for the option of the parameter or of the definition.
 /// </para>
 /// <para>
-/// A default value is the option of the definition already, and the value of a parameter that is not optional needs no option,
-/// so those are left to them.
+/// A value of the very type of the definition, such as the default value of a nullable field, is left to them, and so are the
+/// value of a parameter that is not optional and <see cref="ValueNone"/> for a field that cannot be null, which is no value.
 /// </para>
 /// </remarks>
 let private createFieldValueWrapper (fieldDef : InputDef) (parameterType : Type) : obj -> obj =
-    match fieldDef with
-    | :? NullableDef when ReflectionHelper.isTypeOptional parameterType ->
+    if ReflectionHelper.isTypeOptional parameterType then
         let definitionType = fieldDef.Type
+        let isNullable = fieldDef :? NullableDef
         let wrap = createCoercedValueWrapper parameterType
         fun value ->
             match withNull value with
             | null -> wrap null
             | value when Type.(=) (value.GetType (), definitionType) -> value
+            | value when not isNullable && isValueNone value -> value
             | value -> wrap value
-    | _ -> id
+    else
+        id
 
 /// Tries to convert type defined in AST into one of the type defs known in schema.
 let inline tryConvertAst schema ast =
@@ -629,9 +667,11 @@ let rec internal compileByType
                                 if ReflectionHelper.isAssignableWithUnwrap (tryGetCollectionItemType inputDef) inputType paramType then
                                     let wrap =
                                         if field.IsSkippable then
-                                            createSkippableWrapper param.ParameterType
-                                        else
+                                            createSkippableWrapper inputDef param.ParameterType
+                                        elif ReflectionHelper.isTypeOptional param.ParameterType then
                                             normalizeOptional param.ParameterType
+                                        else
+                                            createNonOptionalValueConversion inputDef param.ParameterType
                                     let convert =
                                         createFieldValueWrapper inputDef paramType
                                         >> createCollectionConverter inputDef paramType
@@ -820,8 +860,8 @@ let rec internal compileByType
         let collectionType = inputDef.Type
         let convertVariable = createListConverter collectionType createCollection innerDef
         let coerceValue = compileByType (innerDef, innerDef) getInputContext
-        let wrapLiteralItem = createLiteralItemWrapper innerDef
-        let toItem = createItemNormalizer wrapLiteralItem innerDef
+        let convertLiteralItem = createLiteralItemConversion innerDef
+        let toItem = createItemNormalizer convertLiteralItem innerDef
         let coerceItem getInputContext variables index value =
             coerceValue getInputContext value variables
             |> Result.bind toItem
@@ -852,7 +892,7 @@ let rec internal compileByType
 
                 // The item is wrapped even if its type coerces the value to null, and an item of a list of nullable items is an
                 // option, just like the items of a list literal above
-                return! buildCollection [| wrapLiteralItem single |]
+                return! buildCollection [| convertLiteralItem single |]
               }
 
     | Nullable (Input innerDef) ->
@@ -959,16 +999,7 @@ let rec internal coerceVariableValue (ctx : CoerceVariableContext, inputContext 
             | Ok null when ctx.IsNullable -> Ok null
             // TODO: Capture position in the JSON document
             | Ok null -> createNullError ctx.OriginalTypeDef
-            | Ok value when not ctx.IsNullable ->
-                let ``type`` = value.GetType ()
-                if
-                    ``type``.IsValueType
-                    && ReflectionHelper.isValueOptionType ``type``
-                    && value = Activator.CreateInstance ``type``
-                then
-                    createNullError ctx.OriginalTypeDef
-                else
-                    Ok value
+            | Ok value when not ctx.IsNullable && isValueNone value -> createNullError ctx.OriginalTypeDef
             | result ->
                 result
                 |> Result.mapError (List.map (mapInputError ctx.VarDef ctx.InputObjectPath ctx.ObjectFieldErrorDetails))
@@ -1079,16 +1110,7 @@ let rec internal coerceVariableValue (ctx : CoerceVariableContext, inputContext 
             | Ok null when ctx.IsNullable -> Ok null
             // TODO: Capture position in the JSON document
             | Ok null -> createNullError ctx.OriginalTypeDef
-            | Ok value when not ctx.IsNullable ->
-                let ``type`` = value.GetType ()
-                if
-                    ``type``.IsValueType
-                    && ReflectionHelper.isValueOptionType ``type``
-                    && value = Activator.CreateInstance ``type``
-                then
-                    createNullError ctx.OriginalTypeDef
-                else
-                    Ok value
+            | Ok value when not ctx.IsNullable && isValueNone value -> createNullError ctx.OriginalTypeDef
             | result ->
                 result
                 |> Result.mapError (List.map (mapInputError ctx.VarDef ctx.InputObjectPath ctx.ObjectFieldErrorDetails))
