@@ -1,0 +1,164 @@
+module FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketConnectionTests.ProtocolTests
+
+open System
+open System.Net.WebSockets
+open System.Text.Json
+open System.Threading.Tasks
+open Xunit
+
+open FSharp.Data.GraphQL.Server.AspNetCore
+open FSharp.Data.GraphQL.Shared.WebSockets
+open FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketConnectionTests.Common
+
+[<Fact>]
+let ``Connection is closed with 4408 when connection_init does not arrive in time`` () : Task = task {
+    let session =
+        startConnection (fun options -> {
+            options with
+                WebsocketOptions = { options.WebsocketOptions with ConnectionInitTimeout = TimeSpan.FromMilliseconds 100.0 }
+        })
+    use _ = session.Scope
+    do! waitForTask timeout "The connection did not end after the initialization timeout" session.Run
+    do! session.Run
+    session.Socket.ServerCloseStatus |> equals (ValueSome (enum<WebSocketCloseStatus> CustomWebSocketStatus.ConnectionTimeout))
+}
+
+[<Fact>]
+let ``Subscribe before connection_init closes the connection with 4401`` () : Task = task {
+    let session = start ()
+    use _ = session.Scope
+    subscribe session "1" """{ hero(id: "1000") { name } }"""
+    do! waitForTask timeout "The connection did not end after the unauthorized subscribe" session.Run
+    do! session.Run
+    session.Socket.ServerCloseStatus |> equals (ValueSome (enum<WebSocketCloseStatus> CustomWebSocketStatus.Unauthorized))
+}
+
+[<Fact>]
+let ``A second connection_init closes the connection with 4429`` () : Task = task {
+    let session = start ()
+    use _ = session.Scope
+    do! initialize session
+    session.Socket.EnqueueText """{"type":"connection_init"}"""
+    do! waitForTask timeout "The connection did not end after the second connection_init" session.Run
+    do! session.Run
+    session.Socket.ServerCloseStatus |> equals (ValueSome (enum<WebSocketCloseStatus> CustomWebSocketStatus.TooManyInitializationRequests))
+}
+
+[<Fact>]
+let ``Client close ends the connection with a normal closure`` () : Task = task {
+    let session = start ()
+    use _ = session.Scope
+    do! initialize session
+    do! closeFromClient session
+    session.Socket.ServerCloseStatus |> equals (ValueSome WebSocketCloseStatus.NormalClosure)
+}
+
+[<Fact>]
+let ``Ping is answered with pong`` () : Task = task {
+    let session = start ()
+    use _ = session.Scope
+    do! initialize session
+    session.Socket.EnqueueText """{"type":"ping"}"""
+    use! pong = receive session
+    typeOf pong |> equals "pong"
+    do! closeFromClient session
+}
+
+[<Fact>]
+let ``A query is answered with next and complete`` () : Task = task {
+    let session = start ()
+    use _ = session.Scope
+    do! initialize session
+    subscribe session "1" """{ hero(id: "1000") { name } }"""
+    let! messages = receiveUntilTerminal session "1"
+    messages |> List.map typeOf |> equals [ "next"; "complete" ]
+    (payloadOf messages.Head).GetProperty("data").GetProperty("hero").GetProperty("name").GetString ()
+    |> equals "Luke Skywalker"
+    do! closeFromClient session
+}
+
+[<Fact>]
+let ``A request error is sent as an error message`` () : Task = task {
+    let session = start ()
+    use _ = session.Scope
+    do! initialize session
+    subscribe session "1" """{ hero(id: "1000") { nope } }"""
+    let! messages = receiveUntilTerminal session "1"
+    let error = List.exactlyOne messages
+    typeOf error |> equals "error"
+    let payload = payloadOf error
+    payload.ValueKind |> equals JsonValueKind.Array
+    Assert.Contains ("nope", payload[0].GetProperty("message").GetString ())
+    do! closeFromClient session
+}
+
+[<Fact>]
+let ``A duplicate subscription id closes the connection with 4409`` () : Task = task {
+    let session = start ()
+    use _ = session.Scope
+    do! initialize session
+    subscribe session "1" """subscription { watchMoon(id: "1") { id isMoon } }"""
+    subscribe session "1" """subscription { watchMoon(id: "2") { id isMoon } }"""
+    do! waitForTask timeout "The connection did not end after the duplicate subscription id" session.Run
+    do! session.Run
+    session.Socket.ServerCloseStatus |> equals (ValueSome (enum<WebSocketCloseStatus> CustomWebSocketStatus.SubscriberAlreadyExists))
+}
+
+[<Fact>]
+let ``Client complete cancels the subscription and frees its id`` () : Task = task {
+    let session = start ()
+    use _ = session.Scope
+    do! initialize session
+    subscribe session "1" """subscription { watchMoon(id: "1") { id isMoon } }"""
+    session.Socket.EnqueueText """{"id":"1","type":"complete"}"""
+    subscribe session "1" """{ hero(id: "1000") { name } }"""
+    let! messages = receiveUntilTerminal session "1"
+    messages |> List.map typeOf |> equals [ "next"; "complete" ]
+    do! closeFromClient session
+}
+
+[<Fact>]
+let ``A query with defer delivers the incremental payloads then complete`` () : Task = task {
+    let session = start ()
+    use _ = session.Scope
+    do! initialize session
+    subscribe session "1" """{ hero(id: "1000") { name homePlanet @defer } }"""
+    let! messages = receiveUntilTerminal session "1"
+    messages |> List.map typeOf |> equals [ "next"; "next"; "next"; "next"; "complete" ]
+    let payloads = messages |> List.filter (fun message -> typeOf message = "next") |> List.map payloadOf
+    let initial = List.head payloads
+    Assert.True (initial.GetProperty("hasNext").GetBoolean (), "The initial payload must have hasNext true")
+    initial.GetProperty("data").GetProperty("hero").GetProperty("homePlanet").ValueKind |> equals JsonValueKind.Null
+    let final = List.last payloads
+    Assert.False (final.GetProperty("hasNext").GetBoolean (), "The final payload must have hasNext false")
+    Assert.False (hasProperty "data" final, "The final payload must not carry data")
+    let delivered = payloads |> List.find (hasProperty "incremental")
+    Assert.Contains ("Tatooine", (delivered.GetProperty("incremental")[0]).GetProperty("data").GetRawText ())
+    do! closeFromClient session
+}
+
+[<Fact>]
+let ``Closing the connection cancels a running subscription`` () : Task = task {
+    let session = start ()
+    use _ = session.Scope
+    do! initialize session
+    subscribe session "1" """subscription { watchMoon(id: "1") { id isMoon } }"""
+    do! closeFromClient session
+    session.Socket.ServerCloseStatus |> equals (ValueSome WebSocketCloseStatus.NormalClosure)
+}
+
+[<Fact>]
+let ``A close reason that does not fit into a close frame is cut between two characters`` () : Task = task {
+    let session = start ()
+    use _ = session.Scope
+    do! initialize session
+    // Of the 123 bytes a reason can have, the start of this one leaves 102 for the id, whose characters take four each
+    let emoji = "\U0001F600"
+    let longId = String.replicate 100 emoji
+    subscribe session longId """subscription { watchMoon(id: "1") { id isMoon } }"""
+    subscribe session longId """subscription { watchMoon(id: "2") { id isMoon } }"""
+
+    do! session.Run.WaitAsync timeout
+    Assert.Equal (ValueSome (enum<WebSocketCloseStatus> CustomWebSocketStatus.SubscriberAlreadyExists), session.Socket.ServerCloseStatus)
+    Assert.Equal ("Subscriber for Id = '" + String.replicate 25 emoji, session.Socket.CloseStatusDescription)
+}

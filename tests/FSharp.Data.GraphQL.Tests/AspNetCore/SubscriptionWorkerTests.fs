@@ -23,11 +23,26 @@ let private subscriptionId = "1"
 let private generation = 7
 let private timeout = TimeSpan.FromSeconds 10.0
 
-type private Harness<'T> (source : IObservable<'T>, payloads : ISubscriptionPayloads<'T>) =
-    let outbound = Channel.CreateUnbounded<OutboundMessage> ()
+type private Harness<'T>
+    (
+        source : IObservable<'T>,
+        payloads : ISubscriptionPayloads<'T>,
+        [<Struct>] ?maxWaitingEvents : int,
+        // Completed once the sender has room for the messages, which it has from the start by default
+        [<Struct>] ?room : Task
+    ) =
+    let outbound = Channel.CreateUnbounded<ServerMessage> ()
     let inbox = Channel.CreateUnbounded<ConnectionEvent> ()
     let cancellation = new CancellationTokenSource ()
-    let worker = SubscriptionWorker<'T> (subscriptionId, generation, source, payloads, outbound.Writer, inbox.Writer, NullLogger.Instance)
+    let room = room |> ValueOption.defaultValue Task.CompletedTask
+    let mutable waitsForRoom = false
+    let prepareMessage (cancellationToken : CancellationToken) (message : ServerMessage) : Task<unit -> unit> = task {
+        Volatile.Write (&waitsForRoom, not room.IsCompleted)
+        do! room.WaitAsync cancellationToken
+        return fun () -> outbound.Writer.TryWrite message |> ignore
+    }
+    let worker =
+        SubscriptionWorker<'T> (subscriptionId, generation, source, payloads, maxWaitingEvents, prepareMessage, inbox.Writer, NullLogger.Instance)
 
     let drain (reader : ChannelReader<'Event>) =
         let events = ResizeArray<'Event> ()
@@ -40,6 +55,8 @@ type private Harness<'T> (source : IObservable<'T>, payloads : ISubscriptionPayl
 
     member _.Run () = worker.RunAsync cancellation.Token
     member _.Cancel () = cancellation.Cancel ()
+    /// Whether the worker has a message the sender has no room for
+    member _.WaitsForRoom = Volatile.Read &waitsForRoom
     /// Waits until the worker has queued at least one message
     member _.WaitForMessage () : Task = task {
         use waitCancellation = new CancellationTokenSource (timeout)
@@ -57,16 +74,15 @@ let private runToEnd (harness : Harness<'T>) : Task = task {
 
 let private kindOf message =
     match message with
-    | Send (Next _) -> "next"
-    | Send (Complete _) -> "complete"
-    | Send (ServerError _) -> "error"
-    | Send other -> $"%A{other}"
-    | Close _ -> "close"
+    | Next _ -> "next"
+    | Complete _ -> "complete"
+    | ServerError _ -> "error"
+    | other -> $"%A{other}"
 
 let private nextPayloads messages =
     messages
     |> List.vchoose (function
-        | Send (Next (_, payload)) -> ValueSome payload
+        | Next (_, payload) -> ValueSome payload
         | _ -> ValueNone)
 
 let private deferredPayloads () : ISubscriptionPayloads<GQLDeferredResponseContent> =
@@ -115,7 +131,7 @@ let ``A source failing before any event still sends the initial payload first, t
     let messages = harness.SentMessages ()
     messages |> List.map kindOf |> equals [ "next"; "error" ]
     match messages with
-    | [ Send (Next (_, initial)); Send (ServerError (id, errors)) ] ->
+    | [ Next (_, initial); ServerError (id, errors) ] ->
         initial.HasNext |> equals (Include true)
         id |> equals subscriptionId
         (errors |> single).Message |> equals UnexpectedObservableErrorMessage
@@ -153,7 +169,7 @@ let ``A source whose Subscribe throws sends error, sends no next, and ends the s
     let harness = Harness (source, streamPayloads ())
     do! runToEnd harness
     match harness.SentMessages () with
-    | [ Send (ServerError (id, errors)) ] ->
+    | [ ServerError (id, errors) ] ->
         id |> equals subscriptionId
         (errors |> single).Message |> equals UnexpectedObservableErrorMessage
     | messages -> fail $"Unexpected messages %A{messages}"
@@ -192,4 +208,116 @@ let ``A source whose disposal throws still posts SubscriptionEnded`` () : Task =
     do! run
     harness.SentMessages () |> empty
     harness.InboxEvents () |> equals [ SubscriptionEnded (subscriptionId, generation) ]
+}
+
+let private resultOf (value : int) = NameValueLookup.ofList [ "value", upcast value ]
+
+[<Fact>]
+let ``A subscription ends with an error after the events that wait once more of them wait than may`` () : Task = task {
+    use subject = new Subject<GQLSubscriptionResponseContent> ()
+    let room = TaskCompletionSource TaskCreationOptions.RunContinuationsAsynchronously
+    let harness = Harness (subject, streamPayloads (), maxWaitingEvents = 3, room = room.Task)
+    let run = harness.Run ()
+    waitFor (fun () -> subject.HasObservers) 100 "The worker did not subscribe to the source in time"
+
+    // The worker waits for room with the first event, and three more may wait behind it
+    subject.OnNext (SubscriptionResult (resultOf 1))
+    waitFor (fun () -> harness.WaitsForRoom) 100 "The worker did not take the first event in time"
+    for value in 2..4 do
+        subject.OnNext (SubscriptionResult (resultOf value))
+    Assert.True (subject.HasObservers, "The source must stay subscribed while no more events wait than may")
+    subject.OnNext (SubscriptionResult (resultOf 5))
+    Assert.False (subject.HasObservers, "The source must be unsubscribed once more events wait than may")
+
+    room.SetResult ()
+    do! run.WaitAsync timeout
+    let messages = harness.SentMessages ()
+    Assert.Equal<string> ([| "next"; "next"; "next"; "next"; "error" |], messages |> Seq.map kindOf)
+    Assert.Equal<Skippable<obj voption>> (
+        [| for value in 1..4 -> Include (ValueSome (box (resultOf value))) |],
+        nextPayloads messages |> Seq.map _.Data
+    )
+    match List.last messages with
+    | ServerError (_, errors) ->
+        Assert.Equal ("The subscription ended because too many of its events were waiting to be sent", (errors |> single).Message)
+    | message -> fail $"Unexpected last message %A{message}"
+    harness.InboxEvents () |> equals [ SubscriptionEnded (subscriptionId, generation) ]
+}
+
+[<Fact>]
+let ``Cancelling a worker that waits for room ends it without a message`` () : Task = task {
+    let room = TaskCompletionSource ()
+    let harness = Harness (Observable.Return (SubscriptionResult (resultOf 1)), streamPayloads (), room = room.Task)
+    let run = harness.Run ()
+    waitFor (fun () -> harness.WaitsForRoom) 100 "The worker did not take the event in time"
+
+    harness.Cancel ()
+    do! run.WaitAsync timeout
+    harness.SentMessages () |> empty
+    harness.InboxEvents () |> equals [ SubscriptionEnded (subscriptionId, generation) ]
+}
+
+[<Fact>]
+let ``Cancelling the worker ends it before the next event, however many of them wait`` () : Task = task {
+    let translated = ref 0
+    let cancel = ref ignore
+    let payloads =
+        { new ISubscriptionPayloads<int> with
+            member _.TryAbsorbBeforeInitial _ = false
+            member _.Initial () = ValueNone
+            member _.Translate _ =
+                translated.Value <- translated.Value + 1
+                cancel.Value ()
+                ValueNone
+            member _.Final () = ValueNone
+        }
+    // All the events wait before the worker takes the first one, since the source produces them while it is subscribed to
+    let harness = Harness (Observable.Range (1, 10), payloads)
+    cancel.Value <- harness.Cancel
+
+    do! runToEnd harness
+    Assert.Equal (1, translated.Value)
+    harness.SentMessages () |> empty
+    harness.InboxEvents () |> equals [ SubscriptionEnded (subscriptionId, generation) ]
+}
+
+[<Fact>]
+let ``The source is unsubscribed before the error of a subscription waits for room`` () : Task = task {
+    use subject = new Subject<int> ()
+    let payloads =
+        { new ISubscriptionPayloads<int> with
+            member _.TryAbsorbBeforeInitial _ = false
+            member _.Initial () = ValueNone
+            member _.Translate _ = raise (InvalidOperationException "Boom translating")
+            member _.Final () = ValueNone
+        }
+    let room = TaskCompletionSource TaskCreationOptions.RunContinuationsAsynchronously
+    let harness = Harness (subject, payloads, room = room.Task)
+    let run = harness.Run ()
+    waitFor (fun () -> subject.HasObservers) 100 "The worker did not subscribe to the source in time"
+
+    subject.OnNext 1
+    waitFor (fun () -> harness.WaitsForRoom) 100 "The worker did not report the failed translation in time"
+    // Nobody reads the events any more, so they would only pile up until the client reads
+    Assert.False (subject.HasObservers, "The source must be unsubscribed once the subscription has failed")
+
+    room.SetResult ()
+    do! run.WaitAsync timeout
+    Assert.Equal<string> ([| "error" |], harness.SentMessages () |> Seq.map kindOf)
+    harness.InboxEvents () |> equals [ SubscriptionEnded (subscriptionId, generation) ]
+}
+
+[<Fact>]
+let ``The end of a subscription is reported before its last message is queued`` () : Task = task {
+    let inbox = Channel.CreateUnbounded<ConnectionEvent> ()
+    let queued = ResizeArray<struct (string * int)> ()
+    let prepareMessage _ message = Task.FromResult (fun () -> queued.Add (struct (kindOf message, inbox.Reader.Count)))
+    let source = Observable.Return (SubscriptionResult (resultOf 1))
+    let worker =
+        SubscriptionWorker (subscriptionId, generation, source, streamPayloads (), ValueNone, prepareMessage, inbox.Writer, NullLogger.Instance)
+
+    do! (worker.RunAsync CancellationToken.None).WaitAsync timeout
+
+    // The client can use the id again as soon as it receives the complete, so the control loop must find the end reported by then
+    Assert.Equal<struct (string * int)> ([| struct ("next", 0); struct ("complete", 1) |], queued)
 }

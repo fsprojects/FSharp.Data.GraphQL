@@ -2,6 +2,7 @@ namespace FSharp.Data.GraphQL.Server.AspNetCore
 
 open System
 open System.Collections.Generic
+open System.Diagnostics
 open System.Net.WebSockets
 open System.Text.Json.Serialization
 open System.Threading
@@ -20,16 +21,99 @@ open FSharp.Data.GraphQL.Shared.WebSockets
 open FSharp.Data.GraphQL.Server.AspNetCore.ObservableErrorHandling
 open FSharp.Data.GraphQL.Server.AspNetCore.ClientMessagePatterns
 
+/// <summary>The bounds of the queues between the loops of a <c>graphql-transport-ws</c> connection, and of the time it takes to end.</summary>
+module internal WebSocketConnectionLimits =
+
+    /// <summary>
+    /// How many received client messages may wait for the control loop of a connection.
+    /// </summary>
+    /// <remarks>
+    /// The control loop handles one message at a time, executing a query or mutation to its end before the next one, so a client can send faster than
+    /// its messages are handled. Once this many are waiting, the reader waits for room instead of reading from the socket, and TCP flow control slows
+    /// the client down; a connection never holds more than this many messages, plus the one the reader waits to queue and the one being handled. The
+    /// messages wait as their bytes and are deserialized one at a time when handled, so the value leaves room for a client starting a burst of
+    /// subscriptions at once, while bounding what waits to 17 messages of at most <see cref="GraphQLTransportWSOptions.MaxReceiveMessageSize"/> bytes.
+    /// </remarks>
+    [<Literal>]
+    let IncomingMessageQueueCapacity = 16
+
+    /// <summary>
+    /// How many bytes of messages may wait for a client to read them before the connection produces no more of them.
+    /// </summary>
+    /// <remarks>
+    /// Once this much waits, the control loop starts no operation and the subscription workers send no event until the client reads on. A client that
+    /// reads slowly thus gets everything, and one that does not read, while it keeps sending pings or requests, cannot make the connection hold every
+    /// pong and every result for it. The connection of a client that never reads on stays open until the client leaves or the application stops, unless
+    /// the application sets <see cref="Microsoft.AspNetCore.Builder.WebSocketOptions.KeepAliveTimeout"/>, which ends it, or nothing can show any more
+    /// whether the client has left: see <see cref="StalledClientTimeout"/>.
+    /// </remarks>
+    [<Literal>]
+    let OutgoingQueueByteLimit = 1024 * 1024
+
+    /// <summary>
+    /// How many bytes of a message are sent to the client at once: a larger message is sent in fragments of this size.
+    /// </summary>
+    /// <remarks>
+    /// The client receives the fragments as one message. Every fragment the socket takes shows that the client reads, which is what
+    /// <see cref="StalledClientTimeout"/> waits for, whereas a whole message is taken only once the client has taken all of it: a large result over a
+    /// slow network could take longer than that, although the client reads all the time. The value is small enough for any network that works at all
+    /// to take a fragment in that time, and large enough for the few bytes of a frame header to cost nothing.
+    /// </remarks>
+    [<Literal>]
+    let SendFragmentSize = 64 * 1024
+
+    /// <summary>
+    /// How many events of a subscription may wait to be sent before the subscription ends with an error.
+    /// </summary>
+    /// <remarks>
+    /// The source of a subscription cannot wait for one client, since others may share it, so the events wait in memory while they come faster than the
+    /// client reads. The value leaves room for a burst of them. A deferred result has no such limit, since it ends once everything the query asked for is
+    /// delivered. The updates of a <c>@live</c> field, which come with the deferred results, have none either, although they do not end.
+    /// </remarks>
+    [<Literal>]
+    let SubscriptionEventQueueCapacity = 65536
+
+    /// <summary>
+    /// How long a client may take to read what still waits for it once its connection ends, and then to answer the close, before the socket is aborted.
+    /// </summary>
+    let GracefulCloseTimeout = TimeSpan.FromSeconds 5.0
+
+    /// <summary>
+    /// How long a client may take nothing of what waits for it, while the connection does not read from its socket, before the socket is aborted.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Only a read shows that a client has left, and the reader does not read while <see cref="IncomingMessageQueueCapacity"/> messages wait for the
+    /// control loop, nor after a message over the size limit. When the control loop then waits for the client to make room for a message, as
+    /// <see cref="OutgoingQueueByteLimit"/> bytes wait for it already, the connection of a client that has left without reading them would never end.
+    /// </para>
+    /// <para>
+    /// The time starts again with every fragment of a message that the client takes (see <see cref="SendFragmentSize"/>), and the time that an
+    /// operation runs does not count, so a client that reads slowly still gets everything, however large a result is. The value leaves time for one
+    /// fragment over a slow network, or for a device that is asleep for a moment.
+    /// </para>
+    /// </remarks>
+    let StalledClientTimeout = TimeSpan.FromMinutes 2.0
+
 /// <summary>
 /// One <c>graphql-transport-ws</c> connection: the connection handshake, then three loops that each own one piece of state and talk through channels.
 /// </summary>
 /// <remarks>
 /// <list type="bullet">
-/// <item><description>The reader loop is the only reader of the socket; it queues every client message for the control loop.</description></item>
-/// <item><description>The control loop is the only owner of the subscription registry; it executes requests, starts and cancels subscription workers, and queues messages for the sender.</description></item>
-/// <item><description>The sender loop is the only writer of the socket, including its close.</description></item>
+/// <item><description>The reader loop is the only reader of the socket; it queues the bytes of every client message for the control loop, waiting
+/// for room while <see cref="WebSocketConnectionLimits.IncomingMessageQueueCapacity"/> messages are already queued, and stops at the first message
+/// over the size limit, since the connection is closed on it.</description></item>
+/// <item><description>The control loop is the only owner of the subscription registry; it deserializes and handles the client messages, executes
+/// requests, starts and cancels subscription workers, and queues messages for the sender, closing the connection on a message that is not a valid
+/// protocol message. The ends the workers report are handled before every client message, whose id they may free.</description></item>
+/// <item><description>The sender loop is the only writer of the socket, including its close. The messages wait for it serialized, and while
+/// <see cref="WebSocketConnectionLimits.OutgoingQueueByteLimit"/> bytes of them do, the control loop and the subscription workers wait for room for the
+/// next one.</description></item>
 /// </list>
-/// Every producer only ever writes into a channel, so no lock is needed anywhere, and no thread ever blocks on a send.
+/// The loops only share channels, so no lock is needed anywhere. No wait for room outlives the connection: the queue the reader waits on is completed
+/// once the control loop stops, the workers wait with a token of the connection, and once the client left, or the connection is ending, the sends are
+/// cancelled when the client does not read in time what is left for it, on which the sender aborts the socket and drops whatever waits for it. So are
+/// the sends to a client that takes nothing for a long time while the reader does not read either, as nothing would show that it has left.
 /// </remarks>
 type internal GraphQLWebSocketConnection<'Root>
     /// <param name="httpContext">The HTTP context of the request the socket was accepted from.</param>
@@ -37,6 +121,12 @@ type internal GraphQLWebSocketConnection<'Root>
     /// <param name="options">The GraphQL options of the application.</param>
     /// <param name="serviceProvider">The services of the application, for the custom ping handler.</param>
     /// <param name="logger">The logger of the middleware.</param>
+    /// <param name="gracefulCloseTimeout">
+    /// How long the client may take to read what still waits for it once the connection ends, and then to answer the close.
+    /// </param>
+    /// <param name="stalledClientTimeout">
+    /// How long the client may take nothing of what waits for it while the connection does not read from the socket.
+    /// </param>
     /// <param name="connectionToken">Cancelled when the request is aborted or the application stops.</param>
     (
         httpContext : HttpContext,
@@ -44,18 +134,51 @@ type internal GraphQLWebSocketConnection<'Root>
         options : GraphQLOptions<'Root>,
         serviceProvider : IServiceProvider,
         logger : ILogger,
+        gracefulCloseTimeout : TimeSpan,
+        stalledClientTimeout : TimeSpan,
         connectionToken : CancellationToken
     ) =
-
-    static let gracefulCloseTimeout = TimeSpan.FromSeconds 5.0
 
     static let channelOptions () =
         UnboundedChannelOptions (SingleReader = true, SingleWriter = false, AllowSynchronousContinuations = false)
 
-    let inbox = Channel.CreateUnbounded<ConnectionEvent>(channelOptions ())
-    let outbound = Channel.CreateUnbounded<OutboundMessage>(channelOptions ())
-    let reader = WebSocketMessageReader (socket, options.SerializerOptions, options.ReadBufferSize, logger)
-    let sender = WebSocketMessageSender (socket, options.SerializerOptions, gracefulCloseTimeout, logger)
+    // The client messages, from the reader loop to the control loop. Bounded, so that a client sending faster than the
+    // control loop handles its messages cannot make the connection queue them without limit: the reader waits for room.
+    // Completed by the reader once the client can send no more, and after the control loop stops, which fails a write the
+    // reader is waiting on instead of leaving it waiting forever.
+    let inbox =
+        Channel.CreateBounded<ConnectionEvent>(
+            BoundedChannelOptions (
+                WebSocketConnectionLimits.IncomingMessageQueueCapacity,
+                FullMode = BoundedChannelFullMode.Wait,
+                SingleReader = true,
+                SingleWriter = false,
+                AllowSynchronousContinuations = false
+            )
+        )
+    // The ends the subscription workers report. Unbounded, since a worker must never wait to report its end: the shutdown
+    // awaits every worker without reading this queue. Never holds more than one end per worker in the registry.
+    let workerEnds = Channel.CreateUnbounded<ConnectionEvent>(channelOptions ())
+
+    // Cancelled when the client does not read in time what is left for it once it left, or the connection is ending, and when
+    // the client is given up on: the sender loop then aborts the socket, and with it the reader, and drops the rest, so nothing
+    // waits for room any longer
+    let sendCancellation = new CancellationTokenSource ()
+    let limitSends () = sendCancellation.CancelAfter gracefulCloseTimeout
+    let outbound = SenderQueue (options.SerializerOptions, WebSocketConnectionLimits.OutgoingQueueByteLimit, logger)
+    let reader =
+        WebSocketMessageReader (
+            socket,
+            options.SerializerOptions,
+            options.ReadBufferSize,
+            options.WebsocketOptions.MaxReceiveMessageSize,
+            logger
+        )
+    let sender = WebSocketMessageSender (socket, WebSocketConnectionLimits.SendFragmentSize, gracefulCloseTimeout, logger)
+    // Whether the reader loop reads from the socket, which is what shows that the client has left. It does not while it waits for
+    // room in the inbox, nor after a message over the size limit. Written by the reader loop alone
+    [<VolatileField>]
+    let mutable isReading = true
 
     // Owned by the control loop alone: the running workers by generation, and the id each client-visible
     // subscription currently maps to. A generation outlives its id's registration when the client completes the
@@ -64,11 +187,45 @@ type internal GraphQLWebSocketConnection<'Root>
     let active = Dictionary<SubscriptionId, int>()
     let mutable nextGeneration = 0
 
-    let send (message : ServerMessage) = outbound.Writer.TryWrite (Send message) |> ignore
-    let close (status : WebSocketCloseStatus) (description : string) =
-        outbound.Writer.TryWrite (Close (status, description))
-        |> ignore
-    let closeWith (code : int) (description : string) = close (enum<WebSocketCloseStatus> code) description
+    /// Waits until the client has made the room that the control loop waits for. The control loop takes no message from the inbox
+    /// meanwhile, so the reader may have to wait too, and then nothing shows whether the client has left: one that takes nothing
+    /// for the whole time is given up on, as if it had. A fragment of a message counts, so that a client that takes a large one slowly is not.
+    let waitForClient (room : Task) : Task = task {
+        let waitStarted = Stopwatch.GetTimestamp ()
+        // Once the sends are cancelled, the sender drops what waits, which makes the room
+        while not room.IsCompleted && not sendCancellation.IsCancellationRequested do
+            // Counted from the last fragment the client has taken, or from the start of this wait
+            let idle = Stopwatch.GetElapsedTime (max waitStarted sender.LastFragmentSentAt)
+            if idle >= stalledClientTimeout && not isReading then
+                logger.LogWarning (
+                    "Aborting the WebSocket of a client that has taken nothing of what waits for it for {timeout}",
+                    stalledClientTimeout
+                )
+                sendCancellation.Cancel ()
+            else
+                // A reader that reads shows whether the client has left, so the client gets another whole time then. Rounded up
+                // to the milliseconds that the wait counts in, as a shorter one would end at once
+                let remaining = if idle < stalledClientTimeout then stalledClientTimeout - idle else stalledClientTimeout
+                try
+                    do! room.WaitAsync (TimeSpan.FromMilliseconds (ceil remaining.TotalMilliseconds))
+                with :? TimeoutException ->
+                    ()
+        do! room
+    }
+
+    /// Queues a message of the control loop once there is room for it. The wait does not end with the connection, so that the
+    /// client still gets the result of the operation in progress, but from then on it only has a limited time to make room.
+    let send (message : ServerMessage) : Task = task {
+        let preparation = outbound.PrepareAsync CancellationToken.None message
+        // Most messages find room at once, and then there is no wait to limit
+        if not preparation.IsCompleted then
+            use _ = connectionToken.Register limitSends
+            do! waitForClient preparation
+        let! queueMessage = preparation
+        queueMessage ()
+    }
+    let closeWith (code : int) (description : string) = outbound.Close (enum<WebSocketCloseStatus> code, description)
+    let closeNormally () = outbound.Close (WebSocketCloseStatus.NormalClosure, "Normal Closure")
 
     let logMessageReceived (optionalPayload : 'Payload voption) (messageName : string) =
         if logger.IsEnabled LogLevel.Trace then
@@ -79,12 +236,12 @@ type internal GraphQLWebSocketConnection<'Root>
     let getInputContext () = httpContext.RequestServices.GetRequiredService<IInputExecutionContext>()
 
     /// Starts a worker for a subscription whose id is free, registering it under a fresh generation.
-    let startWorker (id : SubscriptionId) (source : IObservable<'T>) (payloads : ISubscriptionPayloads<'T>) =
+    let startWorker (id : SubscriptionId) (source : IObservable<'T>) (payloads : ISubscriptionPayloads<'T>) (maxWaitingEvents : int voption) =
         let generation = nextGeneration
         nextGeneration <- nextGeneration + 1
         let cancellation = CancellationTokenSource.CreateLinkedTokenSource connectionToken
         let worker =
-            SubscriptionWorker<'T>(id, generation, source, payloads, outbound.Writer, inbox.Writer, logger)
+            SubscriptionWorker<'T>(id, generation, source, payloads, maxWaitingEvents, outbound.PrepareAsync, workerEnds.Writer, logger)
         active[id] <- generation
         // Registered in the same synchronous stretch as the start, so a worker that ends synchronously only queues
         // its end: the control loop processes it after this registration
@@ -102,6 +259,8 @@ type internal GraphQLWebSocketConnection<'Root>
             closeWith CustomWebSocketStatus.SubscriberAlreadyExists $"Subscriber for Id = '{id}' already exists"
             return false
         else
+            // No operation is started for a client that does not read what waits for it
+            do! waitForClient (outbound.WaitForRoomAsync connectionToken)
             try
                 let variables = query.Variables |> Skippable.toValueOption
                 let root = options.RootFactory httpContext
@@ -113,20 +272,21 @@ type internal GraphQLWebSocketConnection<'Root>
                     // still a result, so it is sent as Next + Complete like any other, not as the terminal Error
                     if not errors.IsEmpty then
                         logger.LogWarning ("Execution errors:\n{errors}", errors)
-                    send (Next (id, SubscriptionExecutionResult.Create (data, errors)))
+                    do! send (Next (id, SubscriptionExecutionResult.Create (data, errors)))
                     // The graphql-transport-ws protocol requires Complete after the single Next of a query or mutation
-                    send (Complete id)
+                    do! send (Complete id)
                 | RequestError problemDetails ->
                     logger.LogWarning ("Request errors:\n{errors}", problemDetails)
                     // The request was rejected before execution, so it is not a result: the protocol requires it to be
                     // sent as the terminal Error message instead of a Next followed by Complete, or a client would
                     // read it as a successful result with null data
-                    send (ServerError (id, problemDetails |> List.map sanitizeRequestError))
-                | Deferred (data, errors, events) -> startWorker id events (DeferredPayloads (logger, data, errors))
-                | Stream stream -> startWorker id stream (StreamPayloads logger)
+                    do! send (ServerError (id, problemDetails |> List.map sanitizeRequestError))
+                | Deferred (data, errors, events) -> startWorker id events (DeferredPayloads (logger, data, errors)) ValueNone
+                | Stream stream ->
+                    startWorker id stream (StreamPayloads logger) (ValueSome WebSocketConnectionLimits.SubscriptionEventQueueCapacity)
             with ex ->
                 logger.LogError (ex, "Unexpected error during subscription with id '{id}'", id)
-                send (ServerError (id, [ GQLProblemDetails.Create UnexpectedObservableErrorMessage ]))
+                do! send (ServerError (id, [ GQLProblemDetails.Create UnexpectedObservableErrorMessage ]))
             return true
     }
 
@@ -142,8 +302,8 @@ type internal GraphQLWebSocketConnection<'Root>
             match options.WebsocketOptions.CustomPingHandler with
             | ValueSome handler ->
                 let! customPayload = handler serviceProvider payload
-                send (ServerPong customPayload)
-            | ValueNone -> send (ServerPong payload)
+                do! send (ServerPong customPayload)
+            | ValueNone -> do! send (ServerPong payload)
             return true
         | ClientPong payload ->
             nameof ClientPong |> logMessageReceived payload
@@ -160,59 +320,95 @@ type internal GraphQLWebSocketConnection<'Root>
             return true
     }
 
-    let waitForEvent () : Task<bool> = task {
-        try
-            let! available = inbox.Reader.WaitToReadAsync connectionToken
-            return available
-        with :? OperationCanceledException ->
+    /// Handles one connection event; returns whether the connection keeps running.
+    let handleEvent (event : ConnectionEvent) : Task<bool> = task {
+        match event with
+        | MessageReceived json ->
+            match reader.Deserialize json with
+            | Ok message -> return! handleClientMessage message
+            | Error (InvalidMessage (code, explanation)) ->
+                nameof InvalidMessage |> logMessageReceived ValueNone
+                closeWith code explanation
+                return false
+        | ProtocolFailure (code, explanation) ->
+            nameof InvalidMessage |> logMessageReceived ValueNone
+            closeWith code explanation
             return false
+        | SubscriptionEnded (id, generation) ->
+            match workers.TryGetValue generation with
+            | true, handle ->
+                workers.Remove generation |> ignore
+                // The worker queues its last message right after it reports its end, and has nothing else left to wait for. The
+                // id is freed only after that, so no message of a subscription that takes it can go first
+                try
+                    do! handle.Worker
+                with ex ->
+                    logger.LogError (ex, "The worker of the subscription with Id = '{id}' did not stop cleanly", id)
+                handle.Cancellation.Dispose ()
+            | false, _ -> ()
+            match active.TryGetValue id with
+            | true, current when current = generation -> active.Remove id |> ignore
+            | _ -> () // The id was already re-used by a newer subscription
+            return true
     }
 
-    /// Processes connection events until the client leaves, a protocol failure closes the connection, or the
+    /// Processes connection events until the client leaves or a protocol failure closes the connection. Throws once the
     /// connection is cancelled.
     let controlLoop () : Task = task {
         let mutable running = true
         while running do
-            let! available = waitForEvent ()
+            let! available = inbox.Reader.WaitToReadAsync connectionToken
             if not available then
                 running <- false
             else
-                match inbox.Reader.TryRead () with
-                | true, MessageReceived message ->
-                    let! keepRunning = handleClientMessage message
-                    running <- keepRunning
-                | true, ProtocolFailure (code, explanation) ->
-                    nameof InvalidMessage |> logMessageReceived ValueNone
-                    closeWith code explanation
-                    running <- false
-                | true, SubscriptionEnded (id, generation) ->
-                    match workers.TryGetValue generation with
-                    | true, handle ->
-                        workers.Remove generation |> ignore
-                        handle.Cancellation.Dispose ()
+                // A worker's end only updates the registry, which nothing but a client message or the shutdown reads,
+                // so the ends are not waited for: every end reported so far is handled before the next client message,
+                // whose id it may free, and the shutdown awaits every worker anyway
+                let mutable reconciling = true
+                while running && reconciling do
+                    match workerEnds.Reader.TryRead () with
+                    | true, workerEnd ->
+                        let! keepRunning = handleEvent workerEnd
+                        running <- keepRunning
+                    | false, _ -> reconciling <- false
+                if running then
+                    match inbox.Reader.TryRead () with
+                    | true, event ->
+                        let! keepRunning = handleEvent event
+                        running <- keepRunning
                     | false, _ -> ()
-                    match active.TryGetValue id with
-                    | true, current when current = generation -> active.Remove id |> ignore
-                    | _ -> () // The id was already re-used by a newer subscription
-                | false, _ -> ()
     }
 
-    /// Reads client messages into the inbox until the socket can deliver no more.
+    /// Reads client messages into the inbox until the socket can deliver no more, or the client sent a message over the
+    /// size limit.
     let readLoop () : Task = backgroundTask {
         try
             try
-                while socket |> WebSocketStates.isOpen do
+                while isReading && socket |> WebSocketStates.isOpen do
                     let! receivedMessage = reader.ReceiveAsync ()
                     match receivedMessage with
                     | InvalidReceivedMessage (code, explanation) ->
-                        inbox.Writer.TryWrite (ProtocolFailure (code, explanation))
-                        |> ignore
+                        // Only a message over the size limit fails here: the control loop closes the connection on it, so
+                        // nothing the client sends afterwards needs buffering
+                        isReading <- false
+                        do! inbox.Writer.WriteAsync (ProtocolFailure (code, explanation))
                     | EmptyReceivedMessage -> logger.LogTrace ("WebSocket received empty message! State = '{socketState}'", socket.State)
-                    | ReceivedClientMessage message -> inbox.Writer.TryWrite (MessageReceived message) |> ignore
+                    | ReceivedClientMessage json ->
+                        let message = MessageReceived json
+                        if not (inbox.Writer.TryWrite message) then
+                            // The inbox is full: the socket is not read while the message waits, which slows the client down
+                            isReading <- false
+                            do! inbox.Writer.WriteAsync message
+                            isReading <- true
             with ex ->
                 logger.LogDebug (ex, "Receiving from the WebSocket ended")
         finally
             inbox.Writer.TryComplete () |> ignore
+            // The client left: a send it no longer takes must not keep the control loop waiting for room. After a message over
+            // the size limit it is still there, and gets the answers to its earlier messages first, however long they take, as
+            // long as it reads them
+            if isReading then
+                limitSends ()
     }
 
     /// Awaits the pending receive after a close was queued: it returns once the close handshake completed, or fails
@@ -228,12 +424,14 @@ type internal GraphQLWebSocketConnection<'Root>
     /// The connection handshake: the client must send ConnectionInit within the configured timeout.
     let initialize () : Task<bool> = task {
         logger.LogDebug ($"Waiting for {nameof ConnectionInit}...")
-        let receiveTask = reader.ReceiveAsync ()
+        let receiveTask = reader.ReceiveMessageAsync ()
         use delayCancellation = CancellationTokenSource.CreateLinkedTokenSource connectionToken
         let timeout = Task.Delay (options.WebsocketOptions.ConnectionInitTimeout, delayCancellation.Token)
         let! completed = Task.WhenAny (receiveTask, timeout)
         if obj.ReferenceEquals (completed, timeout) then
-            if not connectionToken.IsCancellationRequested then
+            if connectionToken.IsCancellationRequested then
+                closeNormally ()
+            else
                 closeWith CustomWebSocketStatus.ConnectionTimeout "Connection initialization timeout"
             do! awaitReceiveAfterClose receiveTask
             return false
@@ -244,7 +442,7 @@ type internal GraphQLWebSocketConnection<'Root>
             match receivedMessage with
             | ConnectionInitReceived ->
                 logger.LogDebug ($"Valid {nameof ConnectionInit} received! Responding with ACK!")
-                send ConnectionAck
+                do! send ConnectionAck
                 return true
             | SubscribeBeforeConnectionInit ->
                 closeWith CustomWebSocketStatus.Unauthorized "Unauthorized"
@@ -253,7 +451,7 @@ type internal GraphQLWebSocketConnection<'Root>
                 closeWith code explanation
                 return false
             | UnexpectedConnectionInitMessage ->
-                close WebSocketCloseStatus.NormalClosure "Normal Closure"
+                closeNormally ()
                 return false
     }
 
@@ -274,7 +472,7 @@ type internal GraphQLWebSocketConnection<'Root>
     /// Runs the connection until the client leaves, the connection is cancelled, or a protocol failure ends it.
     member _.RunAsync () : Task = task {
         // Started first: every close, including one during the handshake, goes through the sender
-        let senderTask = sender.RunAsync outbound.Reader
+        let senderTask = sender.RunAsync (outbound.Reader, sendCancellation.Token)
         let mutable readerTask = Task.CompletedTask
         try
             let! initialized = initialize ()
@@ -282,16 +480,28 @@ type internal GraphQLWebSocketConnection<'Root>
                 readerTask <- readLoop ()
                 do! controlLoop ()
                 logger.LogTrace "Leaving the 'graphql-ws' connection loop..."
-        with ex ->
+        with
+        | :? OperationCanceledException when connectionToken.IsCancellationRequested ->
+            logger.LogTrace "Leaving the 'graphql-ws' connection loop, since the connection was cancelled..."
+        | ex ->
             // At this point, only something really weird must have happened. In order to avoid faulty state
             // scenarios and unimagined damages, the socket is closed without further ado.
             logger.LogError (ex, "Cannot handle a message; dropping a websocket connection")
-        // Workers are stopped before the sender queue is completed, so none of them can find it closed
+        // Nothing reads the inbox any more: completing it fails a write the reader is waiting on for room, which would
+        // otherwise never end, and makes the reader stop
+        inbox.Writer.TryComplete () |> ignore
+        // Workers are stopped before the sender queue is completed. One that has just reported its end may still find it
+        // completed, but its last message would only follow the close, after which nothing is sent
         do! shutdownWorkers ()
         // Ignored by the sender when a protocol close already went out
-        close WebSocketCloseStatus.NormalClosure "Normal Closure"
-        outbound.Writer.TryComplete () |> ignore
+        closeNormally ()
+        outbound.Complete ()
+        // A client that reads still gets what waits for it, and then the close. Not cancelled at once when the connection is, since
+        // that would turn every graceful close into an abort, but a client that does not read must not hold the connection either
+        limitSends ()
         do! senderTask
-        // Cannot hang: the sender closed or aborted the socket, which ends the pending receive
+        // Cannot hang: the sender closed or aborted the socket, which ends the pending receive, and the inbox is
+        // completed, which ends a pending write
         do! readerTask
+        sendCancellation.Dispose ()
     }
