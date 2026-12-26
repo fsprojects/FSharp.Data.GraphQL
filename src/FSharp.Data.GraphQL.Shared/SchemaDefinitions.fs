@@ -8,6 +8,7 @@ open System.Collections.Generic
 open System.Text.Json
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Ast
+open FSharp.Data.GraphQL.Extensions
 open FSharp.Data.GraphQL.Types
 open FSharp.Data.GraphQL.Validation
 open FSharp.Quotations
@@ -228,7 +229,7 @@ module SchemaDefinitions =
             | false, _ -> e.GetDeserializeError(destinationType, Int32.MinValue, Int32.MaxValue)
         | Variable e -> e.GetDeserializeError (destinationType, Int32.MinValue, Int32.MaxValue)
         // A literal outside of the range is left to the error below, instead of overflowing into another number
-        | InlineConstant (IntValue i) when i >= int64 Int32.MinValue && i <= int64 Int32.MaxValue -> Ok (int i)
+        | InlineConstant (IntValue i) when i >= Int64.MinInt32Value && i <= Int64.MaxInt32Value -> Ok (int i)
         | InlineConstant (BooleanValue b) -> Ok (if b then 1 else 0)
         | InlineConstant value -> value.GetCoerceRangeError(destinationType, Int32.MinValue, Int32.MaxValue)
 
