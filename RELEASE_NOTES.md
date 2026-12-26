@@ -407,6 +407,7 @@
 * Fixed the unused variable rule following the same fragments again for every operation that spreads them: a document of 16 MB with 100 operations that spread the same 101 fragments, which use the 10 000 variables of each operation, took 2.5 seconds to check, and now takes 0.65 seconds. The variables that the fragments of a list of spreads use are collected once and remembered for the operations that spread the same list
 * Fixed the unused variable rule reporting a variable that is used only in a directive of its operation, such as `$role` in `query($role: String) @auth(role: $role) { field }`
 * Fixed validation time growing quadratically with the number of operations
+* Fixed the fragment type condition rule listing the possible types of an interface or a union again for every fragment on one of them: 12 000 fragments on an interface with a thousand object types allocated 6.4 GB. They are listed once for each type and compared once for each pair of types
 * Fixed the operation name uniqueness rule counting a fragment with the same name as an operation
 * Fixed the variable uniqueness rule accepting several variables of one name with different types or default values, such as `query($a: Int, $a: String)`
 * Fixed parsing time growing exponentially with the nesting of list types in variable definitions: a 100-deep `[[…Int…]]` never finished parsing
