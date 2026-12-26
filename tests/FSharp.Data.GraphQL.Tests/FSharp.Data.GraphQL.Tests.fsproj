@@ -58,7 +58,9 @@
     <None Include="TypeWrappersKindSafety\StructNullable.OutputAsInput.fsx" CopyToOutputDirectory="PreserveNewest" />
     <None Include="TypeWrappersKindSafety\Valid.fsx" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="AstValidationTests.fs" />
-    <Compile Include="ParserTests.fs" />
+    <Compile Include="ParserTests\Common.fs" />
+    <Compile Include="ParserTests\ParserTests.fs" />
+    <Compile Include="ParserTests\LimitsTests.fs" />
     <Compile Include="SchemaTests.fs" />
     <Compile Include="IntrospectionTests.fs" />
     <Compile Include="PlanningTests.fs" />
@@ -131,7 +133,6 @@
     <Compile Include="ValidationDoSTests\SharedFieldTests.fs" />
     <Compile Include="ValidationDoSTests\InputValueTests.fs" />
     <Compile Include="ValidationDoSTests\OperationTests.fs" />
-    <Compile Include="ParserLimitsTests.fs" />
     <Compile Include="AssemblyInfo.fs" />
   </ItemGroup>
 
