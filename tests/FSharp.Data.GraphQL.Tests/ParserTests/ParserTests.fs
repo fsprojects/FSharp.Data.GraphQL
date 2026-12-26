@@ -738,3 +738,100 @@ let ``Parser must parse minified named query followed by multiple fragments with
         "query IntrospectionQuery{__schema{queryType{name}}}fragment FullType on __Type{kind name}fragment InputValue on __InputValue{name}"
     let doc = parse query
     equals 3 doc.Definitions.Length
+
+/// Checks that a string literal in a document has the value
+let private testString (expected : string) (literal : string) =
+    let expectedDocument =
+        fieldWithNameAndArgs "f" [ argString "v" expected ]
+        |> queryWithSelection
+        |> doc1
+    test expectedDocument $"{{ f(v: %s{literal}) }}"
+
+[<Theory>]
+[<InlineData("\"\"\"abc\"\"\"", "abc")>]
+[<InlineData("\"\"\"\"\"\"", "")>]
+[<InlineData("\"\"\"\n    a\n      b\n  \"\"\"", "a\n  b")>]
+[<InlineData("\"\"\"\n    Hello,\n      World!\n\n    Yours,\n      GraphQL.\n  \"\"\"", "Hello,\n  World!\n\nYours,\n  GraphQL.")>]
+let ``Parser must parse a block string`` (literal : string, expected : string) = testString expected literal
+
+[<Theory>]
+// The blank lines at the beginning and at the end are removed, however many there are
+[<InlineData("\"\"\" \n\t\n\n  a\n \n\"\"\"", "a")>]
+[<InlineData("\"\"\"  \n \t \n\"\"\"", "")>]
+// The indentation of the first line stays and does not count for the others
+[<InlineData("\"\"\"  a\n    b\n   c\"\"\"", "  a\n b\nc")>]
+[<InlineData("\"\"\"a\n    b\"\"\"", "a\nb")>]
+// A blank line between others does not count either and loses no more than the common indentation
+[<InlineData("\"\"\"\n  a\n\n \n    \n  b\n\"\"\"", "a\n\n\n  \nb")>]
+// A tab is one character of an indentation
+[<InlineData("\"\"\"\n\ta\n\t  b\n\"\"\"", "a\n  b")>]
+// The white space at the end of a line stays
+[<InlineData("\"\"\"\n  a  \n  b\n\"\"\"", "a  \nb")>]
+// Every line terminator becomes a line feed
+[<InlineData("\"\"\"a\r\nb\rc\nd\"\"\"", "a\nb\nc\nd")>]
+let ``Parser must remove the common indentation and the blank lines around the text of a block string`` (literal : string, expected : string) =
+    testString expected literal
+
+[<Theory>]
+[<InlineData("\"\"\"a \"b\" \"\"c\"\"\"", "a \"b\" \"\"c")>]
+[<InlineData("\"\"\"\\\"\"\"\"\"\"", "\"\"\"")>]
+[<InlineData("\"\"\"a\\\"\"\"b\\\"\"\"\"\"\"", "a\"\"\"b\"\"\"")>]
+// The second backslash escapes the quotes, and the first one is text
+[<InlineData("\"\"\"a\\\\\"\"\"b\"\"\"", "a\\\"\"\"b")>]
+[<InlineData("\"\"\"\\n \\u{1F600} \\u0041 \\ \\\"a\"\"\"", "\\n \\u{1F600} \\u0041 \\ \\\"a")>]
+[<InlineData("\"\"\"# {[(,\"\"\"", "# {[(,")>]
+let ``Parser must take everything but three escaped quotes in a block string as it is`` (literal : string, expected : string) =
+    testString expected literal
+
+[<Theory>]
+[<InlineData(0x2028)>]
+[<InlineData(0x2029)>]
+let ``Parser must not end a line of a block string at a Unicode separator`` (separator : int) =
+    let text = $"a%c{char separator}  b"
+    testString text $"\"\"\"%s{text}\"\"\""
+
+[<Theory>]
+[<InlineData("\"\\u{1F600}\"", "\U0001F600")>]
+[<InlineData("\"a\\u{1f600}b\"", "a\U0001F600b")>]
+[<InlineData("\"\\u{41}\"", "A")>]
+[<InlineData("\"\\u{0}\"", "\000")>]
+[<InlineData("\"\\u{0000000000000000000041}\"", "A")>]
+[<InlineData("\"\\u{D7FF}\\u{E000}\"", "\uD7FF\uE000")>]
+[<InlineData("\"\\u{10FFFF}\"", "\U0010FFFF")>]
+[<InlineData("\"\\uD83D\\uDE00\"", "\U0001F600")>]
+[<InlineData("\"\\u0041\\u00e9\\u{42}\"", "A\u00E9B")>]
+let ``Parser must parse Unicode escapes`` (literal : string, expected : string) = testString expected literal
+
+[<Theory>]
+[<InlineData "\"\\u{D83D}\"">]
+[<InlineData "\"\\u{D83D}\\u{DE00}\"">]
+[<InlineData "\"\\u{DFFF}\"">]
+[<InlineData "\"\\uDE00\"">]
+[<InlineData "\"\\u{110000}\"">]
+[<InlineData "\"\\u{FFFFFFFF}\"">]
+[<InlineData "\"\\u{FFFFFFFFFFFFFFFFFFFF}\"">]
+let ``Parser must reject an escape of a code point that is not a Unicode character`` (literal : string) =
+    match tryParse $"{{ f(v: %s{literal}) }}" with
+    | Ok document -> fail $"Expected a syntax error, but got %A{document}"
+    | Error message -> Assert.Contains ("The escape sequence does not describe a Unicode character.", message, StringComparison.Ordinal)
+
+[<Theory>]
+[<InlineData "\"\\uD83D\"">]
+[<InlineData "\"\\uD83Dabc\"">]
+[<InlineData "\"\\uD83D\\u0041\"">]
+[<InlineData "\"\\uD83D\\uD83D\"">]
+[<InlineData "\"\\uD83D\\u{DE00}\"">]
+[<InlineData "\"\\u{}\"">]
+[<InlineData "\"\\u{1F600\"">]
+[<InlineData "\"\\u{1G}\"">]
+[<InlineData "\"\\u12\"">]
+[<InlineData "\"\\x\"">]
+[<InlineData "\"\"\"abc">]
+[<InlineData "\"\"\"abc\"\"">]
+[<InlineData "\"\"\"abc\\\"\"\"">]
+[<InlineData "\"\"\"abc\"\"\"\"">]
+[<InlineData "\"\"\"\"">]
+let ``Parser must reject a malformed string`` (literal : string) =
+    match tryParse $"{{ f(v: %s{literal}) }}" with
+    | Ok document -> fail $"Expected a syntax error, but got %A{document}"
+    | Error message -> Assert.StartsWith ("Error in Ln: 1 Col: ", message, StringComparison.Ordinal)
