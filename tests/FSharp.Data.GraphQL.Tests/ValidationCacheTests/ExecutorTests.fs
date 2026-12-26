@@ -1,0 +1,165 @@
+/// The executor with the cache: every document gets the result of its own validation against the schema it is executed with
+module FSharp.Data.GraphQL.Tests.ValidationCacheTests.ExecutorTests
+
+open System.Collections
+open System.Collections.Generic
+open Microsoft.Extensions.Caching.Memory
+open Microsoft.Extensions.DependencyInjection
+open Xunit
+
+open FSharp.Data.GraphQL
+open FSharp.Data.GraphQL.Ast
+open FSharp.Data.GraphQL.Parser
+open FSharp.Data.GraphQL.Types
+open FSharp.Data.GraphQL.Validation
+
+let private coercionErrorMessage =
+    "Argument field or value named 'x' can not be coerced. It does not match a valid literal representation for the type."
+
+/// <summary>
+/// Creates two documents that differ only in the literal for <c>x</c>: the first one passes an Int, which is valid, and
+/// the second one passes <c>true</c>, which is not. Both documents have the same <c>GetHashCode ()</c>, so a cache that
+/// identifies documents by it gives one of them the result of the other.
+/// </summary>
+/// <remarks>
+/// The hash code of <c>IntValue n</c> is the one of <c>IntValue 0</c> plus <c>n</c>, if <c>n</c> is not negative and has 32
+/// bits at most. So the Int that has the hash code of <c>true</c> is the difference between the hash codes of <c>true</c>
+/// and of <c>0</c>, taken as an unsigned number.
+/// </remarks>
+let private collidingDocuments () =
+    let collidingInt = uint32 ((BooleanValue true).GetHashCode () - (IntValue 0L).GetHashCode ())
+    let valid = parse $"{{ f(x: %d{collidingInt}) }}"
+    let invalid = parse "{ f(x: true) }"
+
+    // The tests using these documents require them to have equal structural hash codes
+    Assert.Equal (invalid.GetHashCode (), valid.GetHashCode ())
+    struct (valid, invalid)
+
+let private ensureAccepted (description : string) (result : Result<ExecutionPlan, struct (int * GQLProblemDetails list)>) =
+    match result with
+    | Ok _ -> ()
+    | Error struct (_, errors) -> fail $"Expected %s{description} to pass validation, but it was rejected with %A{errors}"
+
+let private ensureRejected (description : string) (result : Result<ExecutionPlan, struct (int * GQLProblemDetails list)>) =
+    match result with
+    | Ok _ -> fail $"Expected %s{description} to be rejected by validation, but an execution plan was created"
+    | Error struct (_, errors) -> hasError coercionErrorMessage errors
+
+[<Fact>]
+let ``Document whose hash collides with a cached valid document is still rejected`` () =
+    let struct (valid, invalid) = collidingDocuments ()
+    let executor = Executor (intArgumentSchema)
+
+    executor.CreateExecutionPlan valid
+    |> ensureAccepted "the valid document"
+    executor.CreateExecutionPlan invalid
+    |> ensureRejected "the invalid document validated right after a colliding valid one"
+    executor.CreateExecutionPlan valid
+    |> ensureAccepted "the valid document validated again"
+
+[<Fact>]
+let ``Document whose hash collides with a cached invalid document is still accepted`` () =
+    let struct (valid, invalid) = collidingDocuments ()
+    let executor = Executor (intArgumentSchema)
+
+    executor.CreateExecutionPlan invalid
+    |> ensureRejected "the invalid document"
+    executor.CreateExecutionPlan valid
+    |> ensureAccepted "the valid document validated right after a colliding invalid one"
+
+[<Fact>]
+let ``Same document is validated separately against each schema sharing the cache`` () =
+    let cache = MemoryValidationResultCache () :> IValidationResultCache
+    let intExecutor = Executor (intArgumentSchema, [], ValueSome cache)
+    let booleanExecutor =
+        Executor (createSchema (Define.Input ("x", Nullable BooleanType)), [], ValueSome cache)
+    let document = parse "{ f(x: 1) }"
+
+    intExecutor.CreateExecutionPlan document
+    |> ensureAccepted "the document with an Int argument against the Int schema"
+    booleanExecutor.CreateExecutionPlan document
+    |> ensureRejected "the document with an Int argument against the Boolean schema"
+
+[<Fact>]
+let ``Executor caches validation results in a keyed memory cache of the service provider`` () =
+    let serviceKey = "GraphQL validation results"
+    let services = ServiceCollection ()
+    services.AddKeyedSingleton<IMemoryCache> (
+        serviceKey,
+        fun _ _ -> new MemoryCache (MemoryCacheOptions (SizeLimit = MemoryValidationResultCache.DefaultSizeLimit)) :> IMemoryCache
+    )
+    |> ignore
+    use provider = services.BuildServiceProvider ()
+    let memoryCache = provider.GetRequiredKeyedService<IMemoryCache> serviceKey
+    let validationCache = MemoryValidationResultCache (memoryCache) :> IValidationResultCache
+    let executor = Executor (intArgumentSchema, [], ValueSome validationCache)
+
+    executor.CreateExecutionPlan "{ f(x: 1) }"
+    |> ensureAccepted "the document"
+
+    Assert.Equal (1, (memoryCache :?> MemoryCache).Count)
+
+/// A schema whose introspected representation is that of the schema currently set, as a custom schema can change it
+let private replaceableSchema (schema : ISchema<unit>) (current : ISchema ref) = {
+    new ISchema<unit> with
+        member _.Query = schema.Query
+        member _.Mutation = schema.Mutation
+        member _.Subscription = schema.Subscription
+    interface ISchema with
+        member _.TypeMap = schema.TypeMap
+        member _.Query = (schema :> ISchema).Query
+        member _.Mutation = (schema :> ISchema).Mutation
+        member _.Subscription = (schema :> ISchema).Subscription
+        member _.Directives = schema.Directives
+        member _.TryFindType typeName = schema.TryFindType typeName
+        member _.GetPossibleTypes typeDef = schema.GetPossibleTypes typeDef
+        member _.IsPossibleType abstractDef objectDef = schema.IsPossibleType abstractDef objectDef
+        member _.Introspected = current.Value.Introspected
+        member _.ParseError path error = schema.ParseError path error
+        member _.SubscriptionProvider = schema.SubscriptionProvider
+        member _.LiveFieldSubscriptionProvider = schema.LiveFieldSubscriptionProvider
+    interface IEnumerable<NamedDef> with
+        member _.GetEnumerator () = (schema :> IEnumerable<NamedDef>).GetEnumerator()
+    interface IEnumerable with
+        member _.GetEnumerator () = (schema :> IEnumerable).GetEnumerator()
+}
+
+/// <summary>A schema whose argument <c>x</c> is of a custom scalar that accepts the given literals</summary>
+let private decimalSchema (acceptedLiterals : InputLiteralKinds) =
+    let decimalType =
+        Define.Scalar<decimal> (
+            name = "Decimal",
+            coerceInput = (fun _ -> Ok 0m : Result<decimal, string>),
+            coerceOutput = (unbox<decimal> >> Some),
+            acceptedLiterals = acceptedLiterals
+        )
+    createSchema (Define.Input ("x", decimalType)) :> ISchema<unit>
+
+[<Fact>]
+let ``Schemas that share their introspection do not share validation results`` () =
+    // The introspection does not tell the literals that a scalar accepts, and a custom schema can return that of another one
+    let numberSchema = decimalSchema InputLiteralKinds.Int
+    let current = ref (numberSchema :> ISchema)
+    let cache = MemoryValidationResultCache () :> IValidationResultCache
+    let numberExecutor = Executor (replaceableSchema numberSchema current, [], ValueSome cache)
+    let stringExecutor = Executor (replaceableSchema (decimalSchema InputLiteralKinds.String) current, [], ValueSome cache)
+    let document = parse "{ f(x: 1) }"
+
+    numberExecutor.CreateExecutionPlan document
+    |> ensureAccepted "the document against the scalar that accepts an Int literal"
+    stringExecutor.CreateExecutionPlan document
+    |> ensureRejected "the document against the scalar that accepts a String literal only"
+
+[<Fact>]
+let ``Executor validates against the current introspected schema`` () =
+    let schema = createSchema (Define.Input ("x", Nullable IntType)) :> ISchema<unit>
+    let current = ref (schema :> ISchema)
+    let executor = Executor (replaceableSchema schema current)
+    let document = parse "{ f(x: true) }"
+
+    executor.CreateExecutionPlan document
+    |> ensureRejected "a Boolean literal for an Int argument"
+
+    current.Value <- createSchema (Define.Input ("x", Nullable BooleanType))
+    executor.CreateExecutionPlan document
+    |> ensureAccepted "the document after the argument became a Boolean one"

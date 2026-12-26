@@ -133,21 +133,6 @@ type Executor<'Root>
         | Success -> ()
         | ValidationError errors -> raise (GQLMessageException (String.Join("\n", errors)))
 
-    // Validation depends on the literals that the types declare, but the introspection does not tell them. Without them in the
-    // key of a validation result, executors that share a cache could take the results of each other's schemas
-    let acceptedLiteralsId =
-        let mutable hashCode = HashCode ()
-        for KeyValue (name, namedDef) in schema.TypeMap.Entries do
-            match namedDef with
-            | :? ScalarDef as scalar ->
-                hashCode.Add name
-                hashCode.Add scalar.AcceptedLiterals
-            | :? InputCustomDef as customInput ->
-                hashCode.Add name
-                hashCode.Add customInput.AcceptedLiterals
-            | _ -> ()
-        hashCode.ToHashCode ()
-
     let eval (executionPlan: ExecutionPlan, data: 'Root voption, variables: ImmutableDictionary<string, JsonElement>, getInputContext : InputExecutionContextProvider): Async<GQLExecutionResult> =
         let documentId = executionPlan.DocumentId
         let prepareOutput res =
@@ -208,10 +193,12 @@ type Executor<'Root>
                             ErrorKind.Validation
                         )]
                 do!
-                    // The result of validation depends on the number of errors that it reports, so executors that have
-                    // different limits do not get the results of each other from a cache that they share
-                    let schemaId = HashCode.Combine (schema.Introspected.GetHashCode (), acceptedLiteralsId, maxValidationErrors)
-                    let key = { DocumentId = documentId; SchemaId = schemaId }
+                    // The document itself is the key, not its documentId: that is a hash code, which another document can share.
+                    // The cache identifies the schema by its instance and by that of its introspection, which it can replace
+                    // when it changes, instead of hashing the whole of it, so executors that share a cache never take the results
+                    // of each other's schemas. The result depends on the number of errors that it reports as well, so executors
+                    // with different limits do not get the results of each other either
+                    let key = ValidationResultKey (schema, ast, maxValidationErrors)
                     let producer = fun () -> Validation.Ast.validateDocumentAgainstSchemaWithMaxErrors maxValidationErrors schema ast
                     validationCache.GetOrAdd producer key
                 let planningCtx =
@@ -252,9 +239,9 @@ type Executor<'Root>
 
     /// <summary>
     /// Asynchronously executes a provided execution plan. In case of repetitive queries, execution plan may be preprocessed
-    /// and cached using `documentId` as an identifier.
+    /// and cached, keyed by everything that the remarks of <see cref="Executor.CreateExecutionPlan"/> name.
     /// Returned value is a readonly dictionary consisting of following top level entries:
-    /// 'documentId' (unique identifier of current document's AST, it can be used as a key/identifier of ExecutionPlan as well),
+    /// 'documentId' (hash code of current document's AST, which different documents can share, so it identifies neither a document nor its ExecutionPlan),
     /// 'data' (GraphQL response matching the structure provided in GraphQL query string), and
     /// 'errors' (optional, contains a list of errors that occurred while executing a GraphQL operation).
     /// </summary>
@@ -267,7 +254,7 @@ type Executor<'Root>
 
     /// <summary>
     /// Asynchronously executes parsed GraphQL query AST. Returned value is a readonly dictionary consisting of following top level entries:
-    /// 'documentId' (unique identifier of current document's AST, it can be used as a key/identifier of ExecutionPlan as well),
+    /// 'documentId' (hash code of current document's AST, which different documents can share, so it identifies neither a document nor its ExecutionPlan),
     /// 'data' (GraphQL response matching the structure provided in GraphQL query string), and
     /// 'errors' (optional, contains a list of errors that occurred while executing a GraphQL operation).
     /// </summary>
@@ -285,7 +272,7 @@ type Executor<'Root>
 
     /// <summary>
     /// Asynchronously executes unparsed GraphQL query AST. Returned value is a readonly dictionary consisting of following top level entries:
-    /// 'documentId' (unique identifier of current document's AST, it can be used as a key/identifier of ExecutionPlan as well),
+    /// 'documentId' (hash code of current document's AST, which different documents can share, so it identifies neither a document nor its ExecutionPlan),
     /// 'data' (GraphQL response matching the structure provided in GraphQL query string), and
     /// 'errors' (optional, contains a list of errors that occurred while executing a GraphQL operation).
     /// </summary>
@@ -302,10 +289,19 @@ type Executor<'Root>
         | Ok executionPlan -> execute (executionPlan, data, variables, getInputContext)
         | Error (documentId, errors) -> async.Return <| GQLExecutionResult.Invalid(documentId, errors, meta)
 
+    /// <summary>
     /// Creates an execution plan for provided GraphQL document AST without
     /// executing it. This is useful in cases when you have the same query executed
     /// multiple times with different parameters. In that case, query can be used
-    /// to construct execution plan, which then is cached (using DocumentId as a key) and reused when needed.
+    /// to construct execution plan, which then is cached and reused when needed.
+    /// </summary>
+    /// <remarks>
+    /// Key a cache of execution plans by the document itself together with the operation name and whatever else planning
+    /// depends on, such as the metadata that planning middlewares read, and execute a plan only with the executor that
+    /// made it. Never key it by <see cref="ExecutionPlan.DocumentId"/> alone: that is a hash code, which different
+    /// documents can share, so a cache keyed by it could execute a document that was never validated with the plan of
+    /// another.
+    /// </remarks>
     /// <param name="ast">The parsed GraphQL query string.</param>
     /// <param name="operationName">The name of the operation that should be executed on the parsed document.</param>
     /// <param name="meta">A plain dictionary of metadata that can be used through execution plan customizations.</param>
@@ -313,10 +309,19 @@ type Executor<'Root>
         let meta = defaultValueArg meta Metadata.Empty
         createExecutionPlan (ast, operationName, meta)
 
+    /// <summary>
     /// Creates an execution plan for provided GraphQL query string without
     /// executing it. This is useful in cases when you have the same query executed
     /// multiple times with different parameters. In that case, query can be used
-    /// to construct execution plan, which then is cached (using DocumentId as a key) and reused when needed.
+    /// to construct execution plan, which then is cached and reused when needed.
+    /// </summary>
+    /// <remarks>
+    /// Key a cache of execution plans by the query string itself together with the operation name and whatever else
+    /// planning depends on, such as the metadata that planning middlewares read, and execute a plan only with the executor
+    /// that made it. Never key it by <see cref="ExecutionPlan.DocumentId"/> alone: that is a hash code, which different
+    /// documents can share, so a cache keyed by it could execute a document that was never validated with the plan of
+    /// another.
+    /// </remarks>
     /// <param name="queryOrMutation">The GraphQL query string.</param>
     /// <param name="operationName">The name of the operation that should be executed on the parsed document.</param>
     /// <param name="meta">A plain dictionary of metadata that can be used through execution plan customizations.</param>
