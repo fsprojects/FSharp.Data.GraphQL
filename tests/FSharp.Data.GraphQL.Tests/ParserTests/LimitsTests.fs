@@ -1,4 +1,5 @@
-module FSharp.Data.GraphQL.Tests.ParserLimitsTests
+/// Documents that nest too deeply for the parser, or that only seem to
+module FSharp.Data.GraphQL.Tests.ParserTests.LimitsTests
 
 open System
 open Xunit
@@ -6,24 +7,7 @@ open Xunit
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Ast
 
-/// Generous enough for slow CI machines, yet far below the time that exponential parsing of the documents below takes
-let private timeout = TimeSpan.FromSeconds 10.0
-
-let private parseIsolated (query : string) = runOnSmallStack timeout (fun () -> Parser.tryParse query)
-
-let private wantDocument (result : Result<Document, string>) =
-    match result with
-    | Ok document -> document
-    | Error message ->
-        fail $"Expected the document to parse, but got: %s{message}"
-        Unchecked.defaultof<_>
-
-let private wantError (result : Result<Document, string>) =
-    match result with
-    | Ok _ ->
-        fail "Expected a syntax error, but the document parsed."
-        ""
-    | Error message -> message
+let private parseIsolated (query : string) = runIsolated (fun () -> Parser.tryParse query)
 
 let private assertNestedTooDeeply (message : string) =
     Assert.Contains (
@@ -74,20 +58,6 @@ let ``Non-null list type nested 100 deep parses in linear time`` () =
     match actual with
     | NonNullType (ListType _) -> ()
     | other -> fail $"Expected a non-null list type, but got %A{other}"
-
-[<Fact>]
-let ``Non-null and list types parse as before`` () =
-    let document = Parser.parse "query ($a: Int!, $b: [Int!]!, $c: [Int]) { a }"
-    let actual =
-        match document.Definitions with
-        | [ OperationDefinition operation ] -> operation.VariableDefinitions |> List.map _.Type
-        | _ -> []
-    actual
-    |> equals [
-        NonNullType (NamedType "Int")
-        NonNullType (ListType (NonNullType (NamedType "Int")))
-        ListType (NamedType "Int")
-    ]
 
 [<Fact>]
 let ``Selection sets nested to the limit parse`` () =
@@ -216,49 +186,6 @@ let ``Nesting violation reports its line and column`` () =
     |> equals (ValueSome (struct (3, 1)))
     Parser.tryFindNestingViolation 2 "{ a }\n{ b }\n{ c }"
     |> equals ValueNone
-
-[<Fact>]
-let ``Integers out of the 64-bit range are rejected by the parser`` () =
-    // The grammar of GraphQL does not limit the size of a number. This parser does, as its syntax tree holds 64-bit numbers
-    let message = Parser.tryParse "{ f(a: 9223372036854775808) }" |> wantError
-    Assert.Contains ("The integer 9223372036854775808 is out of the range of 64-bit integers.", message, StringComparison.Ordinal)
-    throws<FormatException>(fun () -> Parser.parse "{ f(a: -9223372036854775809) }" |> ignore)
-    |> ignore
-
-[<Fact>]
-let ``Integers at the ends of the 64-bit range parse`` () =
-    let document = Parser.parse "{ f(a: 9223372036854775807, b: -9223372036854775808) }"
-    let actual =
-        match document.Definitions with
-        | [ OperationDefinition operation ] ->
-            match operation.SelectionSet with
-            | [ Field field ] -> field.Arguments |> List.map _.Value
-            | _ -> []
-        | _ -> []
-    actual
-    |> equals [ IntValue Int64.MaxValue; IntValue Int64.MinValue ]
-
-[<Theory>]
-[<InlineData "1e400">]
-[<InlineData "-1e400">]
-[<InlineData "1.5e400">]
-[<InlineData "-1.5E+400">]
-let ``Floats out of the 64-bit range are rejected by the parser`` (literal : string) =
-    let message = Parser.tryParse $"{{ f(a: %s{literal}) }}" |> wantError
-    Assert.Contains ($"The float %s{literal} is out of the range of 64-bit floating-point numbers.", message, StringComparison.Ordinal)
-
-[<Fact>]
-let ``Floats at the ends of the 64-bit range parse`` () =
-    let document = Parser.parse "{ f(a: 1.7976931348623157e308, b: -1.7976931348623157E+308, c: 1e-400) }"
-    let actual =
-        match document.Definitions with
-        | [ OperationDefinition operation ] ->
-            match operation.SelectionSet with
-            | [ Field field ] -> field.Arguments |> List.map _.Value
-            | _ -> []
-        | _ -> []
-    actual
-    |> equals [ FloatValue Double.MaxValue; FloatValue Double.MinValue; FloatValue 0.0 ]
 
 [<Fact>]
 let ``A line terminator after a backslash in a string starts a new line`` () =

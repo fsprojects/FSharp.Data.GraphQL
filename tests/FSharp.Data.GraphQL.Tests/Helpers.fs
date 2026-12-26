@@ -301,6 +301,15 @@ let runOnThread (stackSize : int) (timeout : TimeSpan) (f : unit -> 'T) : 'T =
 /// </summary>
 let runOnSmallStack (timeout : TimeSpan) (f : unit -> 'T) : 'T = runOnThread (1024 * 1024) timeout f
 
+/// Generous enough for slow CI machines, yet far below the minutes or hours that exponential work on a hostile document takes
+let private isolationTimeout = TimeSpan.FromSeconds 10.0
+
+/// <summary>
+/// Runs the parsing or the validation of a hostile document on a thread with a small stack, and fails the test when it does
+/// not complete in the time that is enough for a slow CI machine.
+/// </summary>
+let runIsolated (f : unit -> 'T) : 'T = runOnSmallStack isolationTimeout f
+
 open FSharp.Control
 
 /// Returns the value after the scaled delay
