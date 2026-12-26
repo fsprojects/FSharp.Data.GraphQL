@@ -929,7 +929,17 @@ and executeObjectFields
         let fieldPath = (box field.Identifier :: path)
         match createFieldContext objDef inputContext argDefs ctx field fieldPath with
         | Ok fieldCtx -> executeResolvers inputContext fieldCtx fieldPath value (resolveField resolver fieldCtx value)
-        | Error errs -> asyncVal { return Error (errs |> List.map GQLProblemDetails.OfError) }
+        // An argument that cannot be coerced is an error of its own field, which is not resolved: it has the path of the
+        // field, and it nulls the field, or the object when the field cannot be null. The error keeps its kind, which tells
+        // what was wrong with the argument
+        | Error errs ->
+            let errs = errs |> List.map (GQLProblemDetails.OfFieldError (normalizeErrorPath fieldPath))
+            AsyncVal.wrap (
+                if field.IsNullable then
+                    Ok (KeyValuePair (field.Identifier, null), ValueNone, errs)
+                else
+                    Error errs
+            )
 
     // A deferred fragment stands among the fields of the object; it contributes nothing to the object's own value
     // and is delivered afterwards, its fields resolved together against the same object, unless `@skip`/`@include`
