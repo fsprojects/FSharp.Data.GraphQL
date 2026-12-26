@@ -42,6 +42,13 @@ let ``Int coerces input`` () =
     testCoercionError IntType "Inline value 'enum' of type enum cannot be converted into integer of range from -2147483648 to 2147483647" (InlineConstant (EnumValue "enum"))
 
 [<Fact>]
+let ``Int literal outside of the 32-bit range is rejected instead of becoming another number`` () =
+    testCoercion IntType Int32.MaxValue (InlineConstant (IntValue 2147483647L))
+    testCoercion IntType Int32.MinValue (InlineConstant (IntValue -2147483648L))
+    testCoercionError IntType "Inline value '2147483648' of type integer cannot be converted into integer of range from -2147483648 to 2147483647" (InlineConstant (IntValue 2147483648L))
+    testCoercionError IntType "Inline value '-2147483649' of type integer cannot be converted into integer of range from -2147483648 to 2147483647" (InlineConstant (IntValue -2147483649L))
+
+[<Fact>]
 let ``Long coerces input`` () =
     testCoercion LongType 123L (Variable (JsonDocument.Parse "123").RootElement)
     testCoercion LongType 123L (InlineConstant (IntValue 123L))

@@ -229,7 +229,8 @@ module SchemaDefinitions =
         | Variable e when e.ValueKind = JsonValueKind.True -> Ok 1
         | Variable e when e.ValueKind = JsonValueKind.False -> Ok 0
         | Variable e -> e.GetDeserializeError (destinationType, Int32.MinValue, Int32.MaxValue)
-        | InlineConstant (IntValue i) -> Ok (int i)
+        // A literal outside of the range is left to the error below, instead of overflowing into another number
+        | InlineConstant (IntValue i) when i >= int64 Int32.MinValue && i <= int64 Int32.MaxValue -> Ok (int i)
         | InlineConstant (BooleanValue b) -> Ok (if b then 1 else 0)
         | InlineConstant value -> value.GetCoerceRangeError(destinationType, Int32.MinValue, Int32.MaxValue)
 
