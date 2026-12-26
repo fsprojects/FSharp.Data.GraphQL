@@ -16,37 +16,37 @@ open FSharp.Data.GraphQL
 let private ServerUrl = "http://localhost/graphql"
 
 [<Literal>]
-let private UploadMutation = "mutation ($file: File!) { singleUpload(file: $file) { contentAsText } }"
+let UploadMutation = "mutation ($file: File!) { singleUpload(file: $file) { contentAsText } }"
 
 [<Literal>]
-let private FileContent = "Hello, CSRF prevention!"
+let FileContent = "Hello, CSRF prevention!"
 
 /// The client of these tests does not read the response
 [<Literal>]
-let private EmptyResponse = """{"data":{}}"""
+let EmptyResponse = """{"data":{}}"""
 
 /// A header with which a caller authenticates itself to a server, and its value
 [<Literal>]
-let private ApiKeyHeader = "X-Api-Key"
+let ApiKeyHeader = "X-Api-Key"
 
 [<Literal>]
-let private ApiKey = "secret"
+let ApiKey = "secret"
 
 let private createRecordingConnection () =
     let handler = new RecordingMessageHandler (EmptyResponse)
     struct (handler, new GraphQLClientConnection (new HttpClient (handler), true))
 
 /// The values of the header that the request carried
-let private headerValuesOf (name : string) (request : RecordedRequest) : string seq =
+let headerValuesOf (name : string) (request : RecordedRequest) : string seq =
     match request.Headers.TryGetValues name with
     | true, values -> values
     | false, _ -> Seq.empty
 
 /// The values of the preflight header that the request carried
-let private preflightValuesOf (request : RecordedRequest) : string seq =
+let preflightValuesOf (request : RecordedRequest) : string seq =
     headerValuesOf CsrfPreventionHeaders.GraphQLPreflight request
 
-let private createRequest (query : string) (variables : (string * obj)[]) = {
+let createRequest (query : string) (variables : (string * obj)[]) = {
     ServerUrl = ServerUrl
     HttpHeaders = Seq.empty
     OperationName = None
@@ -54,7 +54,7 @@ let private createRequest (query : string) (variables : (string * obj)[]) = {
     Variables = variables
 }
 
-let private createUpload () =
+let createUpload () =
     new Upload (Encoding.UTF8.GetBytes FileContent, "hello.txt", "hello", MediaTypeNames.Text.Plain)
 
 /// Asserts that the client sent at least one request and that each one carried exactly the expected preflight header value
