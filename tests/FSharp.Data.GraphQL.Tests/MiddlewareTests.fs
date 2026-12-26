@@ -1365,7 +1365,7 @@ let ``Object list filter: Must parse filter that references variables`` () =
                 ]
         ]
     do
-        let filterValue = "3" |> JsonDocument.Parse |> _.RootElement
+        let filterValue = "\"3\"" |> JsonDocument.Parse |> _.RootElement
         let variables = ImmutableDictionary<string, JsonElement>.Empty.Add("filter", filterValue)
         let filter =
             (StartsWith ({ FieldName = "value"; Value = "3" }, StringComparer.CurrentCultureIgnoreCase))

@@ -3,8 +3,23 @@
 
 module internal FSharp.Data.GraphQL.Extensions
 
+open System
 open System.Reflection
 open System.Text.Json.Serialization
+
+// Literals are compiled into the comparisons, while the result of a conversion would be read from a static field
+[<Literal>]
+let private MinInt32Value = -2147483648L
+
+[<Literal>]
+let private MaxInt32Value = 2147483647L
+
+type Int64 with
+    /// The smallest value of Int32, to check that a number fits into it before it is converted
+    static member MinInt32Value = MinInt32Value
+
+    /// The largest value of Int32, to check that a number fits into it before it is converted
+    static member MaxInt32Value = MaxInt32Value
 
 type TypeInfo with
     /// If no property is found with the specified name, it will try changing the case of the first letter
