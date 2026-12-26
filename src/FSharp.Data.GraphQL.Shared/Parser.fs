@@ -16,9 +16,10 @@ module internal Internal =
     // 2.1.3 LineTerminator
     //   New Line (U+000A)
     //   Carriage Return (U+000D)New Line (U+000A) | (U+000D)New Line (U+000A)
-    // This grammar also ends comments and strings at the Unicode line (U+2028) and paragraph (U+2029) separators.
+    // Nothing else ends a line, see https://spec.graphql.org/September2025/#sec-Line-Terminators: the Unicode line (U+2028)
+    // and paragraph (U+2029) separators are ordinary characters of a comment or a string and an error outside of them.
     // tryFindNestingViolation must split comments and strings exactly as the grammar does, so both use this set.
-    let lineTerminatorChars = [| '\u000A'; '\u000D'; '\u2028'; '\u2029' |]
+    let lineTerminatorChars = [| '\u000A'; '\u000D' |]
 
     // 2.1.7 Ignored tokens
     let ignored =
@@ -364,8 +365,10 @@ module internal Internal =
 
     // 2.2 Document
     //   Definitionlist
+    // The definitions end at the first text that starts none, so without eof the rest of the document would be dropped silently.
+    // The ignored tokens after the last definition are already skipped by the definitions.
     let documents =
-        whitespaces >>. definitions .>> (skipMany ignored <|> eof)
+        whitespaces >>. definitions .>> eof
         |>> (fun definitions -> { Document.Definitions = definitions })
 
 
