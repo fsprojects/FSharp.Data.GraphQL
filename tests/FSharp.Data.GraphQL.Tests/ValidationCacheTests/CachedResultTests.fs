@@ -132,6 +132,21 @@ let ``Validation result declares the memory of its errors to the memory cache`` 
     let errorsSize = statistics.CurrentEstimatedSize.Value - key.DocumentSize
     Assert.InRange (errorsSize, 20_000L, 30_000L)
 
+[<Fact>]
+let ``Validation result declares the memory of the names in the paths of its errors to the memory cache`` () =
+    use memoryCache = new MemoryCache (MemoryCacheOptions (TrackStatistics = true, SizeLimit = 1_000_000L))
+    let cache = MemoryValidationResultCache (memoryCache) :> IValidationResultCache
+    let key = keyOf "{ f(x: 1) }"
+
+    // Ten errors with a path of one name of a thousand characters, two bytes each, which no document holds
+    let errors = List.init 10 (fun _ -> GQLProblemDetails.Create ("Invalid", [ box (String ('n', 1_000)) ]))
+    cache.GetOrAdd (fun () -> ValidationError errors) key
+    |> ignore
+
+    let statistics = nonNull (memoryCache.GetCurrentStatistics ())
+    let errorsSize = statistics.CurrentEstimatedSize.Value - key.DocumentSize
+    Assert.InRange (errorsSize, 20_000L, 30_000L)
+
 /// An error as validation reports it, found by validating a document that does not pass
 let private reportedError () =
     match Validation.Ast.validateDocument (introspected intArgumentSchema) (parse "{ f(x: true) }") with
@@ -165,6 +180,21 @@ let ``Validation result with an exception is returned but not cached`` () =
     let error = { reported with Exception = ValueSome (InvalidOperationException "Validation failed") }
 
     Assert.Equal (2, runsOfTwoRequestsFinding error)
+
+[<Fact>]
+let ``Validation result with a path segment that is neither a name nor an index is returned but not cached`` () =
+    // The memory of a value of another type is not known
+    let reported = reportedError ()
+    let error = { reported with Path = Include [ box "f"; box [| 1.5 |] ] }
+
+    Assert.Equal (2, runsOfTwoRequestsFinding error)
+
+[<Fact>]
+let ``Validation result with names and indexes in the path is cached`` () =
+    let reported = reportedError ()
+    let error = { reported with Path = Include [ box "f"; box 0 ] }
+
+    Assert.Equal (1, runsOfTwoRequestsFinding error)
 
 [<Fact>]
 let ``Validation result with locations is returned but not cached`` () =

@@ -124,6 +124,32 @@ let private replaceableSchema (schema : ISchema<unit>) (current : ISchema ref) =
         member _.GetEnumerator () = (schema :> IEnumerable).GetEnumerator()
 }
 
+/// <summary>A schema whose argument <c>x</c> is of a custom scalar that accepts the given literals</summary>
+let private decimalSchema (acceptedLiterals : InputLiteralKinds) =
+    let decimalType =
+        Define.Scalar<decimal> (
+            name = "Decimal",
+            coerceInput = (fun _ -> Ok 0m : Result<decimal, string>),
+            coerceOutput = (unbox<decimal> >> Some),
+            acceptedLiterals = acceptedLiterals
+        )
+    createSchema (Define.Input ("x", decimalType)) :> ISchema<unit>
+
+[<Fact>]
+let ``Schemas that share their introspection do not share validation results`` () =
+    // The introspection does not tell the literals that a scalar accepts, and a custom schema can return that of another one
+    let numberSchema = decimalSchema InputLiteralKinds.Int
+    let current = ref (numberSchema :> ISchema)
+    let cache = MemoryValidationResultCache () :> IValidationResultCache
+    let numberExecutor = Executor (replaceableSchema numberSchema current, [], ValueSome cache)
+    let stringExecutor = Executor (replaceableSchema (decimalSchema InputLiteralKinds.String) current, [], ValueSome cache)
+    let document = parse "{ f(x: 1) }"
+
+    numberExecutor.CreateExecutionPlan document
+    |> ensureAccepted "the document against the scalar that accepts an Int literal"
+    stringExecutor.CreateExecutionPlan document
+    |> ensureRejected "the document against the scalar that accepts a String literal only"
+
 [<Fact>]
 let ``Executor validates against the current introspected schema`` () =
     let schema = createSchema (Define.Input ("x", Nullable IntType)) :> ISchema<unit>

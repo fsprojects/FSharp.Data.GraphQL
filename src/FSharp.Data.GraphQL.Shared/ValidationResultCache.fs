@@ -215,7 +215,8 @@ module internal DocumentHashing =
         struct (acc.State, acc.Size)
 
 /// <summary>
-/// Gives each schema instance a number, by which a <see cref="ValidationResultKey"/> identifies its schema.
+/// Gives each instance of a schema and of its introspection a number, by which a <see cref="ValidationResultKey"/>
+/// identifies what a document is validated against.
 /// </summary>
 /// <remarks>
 /// A cache holds a key until its entry expires or is evicted, and a schema takes far more memory than the documents and
@@ -225,23 +226,25 @@ module internal DocumentHashing =
 /// </remarks>
 module private SchemaNumbering =
 
-    let private numbers = ConditionalWeakTable<IntrospectionSchema, obj> ()
+    let private numbers = ConditionalWeakTable<obj, obj> ()
 
     let mutable private last = 0L
 
     let private createNumber =
-        ConditionalWeakTable<IntrospectionSchema, obj>.CreateValueCallback (fun _ -> box (Interlocked.Increment &last))
+        ConditionalWeakTable<obj, obj>.CreateValueCallback (fun _ -> box (Interlocked.Increment &last))
 
-    /// Returns the number of the schema instance, which it keeps for as long as the instance lives
-    let numberOf (schema : IntrospectionSchema) = unbox<int64> (numbers.GetValue (schema, createNumber))
+    /// Returns the number of the instance, which it keeps for as long as the instance lives
+    let numberOf (instance : obj) = unbox<int64> (numbers.GetValue (instance, createNumber))
 
 /// <summary>
 /// Identifies the result of validating a GraphQL document against a schema.
 /// </summary>
 /// <remarks>
 /// <para>
-/// Two keys are equal only when they are for the same schema instance and hold structurally equal documents, so a cache
-/// never serves the result of one document for another, nor the result for one schema for another.
+/// Two keys are equal only when they are for the same schema instance, with the same introspection, and hold structurally
+/// equal documents, so a cache never serves the result of one document for another, nor the result for one schema for
+/// another. The introspection changes when a schema does, and two schemas can share one while their types differ in what it
+/// does not tell, such as the literals that a scalar accepts.
 /// </para>
 /// <para>
 /// Hash codes only bucket the keys: to find a key, a cache compares it with every key of the same hash code. If clients
@@ -261,9 +264,13 @@ module private SchemaNumbering =
 /// </remarks>
 [<Sealed>]
 type ValidationResultKey =
-    /// The number of the schema the document is validated against, which identifies the schema instance: hashing or
+    /// The number of the introspection the document is validated against, which identifies its instance: hashing or
     /// comparing its structure would take time proportional to the size of the whole schema on every request, and holding
     /// the instance would keep a schema alive that the application has dropped.
+    val private introspectionNumber : int64
+
+    /// The number of the schema instance the document is validated against, or zero for a schema that is known by its
+    /// introspection only
     val private schemaNumber : int64
 
     /// The validated document, compared structurally.
@@ -276,40 +283,54 @@ type ValidationResultKey =
 
     val private hashCode : int
 
-    /// <summary>Creates the key of the result of validating the document against the schema.</summary>
-    /// <param name="schema">The schema the document is validated against.</param>
-    /// <param name="document">The validated document.</param>
-    new (schema : IntrospectionSchema, document : Document) =
+    private new (schemaNumber : int64, introspection : IntrospectionSchema, document : Document) =
         let struct (documentHash, documentSize) = DocumentHashing.hashAndMeasure document
-        let schemaNumber = SchemaNumbering.numberOf schema
-        let hash = DocumentHashing.mix documentHash (uint64 schemaNumber)
+        let introspectionNumber = SchemaNumbering.numberOf introspection
+        let hash = DocumentHashing.mix (DocumentHashing.mix documentHash (uint64 introspectionNumber)) (uint64 schemaNumber)
         {
+            introspectionNumber = introspectionNumber
             schemaNumber = schemaNumber
             Document = document
             DocumentSize = documentSize
             hashCode = int hash ^^^ int (hash >>> 32)
         }
 
-    /// <summary>Creates a key with the given hash code, so that tests can make the keys of different documents collide.</summary>
+    /// <summary>Creates the key of the result of validating the document against the schema.</summary>
     /// <param name="schema">The schema the document is validated against.</param>
+    /// <param name="document">The validated document.</param>
+    new (schema : Types.ISchema, document : Document) =
+        ValidationResultKey (SchemaNumbering.numberOf schema, schema.Introspected, document)
+
+    /// <summary>
+    /// Creates the key of the result of validating the document against a schema that is known by its introspection only,
+    /// such as the schema of a server on its client.
+    /// </summary>
+    /// <param name="schema">The introspection of the schema the document is validated against.</param>
+    /// <param name="document">The validated document.</param>
+    new (schema : IntrospectionSchema, document : Document) = ValidationResultKey (0L, schema, document)
+
+    /// <summary>Creates a key with the given hash code, so that tests can make the keys of different documents collide.</summary>
+    /// <param name="schema">The introspection of the schema the document is validated against.</param>
     /// <param name="document">The validated document.</param>
     /// <param name="hashCode">The hash code of the key.</param>
     internal new (schema : IntrospectionSchema, document : Document, hashCode : int) =
         let struct (_, documentSize) = DocumentHashing.hashAndMeasure document
         {
-            schemaNumber = SchemaNumbering.numberOf schema
+            introspectionNumber = SchemaNumbering.numberOf schema
+            schemaNumber = 0L
             Document = document
             DocumentSize = documentSize
             hashCode = hashCode
         }
 
-    /// <summary>Indicates whether both keys are for the same schema instance and hold structurally equal documents.</summary>
+    /// <summary>Indicates whether both keys are for the same schema instances and hold structurally equal documents.</summary>
     /// <param name="other">The key to compare with.</param>
     member key.Equals (other : ValidationResultKey | null) =
         match other with
         | null -> false
         | other ->
             key.hashCode = other.hashCode
+            && key.introspectionNumber = other.introspectionNumber
             && key.schemaNumber = other.schemaNumber
             // Requests with the same query text usually parse it again, which makes equal documents that are not the same instance
             && (obj.ReferenceEquals (key.Document, other.Document)
@@ -336,9 +357,21 @@ module private ValidationResultSize =
     [<Literal>]
     let private ErrorBytes = 360L
 
-    /// The memory of a segment of a path, whose name is shared with the document, in bytes
+    /// The memory of a segment of a path without the characters of its name, in bytes
     [<Literal>]
     let private PathSegmentBytes = 32L
+
+    /// Returns the estimated memory of the path, in bytes. It returns nothing if a segment is neither a name nor an index, as
+    /// the size of a value of another type is not known
+    let private measurePath (path : FieldPath) =
+        let rec sum total (segments : FieldPath) =
+            match segments with
+            | [] -> ValueSome total
+            // Validation shares its names with the document, but a producer of a caller can put any string here
+            | (:? string as name) :: others -> sum (total + PathSegmentBytes + 2L * int64 name.Length) others
+            | (:? int) :: others -> sum (total + PathSegmentBytes) others
+            | _ -> ValueNone
+        sum 0L path
 
     /// Indicates whether the extensions of an error hold nothing but its kind, which the memory of an error counts
     let private isKindOnly (extensions : IReadOnlyDictionary<string, obj> Skippable) =
@@ -350,15 +383,16 @@ module private ValidationResultSize =
             | _ -> false
 
     /// Returns the estimated memory of the errors of the result, in bytes. It returns nothing if an error holds more than
-    /// validation reports, which is a message, a path and the kind of the error: an exception, locations or other extensions
-    /// have no size that can be estimated, as they are of any type and number
+    /// validation reports, which is a message, a path of names and indexes and the kind of the error: an exception, locations,
+    /// other extensions or other values in a path have no size that can be estimated, as they are of any type and number
     let measure (result : ValidationResult<GQLProblemDetails>) =
         let rec sum total (errors : GQLProblemDetails list) =
             match errors with
             | [] -> ValueSome total
             | error :: others when error.Exception.IsNone && error.Locations.IsSkip && isKindOnly error.Extensions ->
-                let path = error.Path |> Skippable.defaultValue []
-                sum (total + ErrorBytes + 2L * int64 error.Message.Length + PathSegmentBytes * int64 path.Length) others
+                match error.Path |> Skippable.defaultValue [] |> measurePath with
+                | ValueSome pathBytes -> sum (total + ErrorBytes + 2L * int64 error.Message.Length + pathBytes) others
+                | ValueNone -> ValueNone
             | _ -> ValueNone
 
         match result with
