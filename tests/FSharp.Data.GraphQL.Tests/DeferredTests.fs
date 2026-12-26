@@ -1282,6 +1282,44 @@ let ``List Stream``() =
         |> ignore
 
 [<Fact>]
+let ``An object list streamed in more than one selection of the same field is streamed once`` () =
+    let expectedDirect =
+        NameValueLookup.ofList [
+            "testData", upcast NameValueLookup.ofList [
+                "b", upcast "Banana"
+                "innerList", upcast []
+            ]
+        ]
+    let expectedDeferred =
+        DeferredResult ([|
+                NameValueLookup.ofList [
+                    "a", upcast "Inner A"
+                ]
+            |],
+            [ "testData"; "innerList"; 0 ]
+        )
+    let query = parse """{
+        testData {
+            b
+            innerList @stream {
+                a
+            }
+        }
+        testData {
+            innerList @stream {
+                a
+            }
+        }
+    }"""
+    let result = executor.AsyncExecute(query, getMockInputContext) |> sync
+    ensureDeferred result <| fun data errors deferred ->
+        empty errors
+        data |> equals (upcast expectedDirect)
+        use sub = Observer.create deferred
+        sub.WaitCompleted()
+        (sub.Received |> withoutCompleted) |> single |> equals expectedDeferred
+
+[<Fact>]
 let ``Should buffer stream list correctly by timing information``() =
     let expectedDirect =
         NameValueLookup.ofList [
@@ -1926,6 +1964,16 @@ let ``The same fragment deferred twice at the same path is delivered once`` () =
             DeferredFragmentCompleted ([ "testData" ], 0)
         ]
 
+/// The results and completions of a deferred fragment among the events received, in the order they arrived
+let private deliveriesOf (fragmentId : int) (received : GQLDeferredResponseContent seq) =
+    received
+    |> Seq.filter (function
+        | DeferredFragmentResult (_, _, _, id)
+        | DeferredFragmentCompleted (_, id) -> id = fragmentId
+        | _ -> false
+    )
+    |> Seq.toArray
+
 [<Fact>]
 let ``Two labeled fragments deferred at the same path are delivered as separate payloads`` () =
     let query = parse """{
@@ -1955,24 +2003,71 @@ let ``Two labeled fragments deferred at the same path are delivered as separate 
         ]
         // The fragments are executed concurrently, so their payloads may arrive in either order,
         // but each fragment still delivers its result before its completion
-        let deliveriesOf fragmentId =
-            received
-            |> Seq.skip 2
-            |> Seq.filter (function
-                | DeferredFragmentResult (_, _, _, id)
-                | DeferredFragmentCompleted (_, id) -> id = fragmentId
-                | _ -> false)
-            |> Seq.toList
-        deliveriesOf 0
-        |> equals [
+        received
+        |> Seq.skip 2
+        |> deliveriesOf 0
+        |> equals [|
             DeferredFragmentResult (ValueSome (upcast NameValueLookup.ofList [ "a", upcast "Apple" ]), [], [ "testData" ], 0)
             DeferredFragmentCompleted ([ "testData" ], 0)
-        ]
-        deliveriesOf 1
-        |> equals [
+        |]
+        received
+        |> Seq.skip 2
+        |> deliveriesOf 1
+        |> equals [|
             DeferredFragmentResult (ValueSome (upcast NameValueLookup.ofList [ "b", upcast "Banana" ]), [], [ "testData" ], 1)
             DeferredFragmentCompleted ([ "testData" ], 1)
+        |]
+
+[<Fact>]
+let ``Labeled fragments deferred in separate selections of the same field are delivered as separate payloads`` () =
+    let expectedDirect =
+        NameValueLookup.ofList [
+            "testData", upcast NameValueLookup.ofList [
+                "id", upcast "1"
+            ]
         ]
+    let query = parse """{
+        testData {
+            id
+            ... @defer(label: "first") {
+                a
+            }
+        }
+        testData {
+            ... @defer(label: "second") {
+                b
+            }
+        }
+    }"""
+    let result = executor.AsyncExecute(query, getMockInputContext) |> sync
+    ensureDeferred result <| fun data errors deferred ->
+        empty errors
+        data |> equals (upcast expectedDirect)
+        use sub = Observer.create deferred
+        sub.WaitCompleted()
+        let received = sub.Received |> Seq.toArray
+        received |> Array.length |> equals 6
+        // Each selection numbers its fragments from zero, but the fragments of the field have ids of their own
+        received
+        |> Array.truncate 2
+        |> equals [|
+            DeferredFragmentPending ([ "testData" ], ValueSome "first", 0)
+            DeferredFragmentPending ([ "testData" ], ValueSome "second", 1)
+        |]
+        received
+        |> Seq.skip 2
+        |> deliveriesOf 0
+        |> equals [|
+            DeferredFragmentResult (ValueSome (upcast NameValueLookup.ofList [ "a", upcast "Apple" ]), [], [ "testData" ], 0)
+            DeferredFragmentCompleted ([ "testData" ], 0)
+        |]
+        received
+        |> Seq.skip 2
+        |> deliveriesOf 1
+        |> equals [|
+            DeferredFragmentResult (ValueSome (upcast NameValueLookup.ofList [ "b", upcast "Banana" ]), [], [ "testData" ], 1)
+            DeferredFragmentCompleted ([ "testData" ], 1)
+        |]
 
 [<Fact>]
 let ``A field selected both directly and in a deferred fragment is executed with the object`` () =
@@ -2004,6 +2099,39 @@ let ``A field selected both directly and in a deferred fragment is executed with
             DeferredFragmentResult (ValueSome (upcast NameValueLookup.ofList [ "b", upcast "Banana" ]), [], [ "testData" ], 0)
             DeferredFragmentCompleted ([ "testData" ], 0)
         ]
+
+[<Fact>]
+let ``A field selected directly in one selection of a field and in a deferred fragment of another is executed with the object`` () =
+    let expectedDirect =
+        NameValueLookup.ofList [
+            "testData", upcast NameValueLookup.ofList [
+                "a", upcast "Apple"
+            ]
+        ]
+    let query = parse """{
+        testData {
+            a
+        }
+        testData {
+            ... @defer {
+                a
+                b
+            }
+        }
+    }"""
+    let result = executor.AsyncExecute(query, getMockInputContext) |> sync
+    ensureDeferred result <| fun data errors deferred ->
+        empty errors
+        data |> equals (upcast expectedDirect)
+        use sub = Observer.create deferred
+        sub.WaitCompleted()
+        sub.Received
+        |> Seq.toArray
+        |> equals [|
+            // The fragment delivers only the field the object did not, though it is the fragment of another selection
+            DeferredFragmentResult (ValueSome (upcast NameValueLookup.ofList [ "b", upcast "Banana" ]), [], [ "testData" ], 0)
+            DeferredFragmentCompleted ([ "testData" ], 0)
+        |]
 
 [<Fact>]
 let ``A deferred fragment selecting under a field selected directly adds its selection to that field`` () =

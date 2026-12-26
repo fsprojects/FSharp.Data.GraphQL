@@ -1140,8 +1140,11 @@ let private executeSubscription
     (objDef : SubscriptionObjectDef)
     value
     = result {
-    // Subscription queries can only have one root field
-    let nameOrAlias, info = Array.head resultSet
+    // Subscription queries can only have one root field, which `@skip`/`@include` may exclude
+    let! nameOrAlias, info =
+        match resultSet with
+        | [||] -> Error [ GQLMessageException "A subscription operation must select exactly one root field, but `@skip` or `@include` excludes it." :> IGQLError ]
+        | _ -> Ok resultSet[0]
     let subDef = info.Definition :?> SubscriptionFieldDef
     let! args = getArgumentValues subDef.Args info.Ast.Arguments inputContext ctx.Variables
     let returnType = subDef.OutputTypeDef

@@ -356,6 +356,8 @@ module Ast =
         Schema : SchemaInfo
         /// Gets the document that is being validated.
         Document : Document
+        /// Gets the named fragments whose spreads are inlined, by name: all of them except the ones that form a cycle.
+        InlinableFragments : IReadOnlyDictionary<string, FragmentDefinition>
     } with
 
         /// Gets the information about all the operations in the original document, including related GraphQL schema type information for them.
@@ -389,7 +391,8 @@ module Ast =
 
     type SelectionInfoContext = {
         Schema : SchemaInfo
-        FragmentDefinitions : FragmentDefinition list
+        /// The fragments whose spreads are inlined, by name
+        Fragments : IReadOnlyDictionary<string, FragmentDefinition>
         ParentType : IntrospectionType
         FragmentType : FragmentTypeInfo voption
         Path : FieldPath
@@ -551,8 +554,9 @@ module Ast =
             | FragmentSpread fragSpread ->
                 voption {
                     let! fragDef =
-                        ctx.FragmentDefinitions
-                        |> List.tryFind (fun def -> def.Name.IsSome && def.Name.Value = fragSpread.Name)
+                        match ctx.Fragments.TryGetValue fragSpread.Name with
+                        | true, fragDef -> ValueSome fragDef
+                        | false, _ -> ValueNone
                     let! typeCondition = fragDef.TypeCondition
                     let! fragType = ctx.Schema.TryGetTypeByName typeCondition
                     let fragType = Spread (fragSpread.Name, fragSpread.Directives, fragType)
@@ -572,9 +576,112 @@ module Ast =
             | FragmentDefinition x when x.Name.IsSome -> ValueSome x
             | _ -> ValueNone)
 
+    /// The named fragments of the document by name. As in fragment spread resolution, the first definition of a name wins.
+    let private getFragmentsByName (fragmentDefinitions : FragmentDefinition list) =
+        // At most one entry per definition, so the dictionary never has to grow
+        let fragments = Dictionary<string, FragmentDefinition> (fragmentDefinitions.Length, StringComparer.Ordinal)
+        for fragment in fragmentDefinitions do
+            if not (fragments.ContainsKey fragment.Name.Value) then
+                fragments.Add (fragment.Name.Value, fragment)
+        fragments
+
+    /// The names of the fragments that the selection set spreads, including the spreads nested in its fields and inline fragments
+    let private getSpreadNames (root : Selection list) =
+        // Not sized, neither is the stack: how many spreads there are, and how deep they are, is known only once walked
+        let spreadNames = ResizeArray<string> ()
+        // A stack instead of recursion, so a deeply nested document cannot overflow the call stack here
+        let pending = Stack<Selection list> ()
+        pending.Push root
+        while pending.Count > 0 do
+            for selection in pending.Pop () do
+                match selection with
+                | Field field ->
+                    if not field.SelectionSet.IsEmpty then
+                        pending.Push field.SelectionSet
+                | InlineFragment fragment -> pending.Push fragment.SelectionSet
+                | FragmentSpread spread -> spreadNames.Add spread.Name
+        spreadNames
+
+    /// The names of the fragments that each of the fragments spreads
+    let private getFragmentSpreads (fragments : Dictionary<string, FragmentDefinition>) =
+        let spreads = Dictionary<string, ResizeArray<string>> (fragments.Count, StringComparer.Ordinal)
+        for KeyValue (name, fragment) in fragments do
+            spreads.Add (name, getSpreadNames fragment.SelectionSet)
+        spreads
+
+    /// <summary>
+    /// The names of the fragments that are part of a fragment spread cycle, including fragments that spread themselves.
+    /// </summary>
+    /// <remarks>
+    /// Iterative Tarjan's strongly connected components algorithm, linear in the number of fragment spreads.
+    /// </remarks>
+    let private findCyclicFragments (fragmentSpreads : Dictionary<string, ResizeArray<string>>) =
+        let indexes = Dictionary<string, int> (fragmentSpreads.Count, StringComparer.Ordinal)
+        let lowLinks = Dictionary<string, int> (fragmentSpreads.Count, StringComparer.Ordinal)
+        let onStack = HashSet.ordinalNames fragmentSpreads.Count
+        let componentStack = Stack<string> (fragmentSpreads.Count)
+        // Not sized: it stays empty unless the document has a cycle
+        let cyclic = HashSet<string> (StringComparer.Ordinal)
+        // Each entry is a fragment and the position of the next of its spreads to follow
+        let pending = Stack<struct (string * int)> (fragmentSpreads.Count)
+        let visit (name : string) =
+            let index = indexes.Count
+            indexes.Add (name, index)
+            lowLinks.Add (name, index)
+            componentStack.Push name
+            onStack.Add name |> ignore
+            pending.Push (struct (name, 0))
+        for root in fragmentSpreads.Keys do
+            if not (indexes.ContainsKey root) then
+                visit root
+                while pending.Count > 0 do
+                    let struct (name, position) = pending.Pop ()
+                    let spreads = fragmentSpreads[name]
+                    if position < spreads.Count then
+                        pending.Push (struct (name, position + 1))
+                        let target = spreads[position]
+                        if String.Equals (target, name, StringComparison.Ordinal) then
+                            // A fragment that spreads itself is a cycle without any other fragment
+                            cyclic.Add name |> ignore
+                        elif onStack.Contains target then
+                            lowLinks[name] <- min (lowLinks[name]) (indexes[target])
+                        elif fragmentSpreads.ContainsKey target && not (indexes.ContainsKey target) then
+                            visit target
+                    else
+                        if pending.Count > 0 then
+                            let struct (parent, _) = pending.Peek ()
+                            lowLinks[parent] <- min (lowLinks[parent]) (lowLinks[name])
+                        if lowLinks[name] = indexes[name] then
+                            // The fragment is the root of a strongly connected component, which is on top of the stack. The
+                            // component is a cycle when it has other fragments too
+                            let isCycle = not (String.Equals (componentStack.Peek (), name, StringComparison.Ordinal))
+                            let mutable isRoot = false
+                            while not isRoot do
+                                let componentName = componentStack.Pop ()
+                                onStack.Remove componentName |> ignore
+                                if isCycle then
+                                    cyclic.Add componentName |> ignore
+                                isRoot <- String.Equals (componentName, name, StringComparison.Ordinal)
+        cyclic
+
+    /// <summary>
+    /// The named fragments whose spreads are inlined while the document is validated, by name: all of them except the ones that
+    /// form a cycle.
+    /// </summary>
+    /// <remarks>
+    /// Following the spreads of a cycle inlines every simple path through it, which grows factorially with the size of the cycle.
+    /// The cycles themselves are reported by <see cref="validateFragmentsMustNotFormCycles"/>.
+    /// </remarks>
+    let private getInlinableFragments (fragmentDefinitions : FragmentDefinition list) =
+        let fragments = getFragmentsByName fragmentDefinitions
+        for name in fragments |> getFragmentSpreads |> findCyclicFragments do
+            fragments.Remove name |> ignore
+        fragments
+
     /// Prepare a ValidationContext for the given Document and SchemaInfo to make validation operations easier.
     let internal getValidationContext (schemaInfo : SchemaInfo) (ast : Document) =
         let fragmentDefinitions = getFragmentDefinitions ast
+        let inlinableFragments = getInlinableFragments fragmentDefinitions
         let fragmentInfos =
             fragmentDefinitions
             |> List.vchoose (fun def -> voption {
@@ -582,7 +689,7 @@ module Ast =
                 let! fragType = schemaInfo.TryGetTypeByName typeCondition
                 let fragCtx = {
                     Schema = schemaInfo
-                    FragmentDefinitions = fragmentDefinitions
+                    Fragments = inlinableFragments
                     ParentType = fragType
                     FragmentType = ValueSome (Spread (def.Name.Value, def.Directives, fragType))
                     Path = [ def.Name.Value ]
@@ -597,7 +704,7 @@ module Ast =
                 let path = def.Name |> ValueOption.map box |> ValueOption.toList
                 let opCtx = {
                     Schema = schemaInfo
-                    FragmentDefinitions = fragmentDefinitions
+                    Fragments = inlinableFragments
                     ParentType = parentType
                     FragmentType = ValueNone
                     Path = path
@@ -609,6 +716,7 @@ module Ast =
             Definitions = fragmentInfos @ operationInfos
             Schema = schemaInfo
             Document = ast
+            InlinableFragments = inlinableFragments
         }
 
     let internal validateOperationNameUniqueness (ctx : ValidationContext) =
@@ -634,35 +742,57 @@ module Ast =
                 "An anonymous operation must be the only operation in a document. This document has at least one anonymous operation and more than one operation."
 
     let internal validateSubscriptionSingleRootField (ctx : ValidationContext) =
-        let fragmentDefinitions = getFragmentDefinitions ctx.Document
-
-        /// The names of the fields that the selections ask for on the root type, looking into their fragments
-        let rec getFieldNames (selectionSet : Selection list) =
-            ([], selectionSet)
-            ||> List.fold (fun acc ->
-                function
-                | Field field -> field.AliasOrName :: acc
-                | InlineFragment frag -> List.append (getFieldNames frag.SelectionSet) acc
-                | FragmentSpread spread ->
-                    fragmentDefinitions
-                    |> List.vtryFind (fun x -> x.Name.IsSome && x.Name.Value = spread.Name)
-                    |> ValueOption.unwrap acc (fun frag -> getFieldNames frag.SelectionSet))
-
+        // Only a subscription needs them. Unlike the fragments that are inlined, they include those of a cycle, which the walk
+        // below follows once
+        let fragments = lazy (getFragmentDefinitions ctx.Document |> getFragmentsByName)
         ctx.Document.Definitions
         |> ValidationResult.collect (function
             | OperationDefinition def when def.OperationType = Subscription ->
-                let fieldNames = getFieldNames def.SelectionSet
-                if fieldNames.Length <= 1 then
-                    Success
+                // As in CollectFields, each fragment is collected once per operation,
+                // which also stops on fragment spread cycles, and fields are grouped by response name.
+                // The selections are walked depth first with a stack: following the spreads of a ring of fragments that each
+                // nest the spread of the next one deeply by recursion would nest a call for every selection of the ring
+                // Not sized, these collections and the stack: a valid subscription has one response name, and the numbers of
+                // the fragments and of the nested selections are known only by the walk
+                let visitedFragments = HashSet<string> (StringComparer.Ordinal)
+                let responseNames = HashSet<string> (StringComparer.Ordinal)
+                let namesInWalkOrder = ResizeArray<string> ()
+                // A subscription has no source for an introspection field, whatever it is called in the response
+                let mutable introspectionField = ValueNone
+                let pending = Stack<Selection list> ()
+                pending.Push def.SelectionSet
+                while pending.Count > 0 do
+                    match pending.Pop () with
+                    | [] -> ()
+                    | selection :: rest ->
+                        pending.Push rest
+                        match selection with
+                        | Field field ->
+                            if introspectionField.IsNone && field.Name.StartsWith ("__", StringComparison.Ordinal) then
+                                introspectionField <- ValueSome field.Name
+                            if responseNames.Add field.AliasOrName then
+                                namesInWalkOrder.Add field.AliasOrName
+                        | InlineFragment frag -> pending.Push frag.SelectionSet
+                        | FragmentSpread spread when visitedFragments.Add spread.Name ->
+                            match fragments.Value.TryGetValue spread.Name with
+                            | true, frag -> pending.Push frag.SelectionSet
+                            | false, _ -> ()
+                        | FragmentSpread _ -> ()
+                if namesInWalkOrder.Count <= 1 then
+                    match introspectionField with
+                    | ValueSome name ->
+                        AstError.AsResult $"A subscription operation cannot select the introspection field '%s{name}' at its root."
+                    | ValueNone -> Success
                 else
-                    let fieldNamesAsString = String.Join (", ", fieldNames)
+                    // The message lists the names last found first
+                    let fieldNames = String.Join (", ", Seq.rev namesInWalkOrder)
                     match def.Name with
                     | ValueSome operationName ->
                         AstError.AsResult
-                            $"Subscription operations should have only one root field. Operation '%s{operationName}' has %i{fieldNames.Length} fields (%s{fieldNamesAsString})."
+                            $"Subscription operations should have only one root field. Operation '%s{operationName}' has %i{namesInWalkOrder.Count} fields (%s{fieldNames})."
                     | ValueNone ->
                         AstError.AsResult
-                            $"Subscription operations should have only one root field. Operation has %i{fieldNames.Length} fields (%s{fieldNamesAsString})."
+                            $"Subscription operations should have only one root field. Operation has %i{namesInWalkOrder.Count} fields (%s{fieldNames})."
             | _ -> Success)
 
     let internal validateSelectionFieldTypes (ctx : ValidationContext) =
@@ -731,31 +861,54 @@ module Ast =
             if selectionSet.Length < 2 then
                 Success
             else
-                List.pairwise selectionSet
-                |> ValidationResult.collect (fun (fieldA, fieldB) ->
-                    let hasSameShape = sameResponseShape (fieldA, fieldB)
-                    if
-                        fieldA.FragmentOrParentType = fieldB.FragmentOrParentType
-                        || fieldA.FragmentOrParentType.Kind <> TypeKind.OBJECT
-                        || fieldB.FragmentOrParentType.Kind <> TypeKind.OBJECT
-                    then
-                        if fieldA.Field.Name <> fieldB.Field.Name then
-                            hasSameShape
-                            @@ AstError.AsResult (
-                                $"Field name or alias '%s{aliasOrName}' is referring to fields '%s{fieldA.Field.Name}' and '%s{fieldB.Field.Name}', but they are different fields in the scope of the parent type.",
-                                fieldA.Path
-                            )
-                        else if fieldA.Field.Arguments <> fieldB.Field.Arguments then
-                            hasSameShape
-                            @@ AstError.AsResult (
-                                $"Field name or alias '%s{aliasOrName}' refers to field '%s{fieldA.Field.Name}' two times, but each reference has different argument sets.",
-                                fieldA.Path
-                            )
+                // Neighbours are compared, so with more than two fields the first and the last never meet, and neither do the
+                // fields selected under them. Fields that can be of one object are merged by planning, so the selections of
+                // all of them are checked together instead of pair by pair
+                let checksSelectionsTogether =
+                    selectionSet.Length > 2
+                    && (selectionSet
+                        |> Seq.map _.FragmentOrParentType
+                        |> Seq.filter (fun parentType -> parentType.Kind = TypeKind.OBJECT)
+                        |> Seq.distinct
+                        |> Seq.truncate 2
+                        |> Seq.length) < 2
+                let pairsCanMerge =
+                    List.pairwise selectionSet
+                    |> ValidationResult.collect (fun (fieldA, fieldB) ->
+                        let hasSameShape = sameResponseShape (fieldA, fieldB)
+                        if
+                            fieldA.FragmentOrParentType = fieldB.FragmentOrParentType
+                            || fieldA.FragmentOrParentType.Kind <> TypeKind.OBJECT
+                            || fieldB.FragmentOrParentType.Kind <> TypeKind.OBJECT
+                        then
+                            if fieldA.Field.Name <> fieldB.Field.Name then
+                                hasSameShape
+                                @@ AstError.AsResult (
+                                    $"Field name or alias '%s{aliasOrName}' is referring to fields '%s{fieldA.Field.Name}' and '%s{fieldB.Field.Name}', but they are different fields in the scope of the parent type.",
+                                    fieldA.Path
+                                )
+                            else if fieldA.Field.Arguments <> fieldB.Field.Arguments then
+                                hasSameShape
+                                @@ AstError.AsResult (
+                                    $"Field name or alias '%s{aliasOrName}' refers to field '%s{fieldA.Field.Name}' two times, but each reference has different argument sets.",
+                                    fieldA.Path
+                                )
+                            else if checksSelectionsTogether then
+                                hasSameShape
+                            else
+                                // The operator @ rather than a list initializer with yield!: both copy only the first list
+                                // and share the second one, but @ does not copy the first one either when the second is
+                                // empty, and it is cheaper for the empty selection sets of the fields that have none
+                                let mergedSet = fieldA.SelectionSet @ fieldB.SelectionSet
+                                hasSameShape @@ (fieldsInSetCanMerge mergedSet)
                         else
-                            let mergedSet = fieldA.SelectionSet @ fieldB.SelectionSet
-                            hasSameShape @@ (fieldsInSetCanMerge mergedSet)
-                    else
-                        hasSameShape))
+                            hasSameShape
+                    )
+                if checksSelectionsTogether then
+                    pairsCanMerge @@ (selectionSet |> List.collect _.SelectionSet |> fieldsInSetCanMerge)
+                else
+                    pairsCanMerge
+        )
 
     let internal validateFieldSelectionMerging (ctx : ValidationContext) =
         ctx.Definitions
@@ -784,7 +937,9 @@ module Ast =
             | _ -> Success
 
         match selection.FieldType with
-        | ValueSome fieldType -> validateByKind fieldType selection.SelectionSet.Length
+        // The selection set as it is written: the inlined one is empty for a spread of a fragment that does not exist or
+        // forms a cycle, which other rules report
+        | ValueSome fieldType -> validateByKind fieldType selection.Field.SelectionSet.Length
         | ValueNone -> Success
 
     let internal validateLeafFieldSelections (ctx : ValidationContext) = onAllSelections ctx checkLeafFieldSelection
@@ -831,25 +986,9 @@ module Ast =
         (check : FieldPath -> (unit -> string) -> Directive list -> ValidationResult<GQLProblemDetails>)
         (definition : Definition)
         =
-        /// Checks the directives of the inline fragments and spreads at every depth of the selections. Those of the fields are
-        /// not checked here
-        let rec onSelections (path : FieldPath) (selectionSet : Selection list) =
-            selectionSet
-            |> ValidationResult.collect (function
-                | Field field -> onSelections (box field.AliasOrName :: path) field.SelectionSet
-                | InlineFragment fragment ->
-                    check path (fun () -> "on an inline fragment") fragment.Directives
-                    @@ onSelections path fragment.SelectionSet
-                | FragmentSpread spread ->
-                    let spreadValid = check path (fun () -> $"on fragment spread '%s{spread.Name}'") spread.Directives
-                    match followSpread spread.Name with
-                    | ValueSome fragment -> spreadValid @@ onFragment path fragment
-                    | ValueNone -> spreadValid
-            )
-
-        /// Checks the directives of the fragment itself and those below it. The errors have the path of the place that reached
-        /// the fragment: of the spread that was followed, or of the definition
-        and onFragment (path : FieldPath) (fragment : FragmentDefinition) =
+        /// Checks the directives of the fragment itself. The errors have the path of the place that reached the fragment: of the
+        /// spread that was followed, or of the definition
+        let onFragment (path : FieldPath) (fragment : FragmentDefinition) =
             /// How an error names the fragment that the directive is on
             let describeTarget () =
                 match fragment.Name with
@@ -857,14 +996,45 @@ module Ast =
                 | ValueNone -> "on a fragment"
 
             check path describeTarget fragment.Directives
-            @@ onSelections path fragment.SelectionSet
+
+        /// Checks the directives of the inline fragments and spreads at every depth of the selections, and of the fragments
+        /// that are followed. Those of the fields are not checked here
+        let onSelections (path : FieldPath) (selectionSet : Selection list) =
+            // Walked depth first with a stack: following the spreads of a chain of fragments that each nest the spread of the
+            // next one deeply by recursion would nest a call for every selection of the chain. Not sized: how deep the
+            // selections go is known only by the walk
+            let pending = Stack<struct (FieldPath * Selection list)> ()
+            let mutable result = Success
+            pending.Push (struct (path, selectionSet))
+            while pending.Count > 0 do
+                match pending.Pop () with
+                | _, [] -> ()
+                | selectionPath, selection :: rest ->
+                    pending.Push (struct (selectionPath, rest))
+                    match selection with
+                    | Field field -> pending.Push (struct (box field.AliasOrName :: selectionPath, field.SelectionSet))
+                    | InlineFragment fragment ->
+                        result <- result @@ check selectionPath (fun () -> "on an inline fragment") fragment.Directives
+                        pending.Push (struct (selectionPath, fragment.SelectionSet))
+                    | FragmentSpread spread ->
+                        result <-
+                            result
+                            @@ check selectionPath (fun () -> $"on fragment spread '%s{spread.Name}'") spread.Directives
+                        match followSpread spread.Name with
+                        | ValueSome fragment ->
+                            result <- result @@ onFragment selectionPath fragment
+                            pending.Push (struct (selectionPath, fragment.SelectionSet))
+                        | ValueNone -> ()
+            result
 
         match definition with
         | OperationDefinition operation ->
             let path = operationPath operation
             check path (fun () -> $"on %s{describeOperation operation}") operation.Directives
             @@ onSelections path operation.SelectionSet
-        | FragmentDefinition fragment -> onFragment (fragment.Name |> ValueOption.map box |> ValueOption.toList) fragment
+        | FragmentDefinition fragment ->
+            let path = fragment.Name |> ValueOption.map box |> ValueOption.toList
+            onFragment path fragment @@ onSelections path fragment.SelectionSet
 
     /// Checks the directives that are not on fields, in every definition of the document. Each of them is checked once
     let private onAllDirectivesOutsideFields
@@ -1164,47 +1334,19 @@ module Ast =
                 odef.SelectionSet
                 |> ValidationResult.collect (fragmentSpreadTargetDefinedInSelection fragmentDefinitionNames path))
 
-    let rec private checkFragmentMustNotHaveCycles
-        (fragmentDefinitions : FragmentDefinition list)
-        (visited : string list)
-        (fragName : string)
-        (fragSelectionSet : Selection list)
-        =
-        let visitCount =
-            visited
-            |> Seq.filter (fun x -> x = fragName)
-            |> Seq.length
-        if visitCount > 1 then
-            AstError.AsResult $"Fragment '%s{fragName}' is making a cyclic reference."
-        else
-            fragSelectionSet
-            |> ValidationResult.collect (checkFragmentsMustNotHaveCyclesInSelection fragmentDefinitions (fragName :: visited))
-
-    and private checkFragmentsMustNotHaveCyclesInSelection (fragmentDefinitions : FragmentDefinition list) (visited : string list) =
-        function
-        | Field field ->
-            field.SelectionSet
-            |> ValidationResult.collect (checkFragmentsMustNotHaveCyclesInSelection fragmentDefinitions visited)
-        | InlineFragment inlineFrag ->
-            inlineFrag.SelectionSet
-            |> ValidationResult.collect (checkFragmentsMustNotHaveCyclesInSelection fragmentDefinitions visited)
-        | FragmentSpread spread ->
-            match
-                fragmentDefinitions
-                |> List.vtryFind (fun f -> f.Name.IsSome && f.Name.Value = spread.Name)
-            with
-            | ValueSome frag -> checkFragmentMustNotHaveCycles fragmentDefinitions visited spread.Name frag.SelectionSet
-            | ValueNone -> Success
-
+    /// Reports, in definition order, every fragment that is part of a fragment spread cycle, including fragments that spread themselves.
     let internal validateFragmentsMustNotFormCycles (ctx : ValidationContext) =
-        let fragmentDefinitions =
-            ctx.FragmentDefinitions
-            |> List.map (fun frag -> frag.Definition)
-        let fragNamesAndSelections =
-            fragmentDefinitions
-            |> List.vchoose (fun frag -> frag.Name |> ValueOption.map (fun n -> n, frag.SelectionSet))
-        fragNamesAndSelections
-        |> ValidationResult.collect (fun (name, selectionSet) -> checkFragmentMustNotHaveCycles fragmentDefinitions [] name selectionSet)
+        // Not sized: only the fragments of cycles are added, so it stays empty for a valid document
+        let reported = HashSet<string> (StringComparer.Ordinal)
+        getFragmentDefinitions ctx.Document
+        |> ValidationResult.collect (fun fragment ->
+            let name = fragment.Name.Value
+            // All the fragments are inlined, except those that are part of a cycle
+            if not (ctx.InlinableFragments.ContainsKey name) && reported.Add name then
+                AstError.AsResult $"Fragment '%s{name}' is making a cyclic reference."
+            else
+                Success
+        )
 
     let private checkFragmentSpreadIsPossibleInSelection (selection : SelectionInfo) =
         let parentType = selection.ParentType
@@ -1730,61 +1872,77 @@ module Ast =
             )
         )
 
+    /// What is left to look into of the walk of an operation for the variables that it has to define
+    [<Struct>]
+    type private PendingVariableCheck =
+        | PendingSelections of selections : Selection list * selectionsPath : FieldPath
+        | PendingDirectives of directives : Directive list * owner : DirectiveOwner * directivesPath : FieldPath
+
     /// <summary>
-    /// Looks for the variables that the selection and the fragments that it spreads refer to, and gives an error for each one that
-    /// the operation does not define.
+    /// The checks of the variables that the selections and the fragments that they spread refer to, in the order of the document:
+    /// each gives an error for each variable that it looks at and the operation does not define.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// A variable that a fragment refers to has to be defined by every operation that spreads the fragment, so the fragments are
-    /// looked into where they are spread, with the path of the spread. <paramref name="spreadFragments"/> holds the names of those
-    /// that the operation has looked into already: a fragment is looked into once for the operation, whatever the number of spreads
-    /// that name it, and the fragments that spread one another in a cycle end there.
+    /// looked into where they are spread, with the path of the spread. A fragment is looked into once for the operation, whatever
+    /// the number of spreads that name it, and the fragments that spread one another in a cycle end there.
+    /// </para>
+    /// <para>
+    /// What is left to look into is kept in a stack of its own, not in the call stack, which a long chain or ring of fragments
+    /// would overflow.
+    /// </para>
     /// </remarks>
-    let rec private checkVariablesDefinedInSelection
+    let private getVariableDefinitionChecks
         (fragments : IReadOnlyDictionary<string, FragmentDefinition>)
-        (spreadFragments : HashSet<string>)
         (variableDefinitions : Set<string>)
         (path : FieldPath)
-        =
-        function
-        | Field field ->
-            let path = box field.AliasOrName :: path
-            let variablesValid =
-                field.Arguments
-                |> ValidationResult.collect (fun arg ->
-                    arg.Value
-                    |> checkVariablesDefinedInValue variableDefinitions (fun varName ->
-                        AstError.AsResult (
-                            $"A variable '$%s{varName}' is referenced in argument '%s{arg.Name}' of field with alias or name '%s{field.AliasOrName}', but that variable is not defined in the operation.",
-                            path
-                        )
+        (selections : Selection list)
+        : (unit -> ValidationResult<GQLProblemDetails>) seq =
+        let checkDirectives (path : FieldPath) (owner : DirectiveOwner) (directives : Directive list) () =
+            directives
+            |> ValidationResult.collect (checkVariablesDefinedInDirective variableDefinitions path owner)
+        let checkArguments (path : FieldPath) (field : Field) () =
+            field.Arguments
+            |> ValidationResult.collect (fun arg ->
+                arg.Value
+                |> checkVariablesDefinedInValue variableDefinitions (fun varName ->
+                    AstError.AsResult (
+                        $"A variable '$%s{varName}' is referenced in argument '%s{arg.Name}' of field with alias or name '%s{field.AliasOrName}', but that variable is not defined in the operation.",
+                        path
                     )
                 )
-            variablesValid
-            @@ (field.SelectionSet
-                |> ValidationResult.collect (checkVariablesDefinedInSelection fragments spreadFragments variableDefinitions path))
-            @@ (field.Directives
-                |> ValidationResult.collect (checkVariablesDefinedInDirective variableDefinitions path (OfField field.AliasOrName)))
-        | InlineFragment frag ->
-            let variablesValid =
-                frag.SelectionSet
-                |> ValidationResult.collect (checkVariablesDefinedInSelection fragments spreadFragments variableDefinitions path)
-            variablesValid
-            @@ (frag.Directives
-                |> ValidationResult.collect (checkVariablesDefinedInDirective variableDefinitions path OfInlineFragment))
-        | FragmentSpread spread ->
-            let spreadValid =
-                spread.Directives
-                |> ValidationResult.collect (checkVariablesDefinedInDirective variableDefinitions path (OfFragmentSpread spread.Name))
-            match fragments.TryGetValue spread.Name with
-            | true, fragment when spreadFragments.Add spread.Name ->
-                spreadValid
-                @@ (fragment.SelectionSet
-                    |> ValidationResult.collect (checkVariablesDefinedInSelection fragments spreadFragments variableDefinitions path))
-                @@ (fragment.Directives
-                    |> ValidationResult.collect (checkVariablesDefinedInDirective variableDefinitions path (OfFragmentDefinition spread.Name)))
-            // A fragment that the document does not define is reported by the rule of the spreads
-            | _ -> spreadValid
+            )
+        seq {
+            let spreadFragments = HashSet<string> (StringComparer.Ordinal)
+            // Not sized: how deep the selections and the spreads of an operation go is known only by the walk
+            let pending = Stack<PendingVariableCheck> ()
+            pending.Push (PendingSelections (selections, path))
+            while pending.Count > 0 do
+                // What is pushed last is looked into first, so what follows is pushed below what comes before it
+                match pending.Pop () with
+                | PendingSelections ([], _) -> ()
+                | PendingSelections (selection :: following, path) ->
+                    pending.Push (PendingSelections (following, path))
+                    match selection with
+                    | Field field ->
+                        let path = box field.AliasOrName :: path
+                        pending.Push (PendingDirectives (field.Directives, OfField field.AliasOrName, path))
+                        pending.Push (PendingSelections (field.SelectionSet, path))
+                        yield checkArguments path field
+                    | InlineFragment frag ->
+                        pending.Push (PendingDirectives (frag.Directives, OfInlineFragment, path))
+                        pending.Push (PendingSelections (frag.SelectionSet, path))
+                    | FragmentSpread spread ->
+                        yield checkDirectives path (OfFragmentSpread spread.Name) spread.Directives
+                        match fragments.TryGetValue spread.Name with
+                        | true, fragment when spreadFragments.Add spread.Name ->
+                            pending.Push (PendingDirectives (fragment.Directives, OfFragmentDefinition spread.Name, path))
+                            pending.Push (PendingSelections (fragment.SelectionSet, path))
+                        // A fragment that the document does not define is reported by the rule of the spreads
+                        | _ -> ()
+                | PendingDirectives (directives, owner, path) -> yield checkDirectives path owner directives
+        }
 
     let internal validateVariablesUsesDefined (ctx : ValidationContext) =
         let fragmentDefinitions = getFragmentDefinitions ctx.Document
@@ -1802,9 +1960,9 @@ module Ast =
                     def.VariableDefinitions
                     |> Seq.map _.VariableName
                     |> Set.ofSeq
-                let spreadFragments = HashSet<string> (StringComparer.Ordinal)
                 def.SelectionSet
-                |> ValidationResult.collect (checkVariablesDefinedInSelection fragments spreadFragments varNames path)
+                |> getVariableDefinitionChecks fragments varNames path
+                |> ValidationResult.collect (fun check -> check ())
             | _ -> Success)
 
     let private argumentsContains (name : string) (args : Argument list) =
@@ -1822,30 +1980,32 @@ module Ast =
     let rec private variableIsUsedInFragmentSpread
         (name : string)
         (fragmentDefinitions : FragmentDefinition list)
-        (visitedFragments : string list)
+        (visitedFragments : HashSet<string>)
         (spread : FragmentSpread)
         =
-        if List.contains spread.Name visitedFragments then
-            false
-        else
-            let usedInSpread =
-                match
+        (spread.Directives
+         |> List.exists (fun directive -> argumentsContains name directive.Arguments))
+        // As in CollectFields, a fragment is walked once: if the walk did not find the variable in it, another one does not
+        // either, and walking it on every path takes a time that grows factorially with fragments that spread each other
+        || (visitedFragments.Add spread.Name
+            && (match
                     fragmentDefinitions
                     |> List.vtryFind (fun x -> x.Name.IsSome && x.Name.Value = spread.Name)
                 with
                 | ValueSome frag ->
                     let usedInSelection =
                         frag.SelectionSet
-                        |> List.exists (variableIsUsedInSelection name fragmentDefinitions (spread.Name :: visitedFragments))
+                        |> List.exists (variableIsUsedInSelection name fragmentDefinitions visitedFragments)
                     usedInSelection
                     || (frag.Directives
                         |> List.exists (fun directive -> argumentsContains name directive.Arguments))
-                | ValueNone -> false
-            usedInSpread
-            || (spread.Directives
-                |> List.exists (fun directive -> argumentsContains name directive.Arguments))
+                | ValueNone -> false))
 
-    and private variableIsUsedInSelection (name : string) (fragmentDefinitions : FragmentDefinition list) (visitedFragments : string list) =
+    and private variableIsUsedInSelection
+        (name : string)
+        (fragmentDefinitions : FragmentDefinition list)
+        (visitedFragments : HashSet<string>)
+        =
         function
         | Field field ->
             if argumentsContains name field.Arguments then
@@ -1873,9 +2033,15 @@ module Ast =
             | OperationDefinition def ->
                 def.VariableDefinitions
                 |> ValidationResult.collect (fun varDef ->
+                    // The set of the visited fragments is not sized: a walk usually finds the variable before it enters many
                     let isUsed =
                         def.SelectionSet
-                        |> List.exists (variableIsUsedInSelection varDef.VariableName fragmentDefinitions [])
+                        |> List.exists (
+                            variableIsUsedInSelection
+                                varDef.VariableName
+                                fragmentDefinitions
+                                (HashSet<string> (StringComparer.Ordinal))
+                        )
                     match def.Name, isUsed with
                     | _, true -> Success
                     | ValueSome operationName, _ ->
@@ -2041,13 +2207,7 @@ module Ast =
             | ValueNone -> directivesValid
 
     let internal validateVariableUsagesAllowed (ctx : ValidationContext) =
-        let fragmentDefinitions = getFragmentDefinitions ctx.Document
-        // At most one entry per definition, so the dictionary never has to grow. The first definition of a name is the one that a
-        // spread gets, as everywhere that a fragment is looked up
-        let fragments = Dictionary<string, FragmentDefinition> (fragmentDefinitions.Length, StringComparer.Ordinal)
-        for fragment in fragmentDefinitions do
-            if not (fragments.ContainsKey fragment.Name.Value) then
-                fragments.Add (fragment.Name.Value, fragment)
+        let fragments = getFragmentDefinitions ctx.Document |> getFragmentsByName
         ctx.OperationDefinitions
         |> ValidationResult.collect (fun def ->
             let varNamesAndTypeRefs =
@@ -2095,49 +2255,44 @@ module Ast =
         |> List.exists (fun argument -> argument.Name = "if" && argument.Value = BooleanValue false)
 
     /// <summary>
-    /// The <c>@defer</c> and <c>@stream</c> directives used in the selection set, each with the (reversed) path of the
-    /// selection carrying it; fragment spreads are followed only when asked to, so a fragment definition validated on
-    /// its own is not counted twice.
+    /// Adds the <c>@defer</c> and <c>@stream</c> directives used in the selection set to the usages, each with the (reversed)
+    /// path of the selection carrying it; fragment spreads are followed only when asked to, so a fragment definition
+    /// validated on its own is not counted twice.
     /// </summary>
-    let rec private incrementalDirectiveUsages
-        (fragmentDefinitions : FragmentDefinition list)
+    let rec private addIncrementalDirectiveUsages
+        (usages : ResizeArray<struct (FieldPath * Directive)>)
+        (fragments : IReadOnlyDictionary<string, FragmentDefinition>)
         (followSpreads : bool)
         (visitedFragments : string list)
         (path : FieldPath)
         (selectionSet : Selection list)
-        : (FieldPath * Directive) list =
-        /// The @defer and @stream among the directives, each with the path of the place that has them
-        let usagesOf (directives : Directive list) (path : FieldPath) =
-            directives
-            |> List.filter isIncrementalDirective
-            |> List.map (fun directive -> path, directive)
-
-        selectionSet
-        |> List.collect (function
-            | Field field ->
-                let fieldPath = box field.AliasOrName :: path
-                usagesOf field.Directives fieldPath
-                @ incrementalDirectiveUsages fragmentDefinitions followSpreads visitedFragments fieldPath field.SelectionSet
+        : unit =
+        for selection in selectionSet do
+            // The path is needed for the directives of a field and for the selections under it only, and most fields have neither
+            let selectionPath =
+                match selection with
+                | Field field when not (field.Directives.IsEmpty && field.SelectionSet.IsEmpty) -> box field.AliasOrName :: path
+                | _ -> path
+            for directive in selection.Directives do
+                if isIncrementalDirective directive then
+                    usages.Add (struct (selectionPath, directive))
+            match selection with
+            | Field field -> addIncrementalDirectiveUsages usages fragments followSpreads visitedFragments selectionPath field.SelectionSet
             | InlineFragment fragment ->
-                usagesOf fragment.Directives path
-                @ incrementalDirectiveUsages fragmentDefinitions followSpreads visitedFragments path fragment.SelectionSet
-            | FragmentSpread spread ->
-                let own = usagesOf spread.Directives path
-                if followSpreads && not (visitedFragments |> List.contains spread.Name) then
-                    match fragmentDefinitions |> List.tryFind (fun fragment -> fragment.Name = ValueSome spread.Name) with
-                    | Some fragment ->
-                        own
-                        @ incrementalDirectiveUsages fragmentDefinitions followSpreads (spread.Name :: visitedFragments) path fragment.SelectionSet
-                    | None -> own
-                else
-                    own)
+                addIncrementalDirectiveUsages usages fragments followSpreads visitedFragments path fragment.SelectionSet
+            | FragmentSpread spread when followSpreads && not (visitedFragments |> List.contains spread.Name) ->
+                match fragments.TryGetValue spread.Name with
+                | true, fragment ->
+                    addIncrementalDirectiveUsages usages fragments followSpreads (spread.Name :: visitedFragments) path fragment.SelectionSet
+                | false, _ -> ()
+            | FragmentSpread _ -> ()
 
     /// <summary>
     /// The <c>@defer</c> and <c>@stream</c> directives applied to the root fields of the selection set, through the
     /// fragments spread at its root, and to the fragments at its root themselves, which have an empty path.
     /// </summary>
     let rec private rootIncrementalDirectiveUsages
-        (fragmentDefinitions : FragmentDefinition list)
+        (fragments : IReadOnlyDictionary<string, FragmentDefinition>)
         (visitedFragments : string list)
         (selectionSet : Selection list)
         : seq<struct (FieldPath * Directive)> =
@@ -2153,16 +2308,16 @@ module Ast =
             | InlineFragment fragment ->
                 seq {
                     yield! usagesOf fragment.Directives []
-                    yield! rootIncrementalDirectiveUsages fragmentDefinitions visitedFragments fragment.SelectionSet
+                    yield! rootIncrementalDirectiveUsages fragments visitedFragments fragment.SelectionSet
                 }
             | FragmentSpread spread when not (visitedFragments |> List.contains spread.Name) ->
-                match fragmentDefinitions |> List.tryFind (fun fragment -> fragment.Name = ValueSome spread.Name) with
-                | Some fragment ->
+                match fragments.TryGetValue spread.Name with
+                | true, fragment ->
                     seq {
                         yield! usagesOf spread.Directives []
-                        yield! rootIncrementalDirectiveUsages fragmentDefinitions (spread.Name :: visitedFragments) fragment.SelectionSet
+                        yield! rootIncrementalDirectiveUsages fragments (spread.Name :: visitedFragments) fragment.SelectionSet
                     }
-                | None -> usagesOf spread.Directives []
+                | false, _ -> usagesOf spread.Directives []
             | FragmentSpread spread -> usagesOf spread.Directives [])
 
     /// <summary>
@@ -2194,17 +2349,19 @@ module Ast =
     /// (<see href="https://github.com/graphql/graphql-spec/pull/1110">Defer And Stream Directives Are Used On Valid Operations</see>).
     /// </summary>
     let internal validateDeferStreamDirectivesOnValidOperations (ctx : ValidationContext) =
-        let fragmentDefinitions = getFragmentDefinitions ctx.Document
         ctx.Document.Definitions
         |> ValidationResult.collect (function
             | OperationDefinition def when def.OperationType = Subscription ->
-                incrementalDirectiveUsages fragmentDefinitions true [] [] def.SelectionSet
-                |> List.filter (fun (_, directive) -> not (isDisabledIncrementalDirective directive))
-                |> ValidationResult.collect (fun (path, directive) ->
+                let usages = ResizeArray<struct (FieldPath * Directive)> ()
+                addIncrementalDirectiveUsages usages ctx.InlinableFragments true [] [] def.SelectionSet
+                usages
+                |> Seq.filter (fun struct (_, directive) -> not (isDisabledIncrementalDirective directive))
+                |> ValidationResult.collect (fun struct (path, directive) ->
                     AstError.AsResult (
                         $"Directive '%s{directive.Name}' is not allowed in a subscription operation. Disable it with `if: false` instead.",
                         path
-                    ))
+                    )
+                )
             | _ -> Success)
 
     /// <summary>
@@ -2214,7 +2371,6 @@ module Ast =
     /// (<see href="https://github.com/graphql/graphql-spec/pull/1110">Defer And Stream Directives Are Used On Valid Root Field</see>).
     /// </summary>
     let internal validateDeferStreamDirectivesOnRootFields (ctx : ValidationContext) =
-        let fragmentDefinitions = getFragmentDefinitions ctx.Document
         let mutationTypeName =
             ctx.Schema.MutationType
             |> ValueOption.map _.Name
@@ -2222,7 +2378,7 @@ module Ast =
         ctx.Document.Definitions
         |> ValidationResult.collect (function
             | OperationDefinition def when def.OperationType = Mutation ->
-                rootIncrementalDirectiveUsages fragmentDefinitions [] def.SelectionSet
+                rootIncrementalDirectiveUsages ctx.InlinableFragments [] def.SelectionSet
                 |> Seq.filter (fun struct (_, directive) -> not (isDisabledIncrementalDirective directive))
                 |> ValidationResult.collect (fun struct (path, directive) ->
                     match path with
@@ -2245,8 +2401,6 @@ module Ast =
     /// (<see href="https://github.com/graphql/graphql-spec/pull/1110">Defer And Stream Directive Labels Are Unique</see>).
     /// </summary>
     let internal validateDeferStreamDirectiveLabels (ctx : ValidationContext) =
-        let fragmentDefinitions = getFragmentDefinitions ctx.Document
-
         /// The value of the label argument of the directive, when it has one
         let labelOf (directive : Directive) =
             directive.Arguments
@@ -2255,28 +2409,34 @@ module Ast =
 
         // A variable label is rejected wherever it is written, a fragment definition included
         let literalErrors =
-            ctx.Document.Definitions
-            |> List.collect (fun def -> incrementalDirectiveUsages [] false [] [] def.SelectionSet)
-            |> ValidationResult.collect (fun (path, directive) ->
+            let usages = ResizeArray<struct (FieldPath * Directive)> ()
+            for def in ctx.Document.Definitions do
+                addIncrementalDirectiveUsages usages ctx.InlinableFragments false [] [] def.SelectionSet
+            usages
+            |> ValidationResult.collect (fun struct (path, directive) ->
                 match labelOf directive with
                 | ValueSome (VariableName _) ->
                     AstError.AsResult ($"Argument 'label' of directive '%s{directive.Name}' must be a string literal, not a variable.", path)
-                | _ -> Success)
+                | _ -> Success
+            )
         // Labels are unique per operation, over the fragments the operation reaches: two operations may reuse a label
         let uniquenessErrors =
             ctx.Document.Definitions
             |> ValidationResult.collect (function
                 | OperationDefinition def ->
                     let seenLabels = HashSet<string> ()
-                    incrementalDirectiveUsages fragmentDefinitions true [] [] def.SelectionSet
-                    |> ValidationResult.collect (fun (path, directive) ->
+                    let usages = ResizeArray<struct (FieldPath * Directive)> ()
+                    addIncrementalDirectiveUsages usages ctx.InlinableFragments true [] [] def.SelectionSet
+                    usages
+                    |> ValidationResult.collect (fun struct (path, directive) ->
                         match labelOf directive with
                         | ValueSome (StringValue label) when not (seenLabels.Add label) ->
                             AstError.AsResult (
                                 $"Label '%s{label}' of directive '%s{directive.Name}' is used more than once. Defer and stream labels must be unique in an operation.",
                                 path
                             )
-                        | _ -> Success)
+                        | _ -> Success
+                    )
                 | _ -> Success)
         literalErrors @@ uniquenessErrors
 

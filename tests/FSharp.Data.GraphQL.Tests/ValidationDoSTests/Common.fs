@@ -1,0 +1,69 @@
+/// The schema and the helpers that several files of these tests use
+[<AutoOpen>]
+module internal FSharp.Data.GraphQL.Tests.ValidationDoSTests.Common
+
+open System
+
+open FSharp.Data.GraphQL
+open FSharp.Data.GraphQL.Types
+open FSharp.Data.GraphQL.Validation
+open FSharp.Data.GraphQL.Validation.Ast
+
+#nowarn "40"
+
+let rec UserType : ObjectDef<obj> =
+    DefineRec.Object<obj>(
+        "User",
+        fieldsFn =
+            fun () -> [
+                Define.Field ("id", StringType, (fun _ _ -> ""))
+                Define.Field ("name", StringType, (fun _ _ -> ""))
+                Define.Field ("email", StringType, (fun _ _ -> ""))
+                Define.Field ("age", IntType, (fun _ _ -> 0))
+                Define.Field ("address", StringType, (fun _ _ -> ""))
+                Define.Field ("phone", StringType, (fun _ _ -> ""))
+                Define.Field ("friend", UserType, (fun _ user -> user))
+            ]
+    )
+
+and QueryType : ObjectDef<obj> =
+    DefineRec.Object<obj>(
+        "Query",
+        fieldsFn =
+            fun () -> [
+                Define.Field ("hello", StringType, (fun _ _ -> ""))
+                Define.Field ("field", QueryType, (fun _ root -> root))
+                Define.Field ("me", UserType, (fun _ root -> root))
+                Define.Field ("user", UserType, (fun _ root -> root))
+                for name in [| "a"; "b"; "c"; "d"; "e" |] do
+                    Define.Field (name, StringType, (fun _ _ -> ""))
+            ]
+    )
+
+#warnon "40"
+
+let schema = Schema (QueryType)
+
+let introspectionSchema = (schema :> ISchema).Introspected
+
+let schemaInfo = SchemaInfo.FromIntrospectionSchema introspectionSchema
+
+let getContext = Parser.parse >> getValidationContext schemaInfo
+
+let validate = Parser.parse >> validateDocument introspectionSchema
+
+/// Generous enough for slow CI machines, yet far below the minutes or hours that an exponential validation takes
+let timeout = TimeSpan.FromSeconds 10.0
+
+/// <summary>
+/// Runs the function on a thread with a 1 MiB stack, the smallest default thread stack among the supported platforms,
+/// and fails when the function does not complete within the timeout.
+/// </summary>
+let runIsolated (f : unit -> 'T) : 'T = runOnThread (1024 * 1024) timeout f
+
+let errorMessages (result : ValidationResult<GQLProblemDetails>) =
+    match result with
+    | ValidationError errors -> [| for error in errors -> error.Message |]
+    | Success ->
+        fail "Expected validation errors, but the document is valid."
+        [||]

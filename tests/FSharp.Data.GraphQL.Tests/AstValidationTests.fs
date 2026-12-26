@@ -2,6 +2,7 @@
 // Copyright (c) 2016 Bazinga Technologies Inc
 module FSharp.Data.GraphQL.Tests.AstValidationTests
 
+open System
 open Xunit
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Validation
@@ -403,6 +404,29 @@ fragment multipleSubscriptions on Subscription {
             getContext
             >> Validation.Ast.validateSubscriptionSingleRootField
         )
+    actual |> equals expected
+
+[<Fact>]
+let ``Validation should grant that subscription root fields are counted by response name`` () =
+    // CollectFields groups the selections by response name, so these all select one root field
+    let queries = [|
+        "subscription { ping ping }"
+        "subscription { ping ...F } fragment F on Subscription { ping }"
+        "subscription { ping ... on Subscription { ping } }"
+        "subscription { pong: ping ...F ... { pong: ping } } fragment F on Subscription { pong: ping }"
+    |]
+    for query in queries do
+        Parser.parse query
+        |> Validation.Ast.validateDocument schema.Introspected
+        |> equals Success
+    // An alias gives the same field another response name, which makes it another root field
+    let actual =
+        getContext "subscription { ping ping pong: ping ...F } fragment F on Subscription { pong: ping }"
+        |> Validation.Ast.validateSubscriptionSingleRootField
+    let expected =
+        ValidationError [
+            GQLProblemDetails.CreateValidation "Subscription operations should have only one root field. Operation has 2 fields (pong, ping)."
+        ]
     actual |> equals expected
 
 [<Fact>]
@@ -2600,6 +2624,33 @@ let ``Validation should grant that defer and stream labels are string literals``
         GQLProblemDetails.CreateValidationFor
             [ box "human"; box "name" ]
             "Argument 'label' of directive 'defer' must be a string literal, not a variable."
+    )
+
+[<Fact>]
+let ``Validation should compare the fields selected under repeated fields that are not next to each other`` () =
+    let query =
+        """query {
+  findDog { x: name }
+  findDog { nickname }
+  findDog { x: barkVolume }
+}"""
+    match validateWholeDocument query with
+    | Success -> Assert.Fail "Expected the two fields with the response name x to conflict"
+    | ValidationError errors ->
+        Assert.Contains (errors, fun error -> error.Message.StartsWith ("Field name or alias 'x' is referring to fields", StringComparison.Ordinal))
+
+[<Theory>]
+[<InlineData("subscription { __typename }")>]
+[<InlineData("subscription { __typename __typename }")>]
+[<InlineData("subscription { name: __typename }")>]
+[<InlineData("subscription { ...F } fragment F on Subscription { __typename }")>]
+let ``Validation should reject an introspection field at the root of a subscription`` (query : string) =
+    getContext query
+    |> Validation.Ast.validateSubscriptionSingleRootField
+    |> equals (
+        ValidationError [
+            GQLProblemDetails.CreateValidation "A subscription operation cannot select the introspection field '__typename' at its root."
+        ]
     )
 
 [<Theory>]

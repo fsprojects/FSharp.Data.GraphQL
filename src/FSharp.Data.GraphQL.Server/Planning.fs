@@ -4,6 +4,7 @@
 module FSharp.Data.GraphQL.Planning
 
 open System
+open System.Collections.Immutable
 open System.Diagnostics
 open FsToolkit.ErrorHandling
 
@@ -224,6 +225,18 @@ let private kindName (kind : ExecutionInfoKind) =
     | ResolveLive _ -> nameof ResolveLive
     | ResolveDeferredFragment _ -> nameof ResolveDeferredFragment
 
+/// Whether a field is planned as itself and not wrapped into the kind of a deferred, live or streamed field, which holds the plan
+let private isPlainKind (kind : ExecutionInfoKind) =
+    match kind with
+    | ResolveValue
+    | SelectFields _
+    | ResolveCollection _
+    | ResolveAbstraction _ -> true
+    | ResolveDeferred _
+    | ResolveStreamed _
+    | ResolveLive _
+    | ResolveDeferredFragment _ -> false
+
 let private getSelectionFrag = function
     | SelectFields(fragmentFields) -> fragmentFields
     | kind ->
@@ -236,21 +249,118 @@ let private getAbstractionFrag = function
         Debug.Fail "Must be prevented by validation"
         raise (InvalidOperationException $"Expected a fragment to be planned as {nameof ResolveAbstraction}, but it was planned as {kindName kind}")
 
+/// The identifier of the plan entry of a deferred fragment; no field can have it, as no name of a field starts with `@`
+let private fragmentIdentifier (fragmentId : int) = $"@defer#{fragmentId}"
+
+/// Whether the field is the plan entry of a deferred fragment
+let private isDeferredFragment (field : ExecutionInfo) =
+    match field.Kind with
+    | ResolveDeferredFragment _ -> true
+    | _ -> false
+
+/// <summary>
+/// The includer of a field that is merged from several selections, which includes it when any of their includers does.
+/// </summary>
+/// <remarks>
+/// The includers are evaluated one after another. Composing one function of two for every merge would nest a call for each
+/// selection of the field, and a document can select a field tens of thousands of times, which would overflow the stack
+/// and end the process.
+/// </remarks>
+[<Sealed>]
+type private AnyIncluder
+    /// <param name="includers">The includers of the selections, the one of the last selection first.</param>
+    (includers : Includer list) =
+    inherit FSharpFunc<ImmutableDictionary<string, obj>, Result<bool, IGQLError list>> ()
+
+    // The includers in the order of the selections, listed once, when the first variables come
+    let inOrder = lazy (includers |> List.rev |> Array.ofList)
+
+    /// The includers of the selections, the one of the last selection first
+    member _.Includers = includers
+
+    override _.Invoke variables =
+        let selections = inOrder.Force ()
+        // The first includer that does not exclude its selection decides: it includes the field, or cannot tell
+        let rec decide index =
+            match selections[index] variables with
+            | Ok false when index < selections.Length - 1 -> decide (index + 1)
+            | decision -> decision
+        decide 0
+
+/// The includers of the selections that a field is merged from, the one of the last selection first
+let private includersOf (field : ExecutionInfo) =
+    match box field.Include with
+    | :? AnyIncluder as any -> any.Includers
+    | _ -> [ field.Include ]
+
+/// The merged field, included as far as any of the two selections it merges is, so a field is left out only when every one
+/// of its selections is skipped; the fields selected under it keep the includers of their own selections
+let private includedIfEither (x : ExecutionInfo) (y : ExecutionInfo) (merged : ExecutionInfo) =
+    // The selections that no directive skips of their own share the includer of the selection they are in
+    if obj.ReferenceEquals (x.Include, y.Include) then
+        merged
+    else
+        // The first selection has those of all the selections merged before, which are shared and not copied for every merge
+        let includers = List.foldBack (fun includer later -> includer :: later) (includersOf y) (includersOf x)
+        // The compiler does not take a subtype of a function type where the function type is expected, so it is cast
+        { merged with Include = unbox<Includer> (box (AnyIncluder includers)) }
+
+/// The id the next deferred fragment gets in a selection set whose fragments are the ones of the fields: one past the
+/// largest id among them, those nested in other fragments included, as a selection set numbers all of them together. The
+/// fields selected under a field of the selection set have a numbering of their own.
+let rec private nextFragmentId (fields : ExecutionInfo list) =
+    (0, fields)
+    ||> List.fold (fun next field ->
+        match field.Kind with
+        | ResolveDeferredFragment (_, fragmentId, _, fragmentFields) ->
+            max next (max (fragmentId + 1) (nextFragmentId fragmentFields))
+        | _ -> next
+    )
+
+/// The fields with the id of every deferred fragment among them, those nested in other fragments included, moved up by the offset
+let rec private shiftFragmentIds (offset : int) (fields : ExecutionInfo list) =
+    fields
+    |> List.map (fun field ->
+        match field.Kind with
+        | ResolveDeferredFragment (label, fragmentId, enabled, fragmentFields) ->
+            let fragmentId = fragmentId + offset
+            { field with
+                Identifier = fragmentIdentifier fragmentId
+                Kind = ResolveDeferredFragment (label, fragmentId, enabled, shiftFragmentIds offset fragmentFields) }
+        | _ -> field
+    )
+
+/// <summary>
+/// Raised when planning meets fields of one response name that it cannot merge, such as a field with a selection set and
+/// one without. Validation does not look into the selection set of a field that is selected once, so such fields can
+/// reach planning, and the request is rejected then.
+/// </summary>
+type internal PlanMergeException
+    /// <param name="identifier">The response name of the fields.</param>
+    (identifier : string) =
+    inherit
+        GQLMessageException
+            $"Field name or alias '%s{identifier}' is used for fields that cannot be merged, such as a field with a selection set and one without. Use different aliases for them."
+
+/// <summary>
 /// The fields of both selections as one: a field selected by both has the selections under it merged, in the order
-/// of the first selection, and the fields only the second selects follow.
+/// of the first selection, and the fields only the second selects follow. Both are fields of one selection set, whose
+/// deferred fragments are numbered together already, unlike the selections under a field selected by both: see
+/// <see cref="mergeSelections"/>.
+/// </summary>
 let rec internal deepMerge (xs: ExecutionInfo list) (ys: ExecutionInfo list) =
      let rec merge (x: ExecutionInfo) (y: ExecutionInfo) =
          match x.Kind, y.Kind with
-         | ResolveValue, ResolveValue -> x
-         | ResolveCollection(x'), ResolveCollection(y') -> { x with Kind = ResolveCollection(merge x' y') }
-         | ResolveAbstraction(xs'), ResolveAbstraction(ys') -> { x with Kind = ResolveAbstraction(Map.merge (fun _ x' y' -> deepMerge x' y') xs' ys')}
-         | SelectFields(xs'), SelectFields(ys') -> { x with Kind = SelectFields(deepMerge xs' ys') }
-         | _ ->
-            Debug.Fail "Must be prevented by validation"
-            raise (
-                InvalidOperationException
-                    $"Cannot merge field '%s{x.Identifier}' planned as {kindName x.Kind} with the same field planned as {kindName y.Kind}"
-            )
+         | ResolveValue, ResolveValue -> x |> includedIfEither x y
+         | ResolveCollection(x'), ResolveCollection(y') -> { x with Kind = ResolveCollection(merge x' y') } |> includedIfEither x y
+         | ResolveAbstraction(xs'), ResolveAbstraction(ys') ->
+            { x with Kind = ResolveAbstraction(Map.merge (fun _ -> mergeSelections) xs' ys') } |> includedIfEither x y
+         | SelectFields(xs'), SelectFields(ys') -> { x with Kind = SelectFields(mergeSelections xs' ys') } |> includedIfEither x y
+         // The selections of a deferred, live or streamed field are not merged, whatever the other selection of the field is
+         // planned as: the one that comes first stays, as it did before the selections of a field were merged
+         | (ResolveDeferred _ | ResolveStreamed _ | ResolveLive _), _
+         | _, (ResolveDeferred _ | ResolveStreamed _ | ResolveLive _) -> x
+         | _ -> raise (PlanMergeException x.Identifier)
      // Apply the merge to every conflict
      let xs' =
          xs
@@ -264,6 +374,59 @@ let rec internal deepMerge (xs: ExecutionInfo list) (ys: ExecutionInfo list) =
          ys
          |> List.filter(fun y -> not <| List.exists(fun x -> x.Identifier = y.Identifier) xs')
      xs' @ ys'
+
+/// The fields selected under a field by two of its selections as one selection. Each selection was planned apart, so each
+/// numbered its deferred fragments from zero: the fragments of the second continue the numbering of the first, or the
+/// two fragments with the same id could not be delivered apart. The fields that a fragment of the merged selection
+/// delivers again are then taken out of the fragment, as a field the other selection selects directly is delivered with
+/// the object.
+and private mergeSelections (xs : ExecutionInfo list) (ys : ExecutionInfo list) =
+    // Without a fragment in the first selection the second one does not collide with it, whatever it has
+    let offset = nextFragmentId xs
+    let ys = if offset = 0 then ys else shiftFragmentIds offset ys
+    withoutDirectlySelectedFields (deepMerge xs ys)
+
+/// A field selected directly on the object is executed with it, so a deferred fragment that also selects it
+/// delivers only its other fields, and whatever the fragment selects under that field is selected on the object's
+/// own field instead, wherever in the selection the fragment stands; a fragment left without fields delivers nothing
+/// and is dropped
+and private withoutDirectlySelectedFields (plannedFields : ExecutionInfo list) =
+    // Without a deferred fragment there is nothing to take out of one: the case of nearly every selection set
+    if not (plannedFields |> List.exists isDeferredFragment) then
+        plannedFields
+    else
+        // One pass tells the fields of the object, with their names, apart from its deferred fragments, both in their order
+        let directlySelected = HashSet.ordinalNames plannedFields.Length
+        // Not sized: few of the fields are deferred fragments
+        let fragments = ResizeArray<ExecutionInfo> ()
+        let mutable ownFields = [
+            for field in plannedFields do
+                if isDeferredFragment field then
+                    fragments.Add field
+                else
+                    directlySelected.Add field.Identifier |> ignore
+                    yield field
+        ]
+        let remainingFragments = ResizeArray<ExecutionInfo> (fragments.Count)
+        for fragment in fragments do
+            match fragment.Kind with
+            | ResolveDeferredFragment (label, fragmentId, enabled, fragmentFields) ->
+                // Not sized: a fragment seldom selects a field that the object selects itself
+                let overlapping = ResizeArray<ExecutionInfo> ()
+                // Merging an overlapping field adds no name, so the names selected directly stay those of the first pass
+                let remaining = [
+                    for fragmentField in fragmentFields do
+                        if directlySelected.Contains fragmentField.Identifier then
+                            overlapping.Add fragmentField
+                        else
+                            yield fragmentField
+                ]
+                if overlapping.Count > 0 then
+                    ownFields <- deepMerge ownFields (List.ofSeq overlapping)
+                if not remaining.IsEmpty then
+                    remainingFragments.Add { fragment with Kind = ResolveDeferredFragment (label, fragmentId, enabled, remaining) }
+            | _ -> ()
+        [ yield! ownFields; yield! remainingFragments ]
 
 /// <summary>
 /// The state of planning one selection set together with the fragments spread into it: the fragments already spread
@@ -344,34 +507,8 @@ let private allocateFragmentId (scope : SelectionScope) =
 /// stands among that object's fields under an identifier no field can have
 let private deferredFragmentEntry (directive : Directive) (fragmentId : int) (info : ExecutionInfo) (fragmentFields : ExecutionInfo list) =
     { info with
-        Identifier = $"@defer#{fragmentId}"
+        Identifier = fragmentIdentifier fragmentId
         Kind = ResolveDeferredFragment (directiveLabel directive, fragmentId, directiveEnabledAtExecution directive, fragmentFields) }
-
-/// A field selected directly on the object is executed with it, so a deferred fragment that also selects it
-/// delivers only its other fields, and whatever the fragment selects under that field is selected on the object's
-/// own field instead, wherever in the selection the fragment stands; a fragment left without fields delivers nothing
-/// and is dropped
-let private withoutDirectlySelectedFields (plannedFields : ExecutionInfo list) =
-    let ownFields, fragments =
-        plannedFields
-        |> List.partition (fun field ->
-            match field.Kind with
-            | ResolveDeferredFragment _ -> false
-            | _ -> true)
-    let directlySelected = ownFields |> List.map _.Identifier |> Set.ofList
-    let ownFields, fragments =
-        ((ownFields, []), fragments)
-        ||> List.fold (fun (ownFields, fragments) fragment ->
-            match fragment.Kind with
-            | ResolveDeferredFragment (label, fragmentId, enabled, fragmentFields) ->
-                let overlapping, remaining =
-                    fragmentFields |> List.partition (fun fragmentField -> directlySelected.Contains fragmentField.Identifier)
-                let ownFields = deepMerge ownFields overlapping
-                match remaining with
-                | [] -> ownFields, fragments
-                | remaining -> ownFields, { fragment with Kind = ResolveDeferredFragment (label, fragmentId, enabled, remaining) } :: fragments
-            | _ -> ownFields, fragments)
-    [ yield! ownFields; yield! List.rev fragments ]
 
 let rec private plan (ctx : PlanningContext) (info : ExecutionInfo) : ExecutionInfo =
     match info.ReturnDef with
@@ -412,9 +549,14 @@ and private planSelection (ctx: PlanningContext) (selectionSet: Selection list) 
             match selection with
             | Field field ->
                 let identifier = field.AliasOrName
-                if fields |> List.exists (fun f -> f.Identifier = identifier)
-                then fields
-                else
+                match field, fields |> List.vtryFind (fun f -> f.Identifier = identifier) with
+                // A field selected again under the response name of a planned one gets the selections of both of them, which
+                // validation has checked to be mergeable. The fields wrapped into a deferred, live or streamed kind keep the
+                // selections of the first one
+                | Planned, ValueSome existing when isPlainKind existing.Kind ->
+                    deepMerge fields [ plan ctx (objectInfo ctx parentDef field includer) ]
+                | _, ValueSome _ -> fields
+                | _, ValueNone ->
                     let innerInfo = objectInfo ctx parentDef field includer
                     let executionPlan = plan ctx innerInfo
                     match field with
