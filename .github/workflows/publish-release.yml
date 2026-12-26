@@ -9,7 +9,7 @@ env:
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: 1
   DOTNET_NOLOGO: true
   SLEEP_DURATION: 60
-  DOTNET_SDK_VERSION: 10.0.401
+  DOTNET_SDK_VERSION: 11.0.101
 
 jobs:
   publish:
@@ -49,7 +49,9 @@ jobs:
     - name: Install .NET Core
       uses: actions/setup-dotnet@v5
       with:
-        dotnet-version: ${{ env.DOTNET_SDK_VERSION }}
+        dotnet-version: |
+          10.0.x
+          ${{ env.DOTNET_SDK_VERSION }}
 
     - name: Install local tools
       run: dotnet tool restore

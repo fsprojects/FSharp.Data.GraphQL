@@ -72,6 +72,7 @@ steps:
       global-json-file: global.json
       dotnet-version: |
         10.x
+        11.x
 
 engine: copilot
 source: githubnext/agentics/workflows/repo-assist.md@6c79ed2cf36b9cfa0f5b499d00a0afc4a5d8f0c0
