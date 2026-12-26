@@ -107,6 +107,38 @@ fragment F on Query { b(value: $inFragment) ...F }"""
     |> equals [| "A variable '$unused' is not used in operation 'Q'. Every variable must be used." |]
 
 [<Fact>]
+let ``Unused variable rule does not follow the fragments of an operation without variables`` () =
+    // There is nothing to report, so collecting the variables the fragment uses for each of the operations takes
+    // millions of steps for no reason
+    let usages = String.Join (", ", Seq.init 10_000 (fun i -> $"$v%i{i}"))
+    let document = StringBuilder (3_000 * 24 + usages.Length + 50)
+    for i in 0..2_999 do
+        document.AppendLine $"query Q%i{i} {{ ...B }}" |> ignore
+    document.AppendLine $"fragment B on Query {{ values(list: [%s{usages}]) }}"
+    |> ignore
+    let context = getContext (document.ToString ())
+    let struct (actual, allocated) = runIsolated (fun () -> allocatedBy (fun () -> validateAllVariablesUsed context))
+    actual |> equals Success
+    Assert.InRange (allocated, 0L, allocationBudget)
+
+[<Fact>]
+let ``Unused variable rule asks a fragment only about the variables not found yet`` () =
+    // Each operation defines one variable, which only the fragment can use, and the fragment uses thousands of variables
+    let usages = String.Join (", ", Seq.init 10_000 (fun i -> $"$v%i{i}"))
+    let document = StringBuilder (3_000 * 32 + usages.Length + 50)
+    for i in 0..2_999 do
+        document.AppendLine $"query Q%i{i}($v0: Int) {{ ...B }}" |> ignore
+    document.AppendLine "query Unused($unused: Int) { ...B }" |> ignore
+    document.AppendLine $"fragment B on Query {{ values(list: [%s{usages}]) }}"
+    |> ignore
+    let context = getContext (document.ToString ())
+    let struct (actual, allocated) = runIsolated (fun () -> allocatedBy (fun () -> validateAllVariablesUsed context))
+    actual
+    |> errorMessages
+    |> equals [| "A variable '$unused' is not used in operation 'Unused'. Every variable must be used." |]
+    Assert.InRange (allocated, 0L, allocationBudget)
+
+[<Fact>]
 let ``Unused variable rule counts the variables of the directives of the operation`` () =
     // Another rule reports that the schema does not define the directive: this one tells which variables are used
     let actual =

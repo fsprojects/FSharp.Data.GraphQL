@@ -3,9 +3,11 @@
 module FSharp.Data.GraphQL.Execution
 
 open System
+open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Collections.Immutable
 open System.Diagnostics
+open System.Runtime.CompilerServices
 open System.Text.Json
 open System.Threading
 open FSharp.Control.Reactive
@@ -411,19 +413,55 @@ let private deferredFragmentEvents
     | ValueNone -> events
 
 /// <summary>
+/// The selection sets of one request with the deferred fragments its variables disable inlined, by the fields of the
+/// selection set, compared by reference.
+/// </summary>
+[<Sealed>]
+type internal InlinedSelectionSets
+    /// <param name="maxFields">The number of fields that all the inlined selection sets of the request may hold together.</param>
+    (maxFields : int) =
+    // Lazy values, because the dictionary may run its factory on several threads that miss at the same time and keeps
+    // only one of the values they make: the merge must run when the value that was kept is forced, which runs it once
+    let inlined = ConcurrentDictionary<ExecutionInfo list, Lazy<ExecutionInfo list>> (HashIdentity.Reference)
+
+    /// The number of fields that all the inlined selection sets of the request may hold together
+    member val Budget = Planning.PlanBudget maxFields
+
+    /// <summary>
+    /// The fields inlined by <paramref name="inlineFields"/>, which runs once for the same fields, even when several
+    /// threads ask for them at the same time.
+    /// </summary>
+    member _.GetOrInline (fields : ExecutionInfo list, inlineFields : ExecutionInfo list -> ExecutionInfo list) =
+        inlined.GetOrAdd(fields, fun fields -> lazy (inlineFields fields)).Value
+
+/// <summary>
+/// The selection sets of each request with the deferred fragments its variables disable inlined.
+/// </summary>
+/// <remarks>
+/// Every object of a list resolves the same selection set, and inlining it for each of them would merge the fields of
+/// the fragments once per object: the time would grow with the number of objects times the size of the fragments. The
+/// table holds the inlined selection sets for as long as the execution context of the request is alive.
+/// </remarks>
+let private inlinedSelectionSets = ConditionalWeakTable<ExecutionContext, InlinedSelectionSets> ()
+
+/// <summary>
 /// The fields with every deferred fragment whose <c>if</c> argument is <see langword="false"/> with the variables of
 /// the request replaced by its own fields, merged into the selection as if the directive were absent; a fragment
-/// still deferred stays among the fields as it is.
+/// still deferred, or excluded by <c>@skip</c> or <c>@include</c>, stays among the fields as it is.
 /// </summary>
-let private inlineDisabledFragments (variables : ImmutableDictionary<string, obj>) (fields : ExecutionInfo list) =
-    let rec inlineDisabled (fields : ExecutionInfo list) =
-        ([], fields)
-        ||> List.fold (fun fields field ->
-            match field.Kind with
-            | ResolveDeferredFragment (_, _, enabled, fragmentFields) when enabled variables = Ok false ->
-                Planning.deepMerge fields (inlineDisabled fragmentFields)
-            | _ -> [ yield! fields; yield field ])
-    inlineDisabled fields
+let private inlineDisabledFragments (ctx : ExecutionContext) (fields : ExecutionInfo list) =
+    let isDisabled (fragment : ExecutionInfo) =
+        match fragment.Kind with
+        | ResolveDeferredFragment (_, _, enabled, _) ->
+            enabled ctx.Variables = Ok false
+            && fragment.Include ctx.Variables <> Ok false
+        | _ -> false
+    if not (fields |> List.exists isDisabled) then
+        fields
+    else
+        // The limit of the plan, which the executor that planned the operation gave it
+        let inlined = inlinedSelectionSets.GetValue (ctx, fun context -> InlinedSelectionSets context.ExecutionPlan.MaxPlannedFields)
+        inlined.GetOrInline (fields, Planning.inlineDeferredFragments inlined.Budget isDisabled)
 
 /// The root fields a deferred fragment at the operation's root selects, those of the fragments nested in it included.
 let rec private rootFieldsOfFragment (info : ExecutionInfo) =
@@ -922,6 +960,28 @@ and executeObjectFields
     (ctx : ResolveFieldContext)
     (path : FieldPath)
     (value : obj)
+    : AsyncVal<ResolverResult<KeyValuePair<string, obj>>>
+    =
+    let inlined =
+        try
+            Ok (inlineDisabledFragments ctx.Context fields)
+        with (:? Planning.PlanTooLargeException | :? Planning.PlanMergeException) as ex ->
+            // Returned as the error of these fields: when they are those of a deferred fragment, an exception would fail
+            // the object that holds the fragment as well, although its own fields are resolved already
+            Error (resolverError path ctx ex)
+    match inlined with
+    | Ok fields -> executeInlinedFields fields objName objDef inputContext ctx path value
+    | Error errs -> raiseErrors errs
+
+/// Executes the fields of an object, into which the deferred fragments that the variables of the request disable are merged already.
+and private executeInlinedFields
+    (fields : ExecutionInfo list)
+    (objName : string)
+    (objDef : ObjectDef)
+    (inputContext : InputExecutionContextProvider)
+    (ctx : ResolveFieldContext)
+    (path : FieldPath)
+    (value : obj)
     : AsyncVal<ResolverResult<KeyValuePair<string, obj>>> = asyncVal {
     let executeField field =
         let argDefs = ctx.Context.FieldExecuteMap.GetArgs (objDef.Name, field.Definition.Name)
@@ -946,7 +1006,6 @@ and executeObjectFields
     // on the fragment excludes it
     let ownFields, deferredFragments =
         fields
-        |> inlineDisabledFragments ctx.Variables
         |> List.partition (fun field ->
             match field.Kind with
             | ResolveDeferredFragment _ -> false
@@ -1360,7 +1419,7 @@ let internal executeOperation (ctx : ExecutionContext) : AsyncVal<GQLExecutionRe
     let includeResults =
         ctx.ExecutionPlan.Fields
         // A root fragment disabled with `if: false` through a variable contributes its fields to the root selection
-        |> inlineDisabledFragments ctx.Variables
+        |> inlineDisabledFragments ctx
         |> List.map (fun info ->
             info.Include ctx.Variables
             |> Result.map (fun include -> struct (info, include)))

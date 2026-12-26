@@ -5,6 +5,7 @@
 module FSharp.Data.GraphQL.Parser
 
 open System
+open System.Collections.Generic
 open System.Globalization
 open FParsec
 open FSharp.Data.GraphQL.Ast
@@ -175,9 +176,19 @@ module internal Internal =
 
 
     // 2.9.8 Input Object Values
+    //   A map keeps only the last one of the fields with the same name, so validation would see neither the others nor the
+    //   variables that they use: a field given twice is an error already here
     let inputObject =
         betweenCharsMany '{' '}' (pairBetween ':' name inputValue <?> "ObjectField")
-        |>> Map.ofList
+        >>= fun fields ->
+            let map = Map.ofList fields
+            // The map has one entry for each name, so it has fewer of them than the list only when a name is given twice
+            if map.Count = fields.Length then
+                preturn map
+            else
+                let names = HashSet.ordinalNames map.Count
+                let name, _ = fields |> List.find (fun (name, _) -> not (names.Add name))
+                fail $"There can be only one input field named '%s{name}'."
 
     // 2.9.7 List Value
     let listValue = betweenCharsMany '[' ']' (token_ws inputValue <?> "Value")
