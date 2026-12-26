@@ -5,6 +5,7 @@ open System.Collections.Immutable
 open System.Text.Json
 open Xunit
 open System.Threading
+open System.Threading.Tasks
 open FSharp.Control
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Parser
@@ -2286,6 +2287,29 @@ let ``Defer directive on a fragment with if false through a variable resolves th
                 ]
             ]
         )
+
+[<Fact>]
+let ``A fragment excluded with a directive stays excluded when a variable disables its defer directive`` () : Task = task {
+    // Its fields would be resolved with the object if the directive that excludes the fragment were lost on the way
+    let query = parse """query ($d: Boolean!) {
+        testData {
+            id
+            ... @defer(if: $d) @skip(if: true) {
+                a
+            }
+        }
+        ... @defer(if: $d) @include(if: false) {
+            nullableTestData {
+                id
+            }
+        }
+    }"""
+    let variables = ImmutableDictionary<string, JsonElement>.Empty.Add ("d", JsonDocument.Parse("false").RootElement)
+    let! result = executor.AsyncExecute(query, getMockInputContext, variables = variables)
+    ensureDirect result <| fun data errors ->
+        empty errors
+        data |> equals (upcast NameValueLookup.ofList [ "testData", upcast NameValueLookup.ofList [ "id", upcast "1" ] ])
+}
 
 [<Fact>]
 let ``Defer directive on a fragment with if true through a variable defers the fragment's fields`` () =

@@ -1,5 +1,6 @@
 module FSharp.Data.GraphQL.Tests.SubscriptionTests
 
+open System.Threading.Tasks
 open Xunit
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Parser
@@ -177,6 +178,33 @@ let ``Can subscribe to a field selected twice when one of the selections is skip
         |> contains expected
         |> ignore
     | _ -> failwith "Expected Stream GQLResponse"
+
+[<Fact>]
+let ``Can subscribe to a field selected twice when a field under one of the selections is skipped``() : Task = task {
+    // The variables are applied to the whole plan of the request, so a field that a condition excludes below the root field is
+    // left out of what every update delivers
+    let expected = SubscriptionResult (NameValueLookup.ofList [
+            "watchData", upcast NameValueLookup.ofList [
+                "data", upcast "Updated value 1"
+            ]
+        ]
+    )
+    let query = parse """subscription Test {
+        watchData(id: 1) { id @skip(if: true) }
+        watchData(id: 1) { data }
+    }"""
+    let! result = executor.AsyncExecute(query, getMockInputContext)
+    match result with
+    | Stream data ->
+        use sub = Observer.create data
+        updateValue 1 "Updated value 1"
+        sub.WaitForItem()
+        sub.Received
+        |> Seq.cast<GQLSubscriptionResponseContent>
+        |> contains expected
+        |> ignore
+    | _ -> failwith "Expected Stream GQLResponse"
+}
 
 [<Fact>]
 let ``Can subscribe to tagged sync field and get results with expected tag``() =

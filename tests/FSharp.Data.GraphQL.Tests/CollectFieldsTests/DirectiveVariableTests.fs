@@ -55,6 +55,9 @@ let ``The variable of a directive is checked against the argument of the directi
 
 [<Theory>]
 [<InlineData("query ($skip: Boolean = true) { counted x @skip(if: $skip) }")>]
+[<InlineData("query ($skip: Boolean = true) { counted node { x @skip(if: $skip) } }")>]
+[<InlineData("query ($skip: Boolean = true) { counted nullableNode { ... @skip(if: $skip) { x ... @skip(if: $skip) { y } } } }")>]
+[<InlineData("query ($skip: Boolean = true) { counted node { ... @defer { x @skip(if: $skip) } } }")>]
 let ``A directive that gets null instead of the default value of its variable fails the request before it is executed`` (query : string) : Task = task {
     calls <- 0
     let metadata = Metadata.Empty.Add ("key", "value")
