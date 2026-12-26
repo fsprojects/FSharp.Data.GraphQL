@@ -224,12 +224,13 @@ type Schema<'Root> (query: ObjectDef<'Root>, [<Struct>] ?mutation: ObjectDef<'Ro
                 | Some list -> Map.add iface.Name (objdef::list) acc'
                 | None -> Map.add iface.Name [objdef] acc') acc) Map.empty
 
-    let implementations = lazy (getImplementations typeMap)
+    // The arrays are made once, as the possible types are asked for at every value of an interface that is executed
+    let implementations = lazy (getImplementations typeMap |> Map.map (fun _ objectDefs -> Array.ofList objectDefs))
 
     let getPossibleTypes abstractDef =
         match abstractDef with
         | Union u -> u.Options
-        | Interface i -> implementations.Force() |> Map.vtryFind i.Name |> ValueOption.defaultValue [] |> Array.ofList
+        | Interface i -> implementations.Force() |> Map.vtryFind i.Name |> ValueOption.defaultValue [||]
         | _ -> [||]
 
     let rec introspectTypeRef isNullable (namedTypes: Map<string, IntrospectionTypeRef>) typedef =

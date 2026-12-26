@@ -410,22 +410,7 @@ let private deferredFragmentEvents
     | ValueSome _ -> AnnouncedEvents.announced (DeferredFragmentPending (fragmentPath, label, fragmentId)) events
     | ValueNone -> events
 
-/// <summary>
-/// The fields with every deferred fragment whose <c>if</c> argument is <see langword="false"/> with the variables of
-/// the request replaced by its own fields, merged into the selection as if the directive were absent; a fragment
-/// still deferred stays among the fields as it is.
-/// </summary>
-let private inlineDisabledFragments (variables : ImmutableDictionary<string, obj>) (fields : ExecutionInfo list) =
-    let rec inlineDisabled (fields : ExecutionInfo list) =
-        ([], fields)
-        ||> List.fold (fun fields field ->
-            match field.Kind with
-            | ResolveDeferredFragment (_, _, enabled, fragmentFields) when enabled variables = Ok false ->
-                Planning.deepMerge fields (inlineDisabled fragmentFields)
-            | _ -> [ yield! fields; yield field ])
-    inlineDisabled fields
-
-/// The root fields a deferred fragment at the operation's root selects, those of the fragments nested in it included.
+/// The root fields that a deferred fragment at the operation's root selects, those of the fragments nested in it included.
 let rec private rootFieldsOfFragment (info : ExecutionInfo) =
     match info.Kind with
     | ResolveDeferredFragment (_, _, _, fragmentFields) -> fragmentFields |> Seq.collect rootFieldsOfFragment
@@ -942,18 +927,7 @@ and executeObjectFields
             )
 
     // A deferred fragment stands among the fields of the object; it contributes nothing to the object's own value
-    // and is delivered afterwards, its fields resolved together against the same object, unless `@skip`/`@include`
-    // on the fragment excludes it
-    let ownFields, deferredFragments =
-        fields
-        |> inlineDisabledFragments ctx.Variables
-        |> List.partition (fun field ->
-            match field.Kind with
-            | ResolveDeferredFragment _ -> false
-            | _ -> true)
-    let deferredFragments =
-        deferredFragments |> List.filter (fun fragment -> fragment.Include ctx.Variables <> Ok false)
-
+    // and is delivered afterwards, its fields resolved together against the same object
     let executeDeferredFragment (deferred : IObservable<GQLDeferredResponseContent> voption) (fragment : ExecutionInfo) =
         match fragment.Kind with
         | ResolveDeferredFragment (label, fragmentId, _, fragmentFields) ->
@@ -965,15 +939,18 @@ and executeObjectFields
             | ValueNone -> ValueSome events
         | _ -> deferred
 
+    // The fields are the same list for every object of a response that has this selection set, so it is not copied here
     let! res =
-        ownFields
-        |> Seq.map executeField
-        |> Seq.toArray
+        [|
+            for field in fields do
+                if not field.Kind.IsResolveDeferredFragment then
+                    executeField field
+        |]
         |> collectFields Parallel
     match res with
     | Error errs -> return Error errs
     | Ok (kvps, nested, errs) ->
-        let deferred = deferredFragments |> List.fold executeDeferredFragment nested
+        let deferred = fields |> List.fold executeDeferredFragment nested
         return Ok (KeyValuePair (objName, box <| NameValueLookup (kvps)), deferred, errs)
 }
 
@@ -1356,22 +1333,26 @@ let internal coerceVariables
 
 #nowarn "0046"
 
-let internal executeOperation (ctx : ExecutionContext) : AsyncVal<GQLExecutionResult> =
-    let includeResults =
-        ctx.ExecutionPlan.Fields
-        // A root fragment disabled with `if: false` through a variable contributes its fields to the root selection
-        |> inlineDisabledFragments ctx.Variables
-        |> List.map (fun info ->
-            info.Include ctx.Variables
-            |> Result.map (fun include -> struct (info, include)))
-    match includeResults |> splitSeqErrorsList with
+/// <summary>
+/// Executes the operation of the context.
+/// </summary>
+/// <param name="appliedFields">
+/// The fields of the operation with the variables of the request applied, as the execution middlewares got them.
+/// </param>
+/// <param name="ctx">The execution context that the middlewares passed on.</param>
+let internal executeOperation (appliedFields : ExecutionInfo list) (ctx : ExecutionContext) : AsyncVal<GQLExecutionResult> =
+    // A middleware may have put fields with conditions of their own into the plan
+    let selected =
+        if obj.ReferenceEquals (ctx.ExecutionPlan.Fields, appliedFields) then
+            Ok appliedFields
+        else
+            Planning.applyVariables DocumentLimitsDefaults.MaxPlannedFields ctx.Variables ctx.ExecutionPlan.Fields
+    match selected with
     | Error errs -> asyncVal { return GQLExecutionResult.Error (ctx.ExecutionPlan.DocumentId, errs, ctx.Metadata) }
-    | Ok includes ->
+    | Ok fields ->
 
     let resultSet =
-        includes
-        |> Seq.filter sndv
-        |> Seq.map fstv
+        fields
         |> Seq.map (fun info -> (info.Identifier, info))
         |> Seq.toArray
     match ctx.ExecutionPlan.Operation.OperationType with

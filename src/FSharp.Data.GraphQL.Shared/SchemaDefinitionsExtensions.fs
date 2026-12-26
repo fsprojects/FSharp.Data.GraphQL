@@ -18,10 +18,11 @@ type internal CustomFieldsObjectDefinition<'Val> (source : ObjectDef<'Val>, fiel
         |> Seq.filter (fun (n, _) -> not (exists n))
         |> Seq.append (fields |> Seq.map (fun x -> x.Name, x))
         |> Map.ofSeq
+    let untypedFields = fields |> Map.map (fun _ field -> field :> FieldDef)
     interface ObjectDef<'Val> with
         member _.Fields = fields
     interface ObjectDef with
-        member _.Fields = fields |> Map.map (fun _ f -> upcast f)
+        member _.Fields = untypedFields
         member _.Name = source.Name
         member _.Description = source.Description
         member _.Implements = source.Implements

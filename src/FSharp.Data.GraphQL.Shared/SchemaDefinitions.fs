@@ -712,6 +712,9 @@ module SchemaDefinitions =
 
     let inline internal strip (fn : 'In -> 'Out) : obj -> obj = fun i -> upcast fn (i :?> 'In)
 
+    /// The fields of an object type as definitions without the type of the object, converted when they are first asked for
+    let private toUntypedFields (fields : Lazy<Map<string, FieldDef<'Val>>>) = lazy (fields.Value |> Map.map (fun _ field -> field :> FieldDef))
+
     /// Common space for all definition helper methods.
     [<AbstractClass; Sealed>]
     type Define =
@@ -918,12 +921,14 @@ module SchemaDefinitions =
         /// </param>
         static member Object(name : string, fields : FieldDef<'Val> list, [<Struct>] ?description : string,
                              [<Struct>] ?interfaces : InterfaceDef list, [<Struct>] ?isTypeOf : obj -> bool) : ObjectDef<'Val> =
+            let fields =
+                lazy (fields
+                      |> List.map (fun f -> f.Name, f)
+                      |> Map.ofList)
             upcast { ObjectDefinition.Name = name
                      Description = description
-                     FieldsFn =
-                         lazy (fields
-                               |> List.map (fun f -> f.Name, f)
-                               |> Map.ofList)
+                     FieldsFn = fields
+                     UntypedFields = toUntypedFields fields
                      Implements = defaultValueArg (ValueOption.map List.toArray interfaces) [||]
                      IsTypeOf = isTypeOf }
 
@@ -2089,12 +2094,14 @@ module SchemaDefinitions =
         /// </param>
         static member Object(name : string, fieldsFn : unit -> FieldDef<'Val> list, [<Struct>] ?description : string,
                              [<Struct>] ?interfaces : InterfaceDef list, [<Struct>] ?isTypeOf : obj -> bool) : ObjectDef<'Val> =
+            let fields =
+                lazy (fieldsFn()
+                      |> List.map (fun f -> f.Name, f)
+                      |> Map.ofList)
             upcast { ObjectDefinition.Name = name
                      Description = description
-                     FieldsFn =
-                         lazy (fieldsFn()
-                               |> List.map (fun f -> f.Name, f)
-                               |> Map.ofList)
+                     FieldsFn = fields
+                     UntypedFields = toUntypedFields fields
                      Implements = defaultValueArg (ValueOption.map List.toArray interfaces) [||]
                      IsTypeOf = isTypeOf }
 

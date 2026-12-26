@@ -160,13 +160,23 @@ type Executor<'Root>
             try
                 let errors = ConcurrentDictionary<ResolveFieldContext, ConcurrentBag<IGQLError>>()
                 let root = data |> ValueOption.map box |> ValueOption.toObj
-                match coerceVariables executionPlan.Variables getInputContext variables with
+                let applied = result {
+                    let! variables = coerceVariables executionPlan.Variables getInputContext variables
+                    let! fields = applyVariables DocumentLimitsDefaults.MaxPlannedFields variables executionPlan.Fields
+                    return struct (variables, fields)
+                }
+                match applied with
                 | Error errs -> return prepareOutput (GQLExecutionResult.Error (documentId, errs, executionPlan.Metadata))
-                | Ok variables ->
+                | Ok struct (variables, fields) ->
                     let executionCtx =
                         { Schema = schema
                           RootValue = root
-                          ExecutionPlan = executionPlan
+                          ExecutionPlan =
+                            // Most requests have no variable that changes the fields
+                            if obj.ReferenceEquals (fields, executionPlan.Fields) then
+                                executionPlan
+                            else
+                                { executionPlan with Fields = fields }
                           GetInputContext = getInputContext
                           Variables = variables
                           Errors = errors
@@ -174,7 +184,7 @@ type Executor<'Root>
                           Metadata = executionPlan.Metadata }
                     let executorMiddlewareFunc = fun (executorMiddleware : IExecutorMiddleware) ->
                             executorMiddleware.ExecuteOperationAsync |> ValueOption.map (fun middleware -> middleware(getInputContext))
-                    let! res = runMiddlewares executorMiddlewareFunc executionCtx executeOperation |> AsyncVal.toAsync
+                    let! res = runMiddlewares executorMiddlewareFunc executionCtx (executeOperation fields) |> AsyncVal.toAsync
                     return prepareOutput res
             with
             | :? GQLMessageException as ex -> return prepareOutput(GQLExecutionResult.Error (documentId, ex, executionPlan.Metadata))
@@ -223,8 +233,8 @@ type Executor<'Root>
                       DocumentId = documentId }
                 try
                     return runMiddlewares _.PlanOperation planningCtx planOperation
-                with :? PlanMergeException as ex ->
-                    return! Error <| [ GQLProblemDetails.CreateWithKind (ex.Message, ErrorKind.Validation) ]
+                with :? PlanRejectedException as ex ->
+                    return! Error <| [ GQLProblemDetails.OfError ex ]
             | ValueNone -> return! Error <| [ GQLProblemDetails.CreateWithKind (
                 "No operation with specified name has been found for provided document",
                 ErrorKind.Validation
