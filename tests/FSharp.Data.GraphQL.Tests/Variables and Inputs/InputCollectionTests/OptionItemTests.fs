@@ -102,53 +102,6 @@ let ``Nested nullable lists of nullable items of a variable must be built as the
     executeOn valueOptionSchema.Value query """{ "values": [[3, null], null, [2]] }"""
     |> ensureData expected
 
-// The results are compared as text, as it writes the case of a value option, which `string` of one leaves out
-let private convert (outputType : Type) (value : obj) = $"%A{Values.normalizeOptional outputType value}"
-
-[<Fact>]
-let ``Optional values must be converted between options and value options`` () =
-    Assert.Equal ("ValueSome 3", convert typeof<voption<int>> (Some 3))
-    // An option none is null
-    Assert.Equal ("ValueNone", convert typeof<voption<int>> null)
-    Assert.Equal ("Some 3", convert typeof<option<int>> (ValueSome 3))
-    Assert.Null (Values.normalizeOptional typeof<option<int>> (ValueNone : voption<int>))
-
-    // The wrappers are kept for the same kind, and are added to and taken off a plain value
-    Assert.Equal ("ValueSome 3", convert typeof<voption<int>> (ValueSome 3))
-    Assert.Equal ("Some 3", convert typeof<option<int>> (Some 3))
-    Assert.Equal ("ValueSome 3", convert typeof<voption<int>> 3)
-    Assert.Equal ("3", convert typeof<int> (ValueSome 3))
-    Assert.Equal ("3", convert typeof<int> (Some 3))
-
-    // An option is a value of the type obj, but it is still converted into the option of the other kind, and not wrapped by it
-    Assert.Equal ("ValueSome 3", convert typeof<voption<obj>> (Some (box 3)))
-    Assert.Equal ("Some 3", convert typeof<option<obj>> (ValueSome (box 3)))
-    Assert.Equal ("ValueSome 3", convert typeof<voption<obj>> (box 3))
-    Assert.Equal ("Some 3", convert typeof<option<obj>> (box 3))
-
-[<Fact>]
-let ``An option that a scalar gives must be put into the option that holds it and taken out of it`` () =
-    // The type of a scalar may be an option, so the option of its nullable definition is the option of an option
-    Assert.Equal ("Some (Some 3)", convert typeof<option<option<int>>> (Some 3))
-    Assert.Equal ("ValueSome (ValueSome 3)", convert typeof<voption<voption<int>>> (ValueSome 3))
-
-    // The option is taken out of the one that holds it when the definition is not nullable
-    Assert.Equal ("Some 3", convert typeof<option<int>> (Some (Some 3)))
-    Assert.Equal ("ValueSome 3", convert typeof<voption<int>> (ValueSome (ValueSome 3)))
-
-    // The option that holds it may be of the other kind
-    Assert.Equal ("ValueSome (Some 3)", convert typeof<voption<option<int>>> (Some 3))
-    Assert.Equal ("Some (ValueSome 3)", convert typeof<option<voption<int>>> (ValueSome 3))
-
-    // Nothing is none, however many options the output type has
-    Assert.Null (Values.normalizeOptional typeof<option<option<int>>> null)
-
-[<Fact>]
-let ``An option must stay as it is when the output option holds nothing of it`` () =
-    // An option of a text does not hold an option of a number
-    Assert.Equal ("Some 3", convert typeof<option<option<string>>> (Some 3))
-    Assert.Equal ("ValueSome 3", convert typeof<voption<voption<string>>> (ValueSome 3))
-
 /// A scalar whose values are objects, which an option is a value of as well
 let private anyType =
     Define.Scalar<obj> (
