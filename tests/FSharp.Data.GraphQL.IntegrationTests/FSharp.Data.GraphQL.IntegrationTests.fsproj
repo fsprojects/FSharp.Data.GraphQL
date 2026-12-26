@@ -24,9 +24,11 @@
     </None>
     <Content Include="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="Helpers.fs" />
+    <Compile Include="RecordingMessageHandler.fs" />
     <Compile Include="TestHosts.fs" />
     <Compile Include="OperationErrorTests.fs" />
     <Compile Include="IntrospectionUpdateTests.fs" />
+    <Compile Include="CsrfPreventionTests.fs" />
     <Compile Include="ReservedScalarNameProviderTests.fs" />
     <Compile Include="InputDefaultValuesProviderTests.fs" />
     <Compile Include="LocalProviderTests.fs" />

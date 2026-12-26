@@ -30,5 +30,16 @@ type GraphQLClientConnection(invoker : HttpMessageInvoker, ownsInvoker : bool) =
     /// The System.Net.Http.HttpMessageInvoker used by this connection.
     member _.Invoker = invoker
 
+    /// <summary>
+    /// Gets or sets whether <see cref="CsrfPreventionHeaders.GraphQLPreflight"/> is added to the requests that the CSRF
+    /// prevention of a GraphQL server may reject without it: <c>GET</c> requests and multipart uploads. They have it by default.
+    /// </summary>
+    /// <remarks>
+    /// Set it to <see langword="false"/> in a client hosted in a browser when the CORS policy of the server does not allow the
+    /// header, and send one that the policy allows, such as <see cref="CsrfPreventionHeaders.ApolloRequirePreflight"/>, with the
+    /// headers of the requests or as a default header of the <see cref="HttpClient"/>.
+    /// </remarks>
+    member val SendPreflightHeader = true with get, set
+
     interface IDisposable with
         member _.Dispose() = if ownsInvoker then invoker.Dispose()

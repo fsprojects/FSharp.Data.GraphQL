@@ -11,6 +11,7 @@ open FSharp.Data.GraphQL.Server.AspNetCore.Giraffe
 open FSharp.Data.GraphQL.Server.AspNetCore
 open Microsoft.AspNetCore.Server.Kestrel.Core
 open Microsoft.AspNetCore.Builder
+open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.Configuration
 open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Hosting
@@ -20,7 +21,7 @@ open System.Text.Json
 
 type Startup private () =
     // Factory for object holding request-wide info. You define Root somewhere else.
-    let rootFactory () : Root =
+    let rootFactory (_ : HttpContext) : Root =
         { RequestId = Guid.NewGuid().ToString() }
 
     new (configuration: IConfiguration) as this =
@@ -44,7 +45,7 @@ type Startup private () =
             .UseGiraffeErrorHandler(errorHandler)
             .UseWebSockets()
             .UseWebSocketsForGraphQL<Root>() // STEP 2: using the GraphQL websocket middleware
-            .UseGiraffe (HttpHandlers.handleGraphQL<Root>)
+            .UseGiraffe (HttpHandlers.graphQL<Root>)
 
     member val Configuration : IConfiguration = null with get, set
 
@@ -87,6 +88,41 @@ Don't forget to notify subscribers about new values:
 ```
 
 Finally run the server (e.g. make it listen at `localhost:8086`).
+
+### Cross-site request forgery (CSRF) prevention
+
+A browser sends some requests to another site without asking that site first through a [CORS preflight](https://developer.mozilla.org/en-US/docs/Glossary/Preflight_request), and with the cookies of that site: a `GET`, `HEAD` or `POST` request without custom headers whose `Content-Type` is missing or one of `application/x-www-form-urlencoded`, `multipart/form-data` and `text/plain`. A page of any other site could use such a request to run an operation on behalf of a user signed in to your API.
+
+Like Apollo Server's `csrfPrevention`, the GraphQL HTTP handler therefore rejects every request with such a `Content-Type`, without one, with several, or with one that is not a valid media type, with `400 Bad Request` and a GraphQL error whose `extensions.code` is `BAD_REQUEST`, unless it carries a non-empty value in one of these headers:
+
+* `GraphQL-Preflight`, which the GraphQL client provider of this library sends with its `GET` requests and file uploads, unless `GraphQLClientConnection.SendPreflightHeader` is `false`
+* `Apollo-Require-Preflight` and `X-Apollo-Operation-Name`, the headers Apollo Server accepts, so that clients written for it work unchanged
+
+A browser never sends a custom header to another site without a preflight, which your CORS policy then allows or refuses. The method of a request is not checked, since a middleware overriding the method from a form field, such as `UseHttpMethodOverride`, would turn a form posted from another site into a request with any method; only a CORS preflight itself, an `OPTIONS` request with the `Origin` and `Access-Control-Request-Method` headers, always passes, and the handler answers it with `204 No Content` without executing anything. A request with `Content-Type: application/json`, which is what most GraphQL clients send, is not affected. A client that sends file uploads (`multipart/form-data`) or introspects the schema through `GET` must send one of the headers, for example `GraphQL-Preflight: 1`. If browsers of other origins call your API, also allow that header in the CORS `Access-Control-Allow-Headers` response header.
+
+WebSocket connections are handled by the WebSocket middleware and are not checked. A browser opens a WebSocket connection to another site with the cookies of that site too, so a server that authenticates its WebSocket connections through cookies must check their `Origin` header itself.
+
+The protection is on by default. Configure it through `GraphQLOptions.CsrfPrevention`, either to accept other headers or to turn it off. Turn it off only when a page of another site gains nothing by sending requests through the browser of a user: your server must neither authenticate requests by anything that a browser attaches by itself, such as cookies, HTTP authentication or a TLS client certificate, nor rely on where it can be reached from, such as the local machine, an internal network or a list of allowed IP addresses.
+
+A header you accept must be one that makes a browser preflight the request, and only your clients may set it. Names a browser can send without a preflight, such as `Content-Type`, `Origin`, `X-Requested-With` or any `Sec-` header, are rejected with an `OptionsValidationException`. A header that a proxy in front of your server adds to the requests it forwards, such as `X-Forwarded-For` or `X-Request-ID`, would let forged requests through, and the server cannot tell that it comes from the proxy:
+
+```fsharp
+open System.Collections.Immutable
+open FSharp.Data.GraphQL
+
+services.AddGraphQL<Root> (
+    Schema.executor,
+    rootFactory,
+    // Accept only GraphQL-Preflight and a header of your application: CsrfPreventionHeaders comes from FSharp.Data.GraphQL
+    configure = fun options -> { options with CsrfPrevention = ValueSome { RequestHeaders = ImmutableHashSet.Create (CsrfPreventionHeaders.GraphQLPreflight, "X-My-App-Preflight") } }
+    // Or turn the protection off
+    // configure = fun options -> { options with CsrfPrevention = ValueNone }
+)
+```
+
+A custom `GraphQLRequestHandler<'Root>` that overrides `HandleAsync` without calling the base implementation should call `CheckCsrfPrevention ()` first and answer with its error: a `400 Bad Request` for a blocked request, or a `204 No Content` for a CORS preflight.
+
+The Giraffe `HttpHandlers.graphQL` and Oxpecker `HttpEndpoints.graphQL` helpers route only `GET` and `POST` requests, so a preflight never reaches the handler through them. Answer preflights with the ASP.NET Core CORS middleware (`UseCors`), registered before these endpoints, or cross-origin requests with custom headers will fail.
 
 There's a demo chat application backend in the `samples/chat-app` folder that showcases the use of `FSharp.Data.GraphQL.Server.AspNetCore` in a real-time application scenario, that is: with usage of GraphQL subscriptions (but not only).
 The tried and trusted `star-wars-api` also shows how to use subscriptions, but is a more basic example in that regard. As a side note, the implementation in `star-wars-api` was used as a starting point for the development of `FSharp.Data.GraphQL.Server.AspNetCore`.
