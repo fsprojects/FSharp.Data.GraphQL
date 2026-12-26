@@ -14,6 +14,7 @@ open System.Collections.Immutable
 open System.Text.Json
 open System.Text.Json.Serialization
 open System.Threading
+open System.Threading.Tasks
 open Xunit
 
 open FSharp.Data.GraphQL
@@ -97,13 +98,13 @@ let config = { SchemaConfig.Default with Types = [ dogType; catType ] }
 let executor =
     Executor<int>(Schema (nodeType, mutationType, subscriptionType, config))
 
-let execute (query : string) (variables : struct (string * string)[]) =
+let execute (query : string) (variables : struct (string * string)[]) : Task<GQLExecutionResult> = task {
     let variables =
         variables
         |> Seq.map (fun struct (name, json) -> KeyValuePair (name, JsonDocument.Parse(json).RootElement))
         |> ImmutableDictionary.CreateRange
-    executor.AsyncExecute (query, getMockInputContext, data = 0, variables = variables)
-    |> sync
+    return! executor.AsyncExecute (query, getMockInputContext, data = 0, variables = variables)
+}
 
 let toJson (data : obj) = JsonSerializer.Serialize (data, serializerOptions)
 
