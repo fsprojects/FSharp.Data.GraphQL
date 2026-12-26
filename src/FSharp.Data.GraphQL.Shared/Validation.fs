@@ -628,21 +628,42 @@ module Ast =
             let remembered = RememberedResults<SelectedField> (selectedFieldComparer)
             fun (selection : SelectionInfo) -> remembered.GetOrCheck (selectedField selection, selection.Path, check, selection)
 
-    /// Applies the check to the selections of one definition and to all the selections below them.
-    let private onSelectionsAndBelow (onSelection : SelectionInfo -> ValidationResult<GQLProblemDetails>) (selectionSet : SelectionInfo list) =
-        /// Applies the check to the selection and to everything that is selected below it
-        let rec traverseSelections selection =
-            (onSelection selection)
-            @@ (selection.SelectionSet
-                |> ValidationResult.collect traverseSelections)
+    /// <summary>
+    /// Checks the selections of one definition and all the selections below them: for the checks that cost no more than
+    /// remembering their results.
+    /// </summary>
+    /// <remarks>
+    /// A single collector gathers the errors of all the selections of the definition, a field before the fields under it, so
+    /// that they share the limit on errors: when the results of a field and of the fields under it are joined instead, every
+    /// level can find as many errors as it allows. Nor can a collector gather results that were made before it started: once
+    /// one of the collections that made them has found more errors than are reported, the others do not collect anything.
+    /// </remarks>
+    let private onSelectionsAndBelow (check : SelectionInfo -> ValidationResult<GQLProblemDetails>) (selectionSet : SelectionInfo list) =
+        seq {
+            // Not sized: how deep the walk goes is known only by the walk
+            let pending = Stack<SelectionInfo list> ()
+            pending.Push selectionSet
+            while pending.Count > 0 do
+                match pending.Pop () with
+                | [] -> ()
+                | selection :: rest ->
+                    if not rest.IsEmpty then
+                        pending.Push rest
+                    yield selection
+                    // The selections under the one that is checked come before those that follow it
+                    if not selection.SelectionSet.IsEmpty then
+                        pending.Push selection.SelectionSet
+        }
+        |> ValidationResult.collect check
 
-        selectionSet
-        |> ValidationResult.collect traverseSelections
-
-    let private onAllSelections (ctx : ValidationContext) (onSelection : SelectionInfo -> ValidationResult<GQLProblemDetails>) =
-        let check = checkOncePerField ctx onSelection
+    /// Checks every selection of the document
+    let private onEverySelection (ctx : ValidationContext) (check : SelectionInfo -> ValidationResult<GQLProblemDetails>) =
         ctx.Definitions
         |> ValidationResult.collect (fun def -> def.SelectionSet |> onSelectionsAndBelow check)
+
+    /// Checks every selected field of the document, each once however many fragment spreads select it
+    let private onAllSelections (ctx : ValidationContext) (onSelection : SelectionInfo -> ValidationResult<GQLProblemDetails>) =
+        onEverySelection ctx (checkOncePerField ctx onSelection)
 
     let rec private getFragSelectionSetInfo
         (visitedFragments : string list)
@@ -1417,11 +1438,10 @@ module Ast =
         ctx.Document.Definitions
         |> ValidationResult.collect (function
             | OperationDefinition def when def.OperationType = Subscription ->
-                // As in CollectFields, each fragment is collected once per operation,
-                // which also stops on fragment spread cycles, and fields are grouped by response name.
-                // The selections are walked depth first with a stack: a ring of fragments that each nest the spread of the
-                // next one deeply is within the document limits, and following its spreads by recursion would nest a call
-                // for every selection of the ring
+                // As in CollectFields, each fragment is collected once per operation, those that form a cycle included,
+                // and fields are grouped by response name.
+                // The selections are walked depth first with a stack: following the spreads by recursion would nest once
+                // for every fragment of a chain
                 // Not sized, these collections and the stack: a valid subscription has one response name, and the numbers of
                 // the fragments and of the nested selections are known only by the walk
                 let visitedFragments = HashSet<string> (StringComparer.Ordinal)
@@ -1487,22 +1507,6 @@ module Ast =
                     )
                 else
                     Success)
-
-    let private typesAreApplicable (parentType : IntrospectionType, fragmentType : IntrospectionType) =
-        let parentPossibleTypes =
-            parentType.PossibleTypes
-            |> ValueOption.defaultValue [||]
-            |> Seq.vchoose _.Name
-            |> Seq.append (Seq.singleton parentType.Name)
-            |> Set.ofSeq
-        let fragmentPossibleTypes =
-            fragmentType.PossibleTypes
-            |> ValueOption.defaultValue [||]
-            |> Seq.vchoose _.Name
-            |> Seq.append (Seq.singleton fragmentType.Name)
-            |> Set.ofSeq
-        let applicableTypes = Set.intersect parentPossibleTypes fragmentPossibleTypes
-        applicableTypes.Count > 0
 
     /// <summary>
     /// The results of comparing the pairs of selections for the checks of the field selection merging rule.
@@ -1975,30 +1979,26 @@ module Ast =
                 odef.SelectionSet
                 |> ValidationResult.collect (checkFragmentTypeExistenceInSelection fragmentDefinitions ctx.Schema path))
 
-    let rec private checkFragmentOnCompositeType (selection : SelectionInfo) =
-        let fragmentTypeValid =
-            match selection.FragmentType with
-            | ValueSome fragType ->
-                match fragType.Kind with
-                | TypeKind.UNION
-                | TypeKind.OBJECT
-                | TypeKind.INTERFACE -> Success
-                | _ when selection.FragmentSpreadName.IsSome ->
-                    AstError.AsResult (
-                        $"Fragment '%s{selection.FragmentSpreadName.Value}' has type kind %s{fragType.Kind.ToString ()}, but fragments can only be defined in UNION, OBJECT or INTERFACE types.",
-                        selection.Path
-                    )
-                | _ ->
-                    AstError.AsResult (
-                        $"Inline fragment has type kind %s{fragType.Kind.ToString ()}, but fragments can only be defined in UNION, OBJECT or INTERFACE types.",
-                        selection.Path
-                    )
-            | ValueNone -> Success
-        fragmentTypeValid
-        @@ (selection.SelectionSet
-            |> ValidationResult.collect checkFragmentOnCompositeType)
+    let private checkFragmentOnCompositeType (selection : SelectionInfo) =
+        match selection.FragmentType with
+        | ValueSome fragType ->
+            match fragType.Kind with
+            | TypeKind.UNION
+            | TypeKind.OBJECT
+            | TypeKind.INTERFACE -> Success
+            | _ when selection.FragmentSpreadName.IsSome ->
+                AstError.AsResult (
+                    $"Fragment '%s{selection.FragmentSpreadName.Value}' has type kind %s{fragType.Kind.ToString ()}, but fragments can only be defined in UNION, OBJECT or INTERFACE types.",
+                    selection.Path
+                )
+            | _ ->
+                AstError.AsResult (
+                    $"Inline fragment has type kind %s{fragType.Kind.ToString ()}, but fragments can only be defined in UNION, OBJECT or INTERFACE types.",
+                    selection.Path
+                )
+        | ValueNone -> Success
 
-    let internal validateFragmentsOnCompositeTypes (ctx : ValidationContext) = onAllSelections ctx checkFragmentOnCompositeType
+    let internal validateFragmentsOnCompositeTypes (ctx : ValidationContext) = onEverySelection ctx checkFragmentOnCompositeType
 
     let internal validateFragmentsMustBeUsed (ctx : ValidationContext) =
         /// The names of the fragments that the selection spreads, at any depth, added to the given ones
@@ -2030,7 +2030,7 @@ module Ast =
                 AstError.AsResult
                     $"Fragment '%s{def.Name.Value}' is not used in any operation in the document. Fragments must be used in at least one operation.")
 
-    let rec private fragmentSpreadTargetDefinedInSelection (fragmentDefinitionNames : string list) (path : FieldPath) =
+    let rec private fragmentSpreadTargetDefinedInSelection (fragmentDefinitionNames : HashSet<string>) (path : FieldPath) =
         function
         | Field field ->
             let path = box field.AliasOrName :: path
@@ -2040,13 +2040,20 @@ module Ast =
             frag.SelectionSet
             |> ValidationResult.collect (fragmentSpreadTargetDefinedInSelection fragmentDefinitionNames path)
         | FragmentSpread spread ->
-            if List.contains spread.Name fragmentDefinitionNames then
+            if fragmentDefinitionNames.Contains spread.Name then
                 Success
             else
                 AstError.AsResult ($"Fragment spread '%s{spread.Name}' refers to a non-existent fragment definition in the document.", path)
 
     let internal validateFragmentSpreadTargetDefined (ctx : ValidationContext) =
-        let fragmentDefinitionNames = ctx.FragmentDefinitions |> List.vchoose _.Name
+        let fragmentDefinitionNames =
+            HashSet<string> (
+                ctx.Definitions
+                |> Seq.vchoose (function
+                    | FragmentDefinitionInfo fragment -> fragment.Name
+                    | OperationDefinitionInfo _ -> ValueNone),
+                StringComparer.Ordinal
+            )
         ctx.Document.Definitions
         |> ValidationResult.collect (function
             | FragmentDefinition frag ->
@@ -2072,12 +2079,60 @@ module Ast =
                 Success
         )
 
-    let private checkFragmentSpreadIsPossibleInSelection (selection : SelectionInfo) =
+    /// <summary>
+    /// The names of the types that an object of a type can be taken for: the type itself and its possible types.
+    /// </summary>
+    /// <remarks>
+    /// An interface may have thousands of possible types, so they are listed once for every type of the schema, and compared
+    /// once with those of another type, instead of for every fragment.
+    /// </remarks>
+    [<Sealed>]
+    type private PossibleTypeNames () =
+        // Not sized: only the types that fragments are on are listed, and only the pairs of them are compared
+        let namesByType = Dictionary<string, HashSet<string>> (StringComparer.Ordinal)
+        let overlaps = Dictionary<struct (string * string), bool> ()
+
+        let namesOf (introspectionType : IntrospectionType) =
+            match namesByType.TryGetValue introspectionType.Name with
+            | true, names -> names
+            | false, _ ->
+                let possibleTypes = introspectionType.PossibleTypes |> ValueOption.defaultValue [||]
+                let names = HashSet.ordinalNames (possibleTypes.Length + 1)
+                names.Add introspectionType.Name |> ignore
+                for possibleType in possibleTypes do
+                    possibleType.Name
+                    |> ValueOption.iter (names.Add >> ignore)
+                namesByType.Add (introspectionType.Name, names)
+                names
+
+        /// Whether an object can be of both types
+        member _.Overlap (first : IntrospectionType, second : IntrospectionType) =
+            // Two types overlap in either order, so a pair has one entry
+            let pair =
+                if String.CompareOrdinal (first.Name, second.Name) <= 0 then
+                    struct (first.Name, second.Name)
+                else
+                    struct (second.Name, first.Name)
+            match overlaps.TryGetValue pair with
+            | true, overlap -> overlap
+            | false, _ ->
+                let first = namesOf first
+                let second = namesOf second
+                // The set given to Overlaps is gone through, so it is the smaller one
+                let overlap =
+                    if first.Count < second.Count then
+                        second.Overlaps first
+                    else
+                        first.Overlaps second
+                overlaps.Add (pair, overlap)
+                overlap
+
+    let private checkFragmentSpreadIsPossibleInSelection (possibleTypes : PossibleTypeNames) (selection : SelectionInfo) =
         let parentType = selection.ParentType
         match selection.FragmentType with
         | ValueSome fragmentType when
             fragmentType.Name <> parentType.Name
-            && not (typesAreApplicable (parentType, fragmentType))
+            && not (possibleTypes.Overlap (parentType, fragmentType))
             ->
             AstError.AsResult (
                 $"Fragment type condition '%s{fragmentType.Name}' is not applicable to the parent type of the field '%s{parentType.Name}'.",
@@ -2085,7 +2140,9 @@ module Ast =
             )
         | _ -> Success
 
-    let internal validateFragmentSpreadIsPossible (ctx : ValidationContext) = onAllSelections ctx checkFragmentSpreadIsPossibleInSelection
+    let internal validateFragmentSpreadIsPossible (ctx : ValidationContext) =
+        let possibleTypes = PossibleTypeNames ()
+        onAllSelections ctx (checkFragmentSpreadIsPossibleInSelection possibleTypes)
 
     let private canNotCoerceError (path : FieldPath) (argName : string) =
         AstError.AsResult (
@@ -3853,8 +3910,7 @@ module Ast =
             | TypeKind.LIST -> true
             | TypeKind.NON_NULL -> typeRef.OfType |> ValueOption.exists isList
             | _ -> false
-
-        onAllSelections ctx (fun selection ->
+        onEverySelection ctx (fun selection ->
             if selection.Field.Directives |> List.exists (fun directive -> directive.Name = "stream") then
                 match selection.FieldType with
                 | ValueSome fieldType when isList fieldType -> Success
