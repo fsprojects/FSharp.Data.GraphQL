@@ -591,17 +591,17 @@ let private valueInputField<'Value> (name : string) (value : InputFieldDef) =
 let private objectOptionInputSchema =
     lazy
         createSchema [
-            valueInputField<obj option> "options" (Define.Input ("value", Nullable objectOptionType))
-            valueInputField<obj option> "valueOptions" (Define.Input ("value", Nullable objectValueOptionType))
+            valueInputField<option<obj>> "options" (Define.Input ("value", Nullable objectOptionType))
+            valueInputField<option<obj>> "valueOptions" (Define.Input ("value", Nullable objectValueOptionType))
             valueInputField<voption<obj>> "optionsInValueOptions" (Define.Input ("value", StructNullable objectOptionType))
-            valueInputField<obj option> "itemOptions" (Define.Input ("value", Nullable itemOptionType))
+            valueInputField<option<obj>> "itemOptions" (Define.Input ("value", Nullable itemOptionType))
             // The parameter is a value option, while the definition of the field is an option
             valueInputField<voption<obj>> "optionsForValueOptions" (Define.Input ("value", Nullable objectOptionType))
             valueInputField<option<option<int>>> "maybeNumbers" (Define.Input ("value", Nullable maybeNumberType))
-            valueInputField<obj option> "defaulted" (Define.Input ("value", Nullable objectOptionType, defaultValue = Some (box 5)))
+            valueInputField<option<obj>> "defaulted" (Define.Input ("value", Nullable objectOptionType, defaultValue = Some (box 5)))
             inputField
                 "skippable"
-                (Define.InputObject<SkippableValueInput<obj option>> (
+                (Define.InputObject<SkippableValueInput<option<obj>>> (
                     "skippableInput",
                     [ Define.SkippableInput ("value", Nullable objectOptionType) ]
                 ))
