@@ -126,31 +126,51 @@ let rec private abstractionInfo (ctx : PlanningContext) (parentDef : AbstractDef
                 // This is valid and should return an empty map (no fields for this type condition).
                 Map.empty
 
-let private directiveIncluder (directive: Directive) : Includer =
+/// <summary>
+/// The value of the <c>if</c> argument of a <c>@skip</c> or <c>@include</c> directive given by a variable.
+/// </summary>
+/// <remarks>
+/// The variable can be <see langword="null"/> although the argument cannot: validation allows a nullable variable there when
+/// it has a default value, and a request may still pass <see langword="null"/> for it.
+/// </remarks>
+let private conditionOfVariable (directiveName : string) (variableName : string) : Includer =
     fun variables ->
-        match directive.If.Value with
-        | VariableName vname -> Ok <| downcast variables.[vname]
-        | other -> coerceBoolInput (InlineConstant other)
+        match variables.TryGetValue variableName with
+        | true, (:? bool as value) -> Ok value
+        | _ ->
+            let error = {
+                CoercionError.InputSource = Unknown
+                Message = $"Argument 'if' of directive '@%s{directiveName}' must not be null, but variable '$%s{variableName}' is null."
+                ErrorKind = InputCoercion
+                Path = []
+                FieldErrorDetails = ValueNone
+            }
+            Error [ error :> IGQLError ]
+
+let private directiveIncluder (directive : Directive) : Includer =
+    match directive.If.Value with
+    | VariableName variableName -> conditionOfVariable directive.Name variableName
+    | literal -> fun _ -> coerceBoolInput (InlineConstant literal)
 
 let private incl: Includer = fun _ -> Ok true
-let private excl: Includer = fun _ -> Ok false
-let private getIncluder (directives: Directive list) parentIncluder : Includer =
-    directives
-    |> List.fold (fun acc directive ->
-        match directive.Name with
-        | "skip" ->
-            fun vars -> result {
-                let! accValue = acc vars
-                let! skipValue = directiveIncluder directive vars
-                return accValue && not(skipValue)
-            }
-        | "include" ->
-            fun vars -> result {
-                let! accValue = acc vars
-                let! includeValue = directiveIncluder directive vars
-                return accValue && includeValue
-            }
-        | _ -> acc) parentIncluder
+
+let private getIncluder (directives : Directive list) (parentIncluder : Includer) : Includer =
+    /// The includer restricted by the directives of the name, which include the selection when their condition has the given value
+    let restrict (directiveName : string) (includedWhen : bool) (includer : Includer) : Includer =
+        directives
+        |> Seq.filter (fun directive -> directive.Name = directiveName)
+        |> Seq.map directiveIncluder
+        |> Seq.fold
+            (fun (includer : Includer) condition ->
+                fun variables ->
+                    match includer variables with
+                    | Ok true -> condition variables |> Result.map (fun value -> value = includedWhen)
+                    // What is excluded already stays excluded, so the variable is not looked at: it may be null
+                    | excludedOrError -> excludedOrError)
+            includer
+    // @skip is looked at before @include, whichever of them is written first: a selection that @skip excludes is not
+    // asked about its @include, whose variable may be null
+    parentIncluder |> restrict "skip" false |> restrict "include" true
 
 let private doesFragmentTypeApply (schema: ISchema) fragment (objectType: ObjectDef) =
     match fragment.TypeCondition with

@@ -66,6 +66,8 @@
     <Compile Include="PlanningTests.fs" />
     <Compile Include="PropertyTrackerTests.fs" />
     <Compile Include="ExecutionTests.fs" />
+    <Compile Include="CollectFieldsTests\Common.fs" />
+    <Compile Include="CollectFieldsTests\DirectiveVariableTests.fs" />
     <Compile Include="ExecutorMiddlewareTests.fs" />
     <Compile Include="MutationTests.fs" />
     <Compile Include="ResolveTests.fs" />
