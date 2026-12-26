@@ -8,6 +8,7 @@ open System
 open System.Collections.Generic
 open System.Globalization
 open System.Text
+open System.Text.Json.Serialization
 open FParsec
 open FSharp.Data.GraphQL.Ast
 open FsToolkit.ErrorHandling
@@ -556,25 +557,42 @@ let internal tryFindNestingViolation (maxDepth : int) (query : string) : struct 
         | _ -> index <- index + 1
     violation
 
+/// The request error of a document that is not valid GraphQL, with the place that the message names
+let private syntaxError (message : string) (line : int) (column : int) = {
+    GQLProblemDetails.CreateWithKind (message, ErrorKind.Syntax) with
+        Locations = Include [ { Line = line; Column = column } ]
+}
+
 /// Formats the nesting violation the way FParsec formats a syntax error
-let private nestingErrorMessage (struct (line : int, column : int)) =
-    $"Error in Ln: %i{line} Col: %i{column}\nThe document is nested deeper than %i{DocumentLimitsDefaults.MaxNestingDepth} braces, brackets and parentheses."
+let private nestingError (struct (line : int, column : int)) =
+    let message =
+        $"Error in Ln: %i{line} Col: %i{column}\nThe document is nested deeper than %i{DocumentLimitsDefaults.MaxNestingDepth} braces, brackets and parentheses."
+    syntaxError message line column
+
+/// <summary>
+/// Parses a GraphQL document, returning the request error to answer the client with when the document is not valid GraphQL
+/// or is nested too deeply.
+/// </summary>
+/// <remarks>
+/// The executor and the HTTP handler answer with this error, and <see cref="parse"/> and <see cref="tryParse"/> report its
+/// message, so that a syntax error is the same wherever it is reported.
+/// </remarks>
+/// <param name="query">The text of the document.</param>
+let internal tryParseOrRequestError (query : string) : Result<Document, GQLProblemDetails> =
+    match tryFindNestingViolation DocumentLimitsDefaults.MaxNestingDepth query with
+    | ValueSome position -> Result.Error (nestingError position)
+    | ValueNone ->
+        match run documents query with
+        | Success (document, _, _) -> Result.Ok document
+        | Failure (message, error, _) ->
+            Result.Error (syntaxError message (int error.Position.Line) (int error.Position.Column))
 
 /// <summary>Parses a GraphQL Document. Throws exception on invalid formats.</summary>
 /// <exception cref="T:System.FormatException">The document is not valid GraphQL or is nested too deeply.</exception>
 let parse query =
-    match tryFindNestingViolation DocumentLimitsDefaults.MaxNestingDepth query with
-    | ValueSome position -> raise (FormatException (nestingErrorMessage position))
-    | ValueNone ->
-        match run documents query with
-        | Success (result, _, _) -> result
-        | Failure (errorMsg, _, _) -> raise (FormatException (errorMsg))
+    match tryParseOrRequestError query with
+    | Result.Ok document -> document
+    | Result.Error error -> raise (FormatException error.Message)
 
 /// Parses a GraphQL Document, returning the error message when the document is not valid GraphQL or is nested too deeply.
-let tryParse query =
-    match tryFindNestingViolation DocumentLimitsDefaults.MaxNestingDepth query with
-    | ValueSome position -> Result.Error (nestingErrorMessage position)
-    | ValueNone ->
-        match run documents query with
-        | Success (result, _, _) -> Result.Ok result
-        | Failure (errorMsg, _, _) -> Result.Error errorMsg
+let tryParse query = tryParseOrRequestError query |> Result.mapError _.Message

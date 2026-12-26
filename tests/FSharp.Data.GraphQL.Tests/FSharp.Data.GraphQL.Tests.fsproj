@@ -61,6 +61,7 @@
     <Compile Include="ParserTests\Common.fs" />
     <Compile Include="ParserTests\ParserTests.fs" />
     <Compile Include="ParserTests\LimitsTests.fs" />
+    <Compile Include="ParserTests\SyntaxErrorTests.fs" />
     <Compile Include="SchemaTests.fs" />
     <Compile Include="IntrospectionTests.fs" />
     <Compile Include="PlanningTests.fs" />

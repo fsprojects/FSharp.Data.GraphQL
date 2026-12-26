@@ -184,7 +184,7 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
 
         let checkAnonymousFieldsOnly (ctx : HttpContext) = taskResult {
             let! gqlRequest = ctx.TryBindJsonAsync<GQLRequestContent>(GQLRequestContent.expectedJSON)
-            let! ast = Parser.parseOrIResult ctx.Request.Path.Value gqlRequest.Query
+            let! ast = Parser.parseOrIResult gqlRequest.Query
             // No operation can have an empty name, and clients send one for no name
             let operationName =
                 gqlRequest.OperationName

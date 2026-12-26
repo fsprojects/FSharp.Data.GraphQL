@@ -65,6 +65,8 @@ type ErrorKind =
     | InputObjectValidation
     /// GraphQL field execution
     | Execution
+    /// GraphQL document parsing, including the limits of the parser
+    | Syntax
 
 module IGQLError =
     let create message = { new IGQLError with member _.Message = message }
