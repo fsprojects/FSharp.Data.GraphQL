@@ -291,6 +291,7 @@ type Schema<'Root> (query: ObjectDef<'Root>, [<Struct>] ?mutation: ObjectDef<'Ro
     let introspectDirective (namedTypes: Map<string, IntrospectionTypeRef>) (directive: DirectiveDef) : IntrospectionDirective =
         { Name = directive.Name
           Description = directive.Description
+          IsRepeatable = directive.IsRepeatable
           Locations = locationToList directive.Locations
           Args = directive.Args |> Array.map (introspectInput namedTypes) }
 

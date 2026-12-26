@@ -214,6 +214,7 @@ let ``Introspection schema must be serializable back and forth using json`` () =
         directives {
           name
           description
+          isRepeatable
           locations
           args {
             ...InputValue
@@ -851,6 +852,19 @@ let ``Introspection executes an introspection query`` () =
                                       "isDeprecated", upcast false
                                       "deprecationReason", null];
                                  upcast NameValueLookup.ofList [
+                                      "name", upcast "isRepeatable"
+                                      "description", null
+                                      "args", upcast []
+                                      "type", upcast NameValueLookup.ofList [
+                                              "kind", upcast "NON_NULL"
+                                              "name", null
+                                              "ofType", upcast NameValueLookup.ofList [
+                                                      "kind", upcast "SCALAR"
+                                                      "name", upcast "Boolean"
+                                                      "ofType", null]]
+                                      "isDeprecated", upcast false
+                                      "deprecationReason", null];
+                                 upcast NameValueLookup.ofList [
                                       "name", upcast "locations"
                                       "description", null
                                       "args", upcast []
@@ -1450,6 +1464,7 @@ let ``Introspection executes an introspection query`` () =
                     box <| NameValueLookup.ofList [
                          "name", upcast "include"
                          "description", upcast "Directs the executor to include this field or fragment only when the `if` argument is true."
+                         "isRepeatable", upcast false
                          "locations", upcast [
                                  box <| "FIELD";
                                  upcast "FRAGMENT_SPREAD";
@@ -1469,6 +1484,7 @@ let ``Introspection executes an introspection query`` () =
                     upcast NameValueLookup.ofList [
                          "name", upcast "skip"
                          "description", upcast "Directs the executor to skip this field or fragment when the `if` argument is true."
+                         "isRepeatable", upcast false
                          "locations", upcast [
                                  box <| "FIELD";
                                  upcast "FRAGMENT_SPREAD";
@@ -1488,6 +1504,7 @@ let ``Introspection executes an introspection query`` () =
                     upcast NameValueLookup.ofList [
                         "name", upcast "defer"
                         "description", upcast "Defers the resolution of this field or fragment"
+                        "isRepeatable", upcast false
                         "locations", upcast [
                             box <| "FIELD";
                             upcast "FRAGMENT_SPREAD";
@@ -1515,6 +1532,7 @@ let ``Introspection executes an introspection query`` () =
                     upcast NameValueLookup.ofList [
                         "name", upcast "stream"
                         "description", upcast "Streams the resolution of this field or fragment"
+                        "isRepeatable", upcast false
                         "locations", upcast [ box <| "FIELD"; ]
                         "args", upcast [
                             box <| NameValueLookup.ofList [
@@ -1547,12 +1565,42 @@ let ``Introspection executes an introspection query`` () =
                     upcast NameValueLookup.ofList [
                         "name", upcast "live"
                         "description", upcast "Subscribes for live updates of this field or fragment"
+                        "isRepeatable", upcast false
                         "locations", upcast [
                             box <| "FIELD";
                             upcast "FRAGMENT_DEFINITION";
                             upcast "FRAGMENT_SPREAD";
                             upcast "INLINE_FRAGMENT";]
                         "args", upcast []]]]]
+    ensureDirect result <| fun data errors ->
+        empty errors
+        data |> equals (upcast expected)
+
+[<Fact>]
+let ``Introspection tells which directives are repeatable`` () =
+    let root = Define.Object("Query", [ Define.Field("onlyField", StringType, "The only field", [], fun _ _ -> "Only value") ])
+    let tagDirective : DirectiveDef =
+        { Name = "tag"; Description = ValueNone; IsRepeatable = true; Locations = DirectiveLocation.FIELD; Args = [||] }
+    let config = { SchemaConfig.Default with Directives = tagDirective :: SchemaConfig.Default.Directives }
+    let schema = Schema(root, config = config)
+
+    let result = sync <| Executor(schema).AsyncExecute("{ __schema { directives { name isRepeatable } } }", getMockInputContext)
+
+    let directive (name : string) (isRepeatable : bool) =
+        box <| NameValueLookup.ofList [ "name", upcast name; "isRepeatable", upcast isRepeatable ]
+    let expected =
+        NameValueLookup.ofList [
+            "__schema", upcast NameValueLookup.ofList [
+                "directives", upcast [
+                    directive "tag" true
+                    directive "include" false
+                    directive "skip" false
+                    directive "defer" false
+                    directive "stream" false
+                    directive "live" false
+                ]
+            ]
+        ]
     ensureDirect result <| fun data errors ->
         empty errors
         data |> equals (upcast expected)

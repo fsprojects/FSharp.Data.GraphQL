@@ -117,6 +117,8 @@ module Introspection =
         Name : string
         /// Description of a target directive.
         Description : string voption
+        /// If true, the directive may be used repeatedly at a single location.
+        IsRepeatable : bool
         /// Array of AST locations, where it's valid to place target directive.
         Locations : DirectiveLocation[]
         /// Array of arguments, current directive can be parametrized with.
@@ -2125,6 +2127,9 @@ and DirectiveDef = {
     Name : string
     /// Optional directive description.
     Description : string voption
+    /// If true, the directive may be used repeatedly at a single location, possibly with different arguments.
+    /// Otherwise the validation rejects a document that repeats it there.
+    IsRepeatable : bool
     /// Directive location - describes, which part's of the query AST
     /// are valid places to include current directive to.
     Locations : DirectiveLocation
