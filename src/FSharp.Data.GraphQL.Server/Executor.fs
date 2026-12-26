@@ -191,7 +191,7 @@ type Executor<'Root>
         let operationName = operationName |> ValueOption.filter (not << String.IsNullOrEmpty)
         result {
             match Server.Ast.tryFindOperationByName operationName ast with
-            | Some operation ->
+            | ValueSome operation ->
                 let! rootDef =
                     match operation.OperationType with
                     | Query -> Ok schema.Query
@@ -227,7 +227,7 @@ type Executor<'Root>
                     return runMiddlewares _.PlanOperation planningCtx planOperation
                 with :? PlanMergeException as ex ->
                     return! Error <| [ GQLProblemDetails.CreateWithKind (ex.Message, ErrorKind.Validation) ]
-            | None ->
+            | ValueNone ->
                 let message =
                     match operationName with
                     | ValueSome name -> $"The document has no operation named '%s{name}'."

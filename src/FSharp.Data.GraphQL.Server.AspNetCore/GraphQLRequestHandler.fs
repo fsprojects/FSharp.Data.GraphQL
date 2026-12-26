@@ -202,14 +202,14 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
                 return IntrospectionQuery <| ValueNone
             else
                 match Ast.tryFindOperationByName operationName ast with
-                | None when operationName.IsSome || ast.Definitions |> List.exists _.IsOperationDefinition ->
+                | ValueNone when operationName.IsSome || ast.Definitions |> List.exists _.IsOperationDefinition ->
                     logger.LogTrace "Document does not have the operation that the request asks for"
                     // The executor finds none either and answers with the error
                     return createParsedContent () |> OperationQuery
-                | None ->
+                | ValueNone ->
                     logger.LogTrace "Document has no operation"
                     return IntrospectionQuery <| ValueNone
-                | Some op ->
+                | ValueSome op ->
                     if not (op.OperationType = Ast.Query) then
                         logger.LogTrace "Document operation is not of type Query"
                         return createParsedContent () |> OperationQuery
