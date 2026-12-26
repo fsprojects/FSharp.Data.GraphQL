@@ -20,21 +20,23 @@ jobs:
       pull-requests: write
 
     steps:
+    # A run keeps the artifacts of all its attempts, so after a rerun there are several with the same name.
+    # This action takes the newest of them, otherwise the results of a failed attempt would be published again.
     - name: Download event file
-      uses: dawidd6/action-download-artifact@v6
+      uses: actions/download-artifact@v8
       with:
-        run_id: ${{ github.event.workflow_run.id }}
+        run-id: ${{ github.event.workflow_run.id }}
+        github-token: ${{ github.token }}
         path: artifacts
         name: EventFile
 
     - name: Download test results
-      uses: dawidd6/action-download-artifact@v6
+      uses: actions/download-artifact@v8
       with:
-        run_id: ${{ github.event.workflow_run.id }}
+        run-id: ${{ github.event.workflow_run.id }}
+        github-token: ${{ github.token }}
         path: test-results
-        name: ^test-results-.*
-        name_is_regexp: true
-        if_no_artifact_found: warn
+        pattern: test-results-*
 
     - name: Resolve event file path
       id: event_file
