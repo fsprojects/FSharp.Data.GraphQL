@@ -1322,7 +1322,7 @@ let internal coerceVariables
                         VarDef = varDef
                         Input = jsonElement
                     }
-                    coerceVariableValue (ctx, inputContext)
+                    coerceVariable (ctx, inputContext)
                     |> attachInputSource (Variable varDef)
                 and! acc = acc
                 acc.Add (varDef.Name, value)
