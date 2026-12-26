@@ -3017,10 +3017,19 @@ module Ast =
     /// Almost no document has such a value, so the collections are created when the first one is found. The walks recurse as deep
     /// as the values nest, which validation limits to <see cref="DocumentLimitsDefaults.MaxNestingDepth"/> levels.
     /// </para>
+    /// <para>
+    /// The walks return no set of their own: they add to a set that the caller has created and reads afterwards, the same one for
+    /// all the values whose names it wants together, such as those of all the arguments of an operation. A set for each value that
+    /// is then merged into the one above it would copy the names once for each level of the lists and objects.
+    /// </para>
     /// </remarks>
     [<Sealed>]
     type private ValueVariables () =
+
+        /// The lists and objects that the walks over the budget have met, by reference: the names of one that is met again are remembered
         let mutable met : HashSet<obj> voption = ValueNone
+
+        /// The names of the variables in the lists and objects that were met again. A set is not changed once it is in here
         let mutable collected : Dictionary<obj, HashSet<string>> voption = ValueNone
 
         let tryFind (value : InputValue) =
@@ -3043,8 +3052,19 @@ module Ast =
                     values
             values.Add (heldBy value)
 
-        /// Adds the names of the variables in the value, walking each list and object once. The names of one that an earlier walk
-        /// met are remembered, unless this walk collects the names to remember already, which walks everything itself
+        /// <summary>
+        /// Adds the names of the variables in the value to <paramref name="names"/>, walking each list and object once.
+        /// </summary>
+        /// <param name="remembering">
+        /// Whether this walk collects names that are going to be remembered, and so walks everything itself. Any other walk
+        /// remembers the names of a list or an object that an earlier walk has met, and adds them from there.
+        /// </param>
+        /// <param name="walked">The lists and objects that this walk has entered, by reference. The walk adds to it.</param>
+        /// <param name="names">
+        /// The set that the walk fills: the one that the caller of <see cref="ValueVariables.AddTo"/> gave, or a new one that is
+        /// going to be remembered.
+        /// </param>
+        /// <param name="value">The value to look for variables in.</param>
         let rec add (remembering : bool) (walked : HashSet<obj>) (names : HashSet<string>) (value : InputValue) : unit =
             match value with
             | VariableName name -> names.Add name |> ignore
@@ -3060,7 +3080,11 @@ module Ast =
                     | _ -> ()
             | _ -> ()
 
-        /// The names of the variables in the list or the object, remembered for the walks that meet it later
+        /// <summary>
+        /// Collects the names of the variables in the list or the object, and remembers them for the walks that meet it later.
+        /// </summary>
+        /// <param name="value">The list or the object.</param>
+        /// <returns>The remembered set, which is only read from now on, to add its names to other sets.</returns>
         and remember (value : InputValue) : HashSet<string> =
             // Not sized, neither is the set of the walked: the names, lists and objects of the value are known only by walking it
             let names = HashSet<string> (StringComparer.Ordinal)
@@ -3076,8 +3100,26 @@ module Ast =
             sets.Add (heldBy value, names)
             names
 
-        /// Adds the names of the variables in the value, walking a list or an object along every path to it unless it was
-        /// collected, until the steps exceed WalkBudget, which leaves the rest alone. Returns the number of the steps
+        /// <summary>
+        /// Adds the names of the variables in the value to <paramref name="names"/>, walking a list or an object along every path
+        /// to it, unless its names are remembered.
+        /// </summary>
+        /// <remarks>
+        /// This is the cheap attempt that is enough for almost every value, as it keeps no record of where it has been. Once the
+        /// steps exceed <see cref="WalkBudget"/> it leaves the rest alone, and <paramref name="names"/> may lack some of the names.
+        /// The value is then walked from its start by <c>add</c>. The names that are in the set by then do no harm, as adding one
+        /// again changes nothing.
+        /// </remarks>
+        /// <param name="names">
+        /// The set that the walk fills, which is the one that the caller of <see cref="ValueVariables.AddTo"/> gave. It is changed in
+        /// place, and nothing else changes it during the walk.
+        /// </param>
+        /// <param name="steps">The number of the steps made before this value.</param>
+        /// <param name="value">The value to look for variables in.</param>
+        /// <returns>
+        /// The number of the steps made so far, those of this value included. It exceeds <see cref="WalkBudget"/> if the walk has
+        /// left something alone.
+        /// </returns>
         let rec walk (names : HashSet<string>) (steps : int) (value : InputValue) : int =
             if steps > WalkBudget then
                 steps
@@ -3099,7 +3141,12 @@ module Ast =
                         | _ -> steps + 1
                 | _ -> steps + 1
 
-        /// Adds the names of the variables in the value to the names
+        /// <summary>Adds the names of the variables that the value holds, at any depth, to a set of the caller.</summary>
+        /// <param name="names">
+        /// The set to add to, which is changed in place. It may hold names already: a caller that wants the names of several values
+        /// together passes the same set for each of them.
+        /// </param>
+        /// <param name="value">The value to look for variables in.</param>
         member _.AddTo (names : HashSet<string>, value : InputValue) =
             if walk names 0 value > WalkBudget then
                 // The set of the walked is not sized: how many lists and objects the value holds is known only by the walk
