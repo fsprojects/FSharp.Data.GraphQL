@@ -227,9 +227,15 @@ let ``A line terminator after a backslash in a string starts a new line`` () =
     Parser.tryFindNestingViolation 2 "\"\\\n{{{"
     |> equals (ValueSome (struct (2, 3)))
 
+/// <summary>
+/// <see cref="Parser.tryFindNestingViolation"/> returns the line and the column of the first bracket that is nested too deep.
+/// It skips strings, but it has to count the ends of the lines inside a block string, or the error names a wrong line.
+/// </summary>
+/// <remarks>
+/// The limit is 2 here, so the third bracket is reported. The string before it holds the ends of three lines, LF, CR and CRLF,
+/// so the bracket is on the fourth line.
+/// </remarks>
 [<Fact>]
 let ``The lines of a block string count for the position of a nesting violation`` () =
-    // The check reports the line and the column of the first bracket that is nested too deep, here the third one.
-    // The string before it holds the ends of three lines, LF, CR and CRLF, so the bracket is on the fourth line
     Parser.tryFindNestingViolation 2 "\"\"\"a\nb\rc\r\n\"\"\" {{{"
     |> equals (ValueSome (struct (4, 7)))
