@@ -196,8 +196,9 @@ type Executor<'Root>
                     // The document itself is the key, not its documentId: that is a hash code, which another document can share.
                     // The cache identifies the schema by its instance and by that of its introspection, which it can replace
                     // when it changes, instead of hashing the whole of it, so executors that share a cache never take the results
-                    // of each other's schemas
-                    let key = ValidationResultKey (schema, ast)
+                    // of each other's schemas. The result depends on the number of errors that it reports as well, so executors
+                    // with different limits do not get the results of each other either
+                    let key = ValidationResultKey (schema, ast, maxValidationErrors)
                     let producer = fun () -> Validation.Ast.validateDocumentAgainstSchemaWithMaxErrors maxValidationErrors schema ast
                     validationCache.GetOrAdd producer key
                 let planningCtx =

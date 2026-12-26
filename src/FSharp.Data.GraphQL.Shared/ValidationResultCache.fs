@@ -241,10 +241,11 @@ module private SchemaNumbering =
 /// </summary>
 /// <remarks>
 /// <para>
-/// Two keys are equal only when they are for the same schema instance, with the same introspection, and hold structurally
-/// equal documents, so a cache never serves the result of one document for another, nor the result for one schema for
-/// another. The introspection changes when a schema does, and two schemas can share one while their types differ in what it
-/// does not tell, such as the literals that a scalar accepts.
+/// Two keys are equal only when they are for the same schema instance, with the same introspection, hold structurally
+/// equal documents and are for the same number of reported errors, so a cache never serves the result of one document for
+/// another, nor the result for one schema for another, nor the errors that one executor reports for those of another. The
+/// introspection changes when a schema does, and two schemas can share one while their types differ in what it does not
+/// tell, such as the literals that a scalar accepts.
 /// </para>
 /// <para>
 /// Hash codes only bucket the keys: to find a key, a cache compares it with every key of the same hash code. If clients
@@ -273,6 +274,10 @@ type ValidationResultKey =
     /// introspection only
     val private schemaNumber : int64
 
+    /// The number of errors that the validation of the document reports, which its result depends on. It is not a part of the
+    /// hash code: a server uses a few such numbers at most, so it only has to tell a few keys of one document apart.
+    val private maxValidationErrors : int
+
     /// The validated document, compared structurally.
     val Document : Document
 
@@ -283,13 +288,14 @@ type ValidationResultKey =
 
     val private hashCode : int
 
-    private new (schemaNumber : int64, introspection : IntrospectionSchema, document : Document) =
+    private new (schemaNumber : int64, introspection : IntrospectionSchema, document : Document, maxValidationErrors : int) =
         let struct (documentHash, documentSize) = DocumentHashing.hashAndMeasure document
         let introspectionNumber = SchemaNumbering.numberOf introspection
         let hash = DocumentHashing.mix (DocumentHashing.mix documentHash (uint64 introspectionNumber)) (uint64 schemaNumber)
         {
             introspectionNumber = introspectionNumber
             schemaNumber = schemaNumber
+            maxValidationErrors = maxValidationErrors
             Document = document
             DocumentSize = documentSize
             hashCode = int hash ^^^ int (hash >>> 32)
@@ -298,16 +304,19 @@ type ValidationResultKey =
     /// <summary>Creates the key of the result of validating the document against the schema.</summary>
     /// <param name="schema">The schema the document is validated against.</param>
     /// <param name="document">The validated document.</param>
-    new (schema : Types.ISchema, document : Document) =
-        ValidationResultKey (SchemaNumbering.numberOf schema, schema.Introspected, document)
+    /// <param name="maxValidationErrors">The number of errors that the validation of the document reports.</param>
+    new (schema : Types.ISchema, document : Document, maxValidationErrors : int) =
+        ValidationResultKey (SchemaNumbering.numberOf schema, schema.Introspected, document, maxValidationErrors)
 
     /// <summary>
     /// Creates the key of the result of validating the document against a schema that is known by its introspection only,
-    /// such as the schema of a server on its client.
+    /// such as the schema of a server on its client. That validation reports
+    /// <see cref="DocumentLimitsDefaults.MaxValidationErrors"/> errors.
     /// </summary>
     /// <param name="schema">The introspection of the schema the document is validated against.</param>
     /// <param name="document">The validated document.</param>
-    new (schema : IntrospectionSchema, document : Document) = ValidationResultKey (0L, schema, document)
+    new (schema : IntrospectionSchema, document : Document) =
+        ValidationResultKey (0L, schema, document, DocumentLimitsDefaults.MaxValidationErrors)
 
     /// <summary>Creates a key with the given hash code, so that tests can make the keys of different documents collide.</summary>
     /// <param name="schema">The introspection of the schema the document is validated against.</param>
@@ -318,12 +327,16 @@ type ValidationResultKey =
         {
             introspectionNumber = SchemaNumbering.numberOf schema
             schemaNumber = 0L
+            maxValidationErrors = DocumentLimitsDefaults.MaxValidationErrors
             Document = document
             DocumentSize = documentSize
             hashCode = hashCode
         }
 
-    /// <summary>Indicates whether both keys are for the same schema instances and hold structurally equal documents.</summary>
+    /// <summary>
+    /// Indicates whether both keys are for the same schema instances and the same number of reported errors, and hold
+    /// structurally equal documents.
+    /// </summary>
     /// <param name="other">The key to compare with.</param>
     member key.Equals (other : ValidationResultKey | null) =
         match other with
@@ -332,6 +345,7 @@ type ValidationResultKey =
             key.hashCode = other.hashCode
             && key.introspectionNumber = other.introspectionNumber
             && key.schemaNumber = other.schemaNumber
+            && key.maxValidationErrors = other.maxValidationErrors
             // Requests with the same query text usually parse it again, which makes equal documents that are not the same instance
             && (obj.ReferenceEquals (key.Document, other.Document)
                 || EqualityComparer<Document>.Default.Equals (key.Document, other.Document))
@@ -412,7 +426,7 @@ type ValidationResultProducer = unit -> ValidationResult<GQLProblemDetails>
 type IValidationResultCache =
     /// <summary>Returns the cached result for the key, or caches and returns the result of the producer.</summary>
     /// <param name="producer">Validates the document of the key against its schema.</param>
-    /// <param name="key">The document and schema to get the validation result for.</param>
+    /// <param name="key">The document, the schema and the number of reported errors to get the validation result for.</param>
     abstract GetOrAdd : producer : ValidationResultProducer -> key : ValidationResultKey -> ValidationResult<GQLProblemDetails>
 
 /// <summary>
