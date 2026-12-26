@@ -89,14 +89,14 @@ type private OptionalConversions<'Item> () =
     override _.ToOption =
         function
         | null -> null
-        | item -> box (Some (unbox<'Item> item))
+        | item -> Some (unbox<'Item> item)
 
     override _.ToValueOption =
         function
-        | null -> box (ValueNone : voption<'Item>)
-        | item -> box (ValueSome (unbox<'Item> item))
+        | null -> (ValueNone : voption<'Item>)
+        | item -> ValueSome (unbox<'Item> item)
 
-    override _.OfOption = fun option -> box (unbox<option<'Item>> option).Value
+    override _.OfOption = fun option -> (unbox<option<'Item>> option).Value
 
     override _.OfValueOption =
         fun option ->

@@ -88,7 +88,7 @@ type ExecutorFactory<'Wrapper> () =
                     match value with
                     // The literal of a custom scalar is a text
                     | InlineConstant (Ast.StringValue text) ->
-                        Ok (unbox<'Wrapper> (Activator.CreateInstance (typeof<'Wrapper>, [| box (int text) |])))
+                        Ok (unbox<'Wrapper> (Activator.CreateInstance (typeof<'Wrapper>, int text)))
                     | _ -> Error []
                 Define.Scalar ("Wrapper", coerceInput, tryUnbox<'Wrapper>)
             let inputType = Define.InputObject<WrapperInput<'Wrapper>>("WrapperInput", [ Define.Input ("value", wrapperType) ])
@@ -101,7 +101,7 @@ type ExecutorFactory<'Wrapper> () =
                         [ Define.Input ("input", inputType) ],
                         fun ctx _ ->
                             let wrapper = (ctx.Arg<WrapperInput<'Wrapper>> "input").Value
-                            typeof<'Wrapper>.GetField("Number").GetValue (box wrapper) :?> int
+                            typeof<'Wrapper>.GetField("Number").GetValue wrapper :?> int
                     )
                 ]
             )
