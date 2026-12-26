@@ -1049,6 +1049,22 @@ fragment dogFragment on Dog { barkVolume }"""
     shouldPass |> equals Success
 
 [<Fact>]
+let ``Validation should check a fragment spread against the type of each selection set that spreads the fragment`` () =
+    // The field of the fragment is one object wherever the fragment is spread, so a check remembered for the field must not
+    // answer for another parent type
+    let possibleFirst = "{ pet { ...barks } human { ...barks } } fragment barks on Dog { barkVolume }"
+    let impossibleFirst = "{ human { ...barks } pet { ...barks } } fragment barks on Dog { barkVolume }"
+    let expectedFailureResult =
+        ValidationError [
+            (GQLProblemDetails.CreateValidationFor [ "human"; "barkVolume" ])
+                "Fragment type condition 'Dog' is not applicable to the parent type of the field 'Human'."
+        ]
+    for query in [| possibleFirst; impossibleFirst |] do
+        getContext query
+        |> Validation.Ast.validateFragmentSpreadIsPossible
+        |> equals expectedFailureResult
+
+[<Fact>]
 let ``Validation should grant that each input have a valid value`` () =
     let query1 =
         """fragment stringIntoInt on Arguments {

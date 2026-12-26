@@ -178,6 +178,23 @@ let ``Validation of many unknown arguments selected by many fragment spreads doe
     Assert.InRange (allocated, 0L, allocationBudget)
 
 [<Fact>]
+let ``Validation of duplicate arguments selected by many fragment spreads stays within the error limit`` () =
+    let arguments = String.Join (", ", Seq.replicate 5_000 "x: [1]")
+    let spreads = String.Join (" ", Seq.replicate 1_000 "...F")
+    let document = Parser.parse $"{{ %s{spreads} }} fragment F on Query {{ list(%s{arguments}) }}"
+    let struct (errors, allocated) =
+        runIsolated (fun () ->
+            allocatedBy (fun () ->
+                validateDocument introspectionSchema document
+                |> errorMessages
+            )
+        )
+    errors
+    |> Array.length
+    |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
+    Assert.InRange (allocated, 0L, allocationBudget)
+
+[<Fact>]
 let ``Validation reporting fifty thousand errors completes quickly`` () =
     let document = Parser.parse (unknownFieldsQuery 50_000)
     let errors =
