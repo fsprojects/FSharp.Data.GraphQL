@@ -25,7 +25,7 @@ let tryFindOperationByName operationName (astDoc: Ast.Document)  =
     let operations = astDoc.Definitions |> Seq.vchoose getOperation
     match operationName with
     | ValueSome _ -> operations |> Seq.vtryFind (fun operation -> operation.Name = operationName)
-    | ValueNone -> operations |> Seq.tryExactlyOne |> ValueOption.ofOption
+    | ValueNone -> operations |> Seq.vtryExactlyOne
 
 /// Determines if the operation contains fields beyond the allowed fields.
 /// And executes actions based on the result.
