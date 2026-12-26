@@ -63,11 +63,6 @@ let validate = Parser.parse >> validateDocument introspectionSchema
 let sharedLists (levels : int) (innermost : InputValue) =
     Seq.fold (fun (value : InputValue) _ -> ListValue [ value; value ]) innermost (seq { 1..levels })
 
-/// Generous enough for slow CI machines, yet far below the minutes or hours that an exponential validation takes
-let timeout = TimeSpan.FromSeconds 10.0
-
-let runIsolated (f : unit -> 'T) : 'T = runOnSmallStack timeout f
-
 let errorMessages (result : ValidationResult<GQLProblemDetails>) =
     match result with
     | ValidationError errors -> [| for error in errors -> error.Message |]

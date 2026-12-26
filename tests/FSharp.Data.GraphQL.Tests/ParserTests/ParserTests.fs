@@ -2,88 +2,14 @@
 /// Copyright (c) 2015-Mar 2016 Kevin Thompson @kthompson
 // Copyright (c) 2016 Bazinga Technologies Inc
 
-module FSharp.Data.GraphQL.Tests.ParserTests
+module FSharp.Data.GraphQL.Tests.ParserTests.ParserTests
 
 open System
 open Xunit
 open FSharp.Data.GraphQL.Ast
 open FSharp.Data.GraphQL.Parser
-
-let test ast query =
-    let result = parse query
-    equals ast result
-
-let docN definitions = { Document.Definitions = definitions }
-let doc1 definition = docN [ definition ]
-
-let namedQueryWithVariablesAndSelections name variables selections =
-    OperationDefinition { OperationType = Query
-                          Name = ValueSome name
-                          Directives = []
-                          VariableDefinitions = variables
-                          SelectionSet = selections }
-
-let namedQueryWithVariableAndSelection name variable selection = namedQueryWithVariablesAndSelections name [ variable ] [ selection ]
-let namedQueryWithSelections name = namedQueryWithVariablesAndSelections name []
-let namedQuerWithSelection name selection = namedQueryWithSelections name [ selection ]
-let queryWithSelections selections =
-    OperationDefinition { OperationType = Query
-                          Name = ValueNone
-                          Directives = []
-                          VariableDefinitions = []
-                          SelectionSet = selections }
-let queryWithSelection selection = queryWithSelections [ selection ]
-
-let arg name value = { Argument.Name = name; Value = value }
-let argInt name value = arg name (IntValue (int64 value))
-let argString name value = arg name (StringValue value)
-let argNull name = arg name NullValue
-let fieldWithNameAndArgsAndSelections name arguments selections =
-    Field { Name = name
-            Alias = ValueNone
-            Directives = []
-            Arguments = arguments
-            SelectionSet = selections }
-
-let fieldWithNameArgsAndSelection name arguments selection = fieldWithNameAndArgsAndSelections name arguments [ selection ]
-let fieldWithNameAndArgs name arguments = fieldWithNameAndArgsAndSelections name arguments []
-let fieldWithNameAndSelections name = fieldWithNameAndArgsAndSelections name []
-let fieldWithNameAndSelection name selection = fieldWithNameAndSelections name [ selection ]
-let field name = fieldWithNameAndSelections name []
-
-let withAlias alias x =
-    match x with
-    | Field f -> Field { f with Alias = ValueSome alias }
-    | _ -> x
-
-let fragment name typeCondition selections =
-    FragmentDefinition { Name = ValueSome name
-                         TypeCondition = ValueSome typeCondition
-                         Directives = []
-                         SelectionSet = selections }
-
-let fragmentWithCondAndSelection name typeCondition selection = fragment name typeCondition [ selection ]
-
-let inlieFragment typeCondition selections =
-    InlineFragment { Name = ValueNone
-                     TypeCondition = ValueSome typeCondition
-                     Directives = []
-                     SelectionSet = selections }
-
-let inlineFragmentWithCondAndSelection typeCondition selection = inlieFragment typeCondition [ selection ]
-
-let spreadWithDirectives name directives = FragmentSpread { Name = name; Directives = directives }
-
-let spreadWithDirective name directive = spreadWithDirectives name [ directive ]
-let spread name = spreadWithDirectives name []
-let varType list nullable name = NamedType name
-let valueType = varType false false
-let refType = varType false true
-let listType = varType true false
-
-let var vtype defaultValue name = { VariableName = name; Type = vtype; DefaultValue = defaultValue }
-let directive name arguments = { Directive.Name = name; Arguments = arguments }
-let directive1 name argument = directive name [ argument ]
+// After Parser, whose internal parsers have the names of some builders, such as field
+open FSharp.Data.GraphQL.Tests.ParserTests.Common
 
 [<Fact>]
 let ``Parser must parse empty query``() =
@@ -357,8 +283,10 @@ let private queryWithArgumentValue value =
 [<InlineData("-0", 0)>]
 [<InlineData("120", 120)>]
 [<InlineData("-120", -120)>]
-let ``Parser must parse integers`` (literal : string) (expected : int) =
-    test (queryWithArgumentValue (IntValue (int64 expected))) $"{{ rate(by: %s{literal}) }}"
+[<InlineData("9223372036854775807", Int64.MaxValue)>]
+[<InlineData("-9223372036854775808", Int64.MinValue)>]
+let ``Parser must parse integers`` (literal : string) (expected : int64) =
+    test (queryWithArgumentValue (IntValue expected)) $"{{ rate(by: %s{literal}) }}"
 
 let floats : TheoryData<string, float> =
     TheoryData<string, float> [|
@@ -370,12 +298,35 @@ let floats : TheoryData<string, float> =
         struct ("1.5e7", 15000000.0)
         struct ("1.5E-07", 0.00000015)
         struct ("-0.5e1", -5.0)
+        struct ("1.7976931348623157e308", Double.MaxValue)
+        struct ("-1.7976931348623157E+308", Double.MinValue)
+        struct ("1e-400", 0.0)
     |]
 
 [<Theory>]
 [<MemberData(nameof floats)>]
 let ``Parser must parse floats`` (literal : string) (expected : float) =
     test (queryWithArgumentValue (FloatValue expected)) $"{{ rate(by: %s{literal}) }}"
+
+[<Theory>]
+[<InlineData "9223372036854775808">]
+[<InlineData "-9223372036854775809">]
+let ``Parser must reject integers out of the 64-bit range`` (literal : string) =
+    // The grammar of GraphQL does not limit the size of a number. This parser does, as its syntax tree holds 64-bit numbers
+    let query = $"{{ rate(by: %s{literal}) }}"
+    let message = tryParse query |> wantError
+    Assert.Contains ($"The integer %s{literal} is out of the range of 64-bit integers.", message, StringComparison.Ordinal)
+    Assert.Throws<FormatException> (fun () -> parse query |> ignore)
+    |> ignore
+
+[<Theory>]
+[<InlineData "1e400">]
+[<InlineData "-1e400">]
+[<InlineData "1.5e400">]
+[<InlineData "-1.5E+400">]
+let ``Parser must reject floats out of the 64-bit range`` (literal : string) =
+    let message = tryParse $"{{ rate(by: %s{literal}) }}" |> wantError
+    Assert.Contains ($"The float %s{literal} is out of the range of 64-bit floating-point numbers.", message, StringComparison.Ordinal)
 
 [<Theory>]
 [<InlineData "-">]
@@ -405,6 +356,19 @@ let ``Parser must parse query with multiple arguments``() =
         profilePic(width: 100, height: 50)
       }
     }"""
+
+[<Fact>]
+let ``Parser must parse non-null and list types`` () =
+    let variables = [
+        var (NonNullType (NamedType "Int")) None "a"
+        var (NonNullType (ListType (NonNullType (NamedType "Int")))) None "b"
+        var (ListType (NamedType "Int")) None "c"
+    ]
+    let expected =
+        [ field "a" ]
+        |> queryWithVariablesAndSelections variables
+        |> doc1
+    test expected "query ($a: Int!, $b: [Int!]!, $c: [Int]) { a }"
 
 [<Fact>]
 let ``Parser must parse query with field alias``() =
