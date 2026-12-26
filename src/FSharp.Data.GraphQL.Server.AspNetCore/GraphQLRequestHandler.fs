@@ -142,17 +142,25 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
 
             GQLResponse.RequestError (documentId, errs)
 
-    /// Checks if the request contains a body
-    let checkIfHasBody (request : HttpRequest) = task {
-        if request.Body.CanSeek then
-            return (request.Body.Length > 0L)
+    /// Checks if the request contains a body. Reading the first byte is where the server first rejects a body
+    /// over its size limit, so that rejection is answered here with the status code the server gives.
+    let checkIfHasBody (request : HttpRequest) : Task<Result<bool, IResult>> = task {
+        if RequestBody.hasReadForm request then
+            return Ok true
         else
-            request.EnableBuffering ()
-            let body = request.Body
-            let buffer = Array.zeroCreate 1
-            let! bytesRead = body.ReadAsync (buffer, 0, 1)
-            body.Seek (0, SeekOrigin.Begin) |> ignore
-            return bytesRead > 0
+            try
+                // Other middleware may have enabled buffering already, which leaves nothing to do here. It may have read the body
+                // as well and left it at its end, so the body is read from its start. The length of a buffered body does not tell
+                // whether it is empty, as it is what was read of the body so far
+                request.EnableBuffering ()
+                let body = request.Body
+                body.Seek (0, SeekOrigin.Begin) |> ignore
+                let buffer = Array.zeroCreate 1
+                let! bytesRead = body.ReadAsync (buffer, 0, 1, ctx.RequestAborted)
+                body.Seek (0, SeekOrigin.Begin) |> ignore
+                return Ok (bytesRead > 0)
+            with RequestBody.UnreadableBody request problem ->
+                return Error problem
     }
 
     /// Execute default or custom introspection query
@@ -175,11 +183,14 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
     /// and lastly by parsing document AST for introspection operation definition.
     /// </summary>
     /// <remarks>
-    /// This consumes the request body: after JSON binding, the body stream position stays at its end,
-    /// so calling this more than once (e.g. once from a derived handler and again from
-    /// <see cref="HandleAsync"/>) will fail to bind the request on the second call.
+    /// The body is buffered and read from its start every time, so this may be called more than once, such as by a derived
+    /// handler before <see cref="HandleAsync"/> calls it again. The position of the body is at its end afterwards.
     /// </remarks>
-    /// <returns>Result of check of <see cref="OperationType"/></returns>
+    /// <returns>
+    /// Result of check of <see cref="OperationType"/>, or a problem details result when the request body cannot be
+    /// read as a GraphQL request: usually 400 for a malformed body or 413 for a body over a server or form limit.
+    /// Other status codes supplied by the host are preserved (see <see cref="HttpContextExtensions.TryBindJsonAsync"/>).
+    /// </returns>
     member _.CheckOperationType () = taskResult {
 
         let checkAnonymousFieldsOnly (ctx : HttpContext) = taskResult {
@@ -269,7 +280,9 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
         return (TypedResults.Ok response) :> IResult
     }
 
-    /// Handle the request and return the result
+    /// Handle the request and return the result: the GraphQL response, or a problem details result
+    /// (usually 400 or 413) when the request body cannot be read as a GraphQL request. Other status codes supplied
+    /// by the host or an overridden handler are preserved.
     abstract HandleAsync : unit -> Task<Result<IResult, IResult>>
 
     default handler.HandleAsync () : Task<Result<IResult, IResult>> = taskResult {

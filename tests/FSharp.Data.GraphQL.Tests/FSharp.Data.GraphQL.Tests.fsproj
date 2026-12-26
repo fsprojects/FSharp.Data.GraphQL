@@ -116,9 +116,17 @@
     <Compile Include="AstExtensionsTests.fs" />
     <Compile Include="LazyEnumerationExceptionTests.fs" />
     <Compile Include="AspNetCore/TestSchema.fs" />
+    <Compile Include="AspNetCore/RequestHandlerHelpers.fs" />
     <Compile Include="AspNetCore/InvalidMessageTests.fs" />
     <Compile Include="AspNetCore/SerializationTests.fs" />
     <Compile Include="AspNetCore/RequestHandlerExtensibilityTests.fs" />
+    <Compile Include="AspNetCore/RequestBodyTests/Common.fs" />
+    <Compile Include="AspNetCore/RequestBodyTests/ExecutionTests.fs" />
+    <Compile Include="AspNetCore/RequestBodyTests/FormFieldTests.fs" />
+    <Compile Include="AspNetCore/RequestBodyTests/UnreadableBodyTests.fs" />
+    <Compile Include="AspNetCore/RequestBodyTests/LimitTests.fs" />
+    <Compile Include="AspNetCore/RequestBodyTests/ServerFailureTests.fs" />
+    <Compile Include="AspNetCore/RequestBodyTests/InvalidContentTests.fs" />
     <Compile Include="AspNetCore/IncrementalDeliveryTests.fs" />
     <Compile Include="AspNetCore/IncrementalDeliveryEndToEndTests.fs" />
     <Compile Include="AspNetCore/SubscriptionWorkerTests.fs" />
