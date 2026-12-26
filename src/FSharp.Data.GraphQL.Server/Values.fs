@@ -196,6 +196,35 @@ let normalizeOptional (outputType : Type) value =
             | false, _ -> conversions.GetOrAdd (types, createConversion inputType outputType) value
 
 /// <summary>
+/// Creates the function that puts an item of a nullable list into the option, or into the value option, that the definition of
+/// the list has for its items.
+/// </summary>
+/// <remarks>
+/// The item is wrapped as it is, unlike by <see cref="normalizeOptional"/>: a value of a scalar of objects may be an option
+/// itself, which is not to be taken for the option of the definition or changed into it.
+/// </remarks>
+let private createNullableItemWrapper (itemType : Type) : objnull -> objnull =
+    let conversions = createOptionalConversions itemType.GenericTypeArguments[0]
+    let wrap =
+        if ReflectionHelper.isValueOptionType itemType then
+            conversions.ToValueOption
+        else
+            conversions.ToOption
+    function
+    | null -> wrap null
+    // A scalar may give the very option of the definition, which is the item then
+    | item when Type.(=) (item.GetType (), itemType) -> item
+    | item -> wrap item
+
+/// The wrappers of the items of nullable lists created so far, by the type that the definition of a list has for its items.
+let private nullableItemWrappers = ConcurrentDictionary<Type, objnull -> objnull> ()
+
+let private getNullableItemWrapper (itemType : Type) : objnull -> objnull =
+    match nullableItemWrappers.TryGetValue itemType with
+    | true, wrap -> wrap
+    | false, _ -> nullableItemWrappers.GetOrAdd (itemType, createNullableItemWrapper itemType)
+
+/// <summary>
 /// Creates the function that puts the value of a skippable field into the <see cref="T:System.Text.Json.Serialization.Skippable`1"/>
 /// that the constructor parameter has for it. The members of the type are looked up here, once for the parameter, and not for
 /// every value of the field.
@@ -918,7 +947,7 @@ let rec internal coerceVariableValue (ctx : CoerceVariableContext, inputContext 
             // An item of a nullable list is the option, or the value option, that the definition of the list has for its items
             let wrapItem =
                 if areItemsNullable then
-                    normalizeOptional innerDef.Type
+                    getNullableItemWrapper innerDef.Type
                 else
                     id
             let createItemArray (items : ICollection) = ReflectionHelper.createItemArray innerDef.Type items

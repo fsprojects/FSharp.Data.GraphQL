@@ -144,6 +144,45 @@ let ``Nullable items of a variable list must be built as the value options of it
     executeOn anyItemSchema.Value "query Items($values: [Any]!) { any(values: $values) }" """{ "values": ["a", null] }"""
     |> ensureData expected
 
+/// Its values are objects, and here options of numbers
+let private objectOptionType = defineNumberOption<obj> "ObjectOption" (fun number -> Some number)
+
+/// Its values are objects, and here value options of numbers
+let private objectValueOptionType = defineNumberOption<obj> "ObjectValueOption" (fun number -> ValueSome number)
+
+/// Its values are objects, and here the very options that a nullable list of them has for its items
+let private itemOptionType = defineNumberOption<obj> "ItemOption" (fun number -> Some (box number))
+
+/// The items are written with their cases, which tell whether the option that the scalar gives is kept as it is
+let private writtenItemsField (name : string) (itemsType : ListOfDef<'Item, list<'Item>>) =
+    Define.Field (name, StringType, "", [ Define.Input ("values", itemsType) ], fun ctx _ -> $"""%A{ctx.Arg<list<'Item>> "values"}""")
+
+let private objectOptionSchema =
+    lazy
+        createSchema [
+            writtenItemsField "options" (ListOf (Nullable objectOptionType))
+            writtenItemsField "valueOptions" (ListOf (Nullable objectValueOptionType))
+            writtenItemsField "optionsInValueOptions" (ListOf (StructNullable objectOptionType))
+            writtenItemsField "valueOptionsInValueOptions" (ListOf (StructNullable objectValueOptionType))
+            writtenItemsField "itemOptions" (ListOf (Nullable itemOptionType))
+        ]
+
+[<Theory>]
+[<InlineData("options", "ObjectOption", "[Some (Some 3); None]")>]
+[<InlineData("valueOptions", "ObjectValueOption", "[Some (ValueSome 3); None]")>]
+[<InlineData("optionsInValueOptions", "ObjectOption", "[ValueSome (Some 3); ValueNone]")>]
+[<InlineData("valueOptionsInValueOptions", "ObjectValueOption", "[ValueSome (ValueSome 3); ValueNone]")>]
+[<InlineData("itemOptions", "ItemOption", "[Some 3; None]")>]
+let ``An option that a scalar of objects gives must be wrapped unless it is the item of a variable list itself``
+    (field : string)
+    (scalar : string)
+    (expected : string)
+    =
+    let query = $"query Items($values: [%s{scalar}]!) {{ %s{field}(values: $values) }}"
+
+    executeOn objectOptionSchema.Value query """{ "values": ["3", null] }"""
+    |> ensureData (NameValueLookup.ofList [ field, upcast expected ])
+
 let private describeOptionalList<'Item, 'Collection when 'Collection :> seq<'Item>>
     (describeItems : seq<'Item> -> string)
     (items : option<'Collection>)
