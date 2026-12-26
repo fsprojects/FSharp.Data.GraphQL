@@ -418,3 +418,4 @@
 * Fixed `graphql-transport-ws` ignoring the `operationName` of a `subscribe` message, so that a client could not run one of several operations of a document
 * Fixed a request over HTTP for one of several operations failing when the operation selects only introspection fields, such as `A` of `query A { __typename } query B { hero { name } }`
 * Fixed an introspection query over HTTP losing its variables, so that `query ($name: String!) { __type(name: $name) { kind } }` was rejected for a missing variable
+* Fixed the `null` that a request passes for a variable with a default value in `@skip` or `@include` failing with `Object reference not set to an instance of an object`: the error now names the directive and the variable. `@skip` is looked at first, whichever of the two is written first, so a selection that `@skip` excludes does not fail on the variable of its `@include`
