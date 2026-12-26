@@ -96,6 +96,63 @@ type QueryStringPrintingOptions =
     /// Includes type names on selections by adding "__typename" meta field to them.
     | IncludeTypeNames = 1
 
+/// Builds the GraphQL string literal of a value, escaping the characters a GraphQL string cannot hold as they are.
+let private toStringLiteral (value : string) =
+    let sb = StringBuilder (value.Length + 2)
+    sb.Append '"' |> ignore
+    for c in value do
+        match c with
+        | '"' -> sb.Append "\\\"" |> ignore
+        | '\\' -> sb.Append "\\\\" |> ignore
+        | '\b' -> sb.Append "\\b" |> ignore
+        | '\f' -> sb.Append "\\f" |> ignore
+        | '\n' -> sb.Append "\\n" |> ignore
+        | '\r' -> sb.Append "\\r" |> ignore
+        | '\t' -> sb.Append "\\t" |> ignore
+        // The rest of the control characters are not allowed in a GraphQL string and must be escaped as code points
+        | c when c < ' ' -> sb.Append("\\u").Append ((int c).ToString ("X4", CultureInfo.InvariantCulture)) |> ignore
+        | c -> sb.Append c |> ignore
+    sb.Append '"' |> ignore
+    sb.ToString ()
+
+/// Appends items between the given pair of brackets, separated by commas, the way list and object literals are printed.
+let internal printCompound (sb : PaddedStringBuilder) (brackets : string) (printItem : 'Item -> unit) (items : 'Item list) =
+    match items with
+    | [] -> sb.Append (brackets)
+    | items ->
+        sb.Append (brackets.Substring (0, 1) + " ")
+        items
+        |> List.iteri (fun index item ->
+            if index > 0 then
+                sb.Append (", ")
+            printItem item)
+        sb.Append (" " + brackets.Substring (1, 1))
+
+/// Appends a field of an object literal.
+let internal printObjectField (sb : PaddedStringBuilder) (printValue : 'Value -> unit) (name : string, value : 'Value) =
+    sb.Append (name)
+    sb.Append (": ")
+    printValue value
+
+/// Appends the GraphQL literal of an input value to the builder.
+let rec private printInputValue (sb : PaddedStringBuilder) (value : InputValue) =
+    match value with
+    | IntValue x -> sb.Append (x.ToString (CultureInfo.InvariantCulture))
+    | FloatValue x -> sb.Append (x.ToString (CultureInfo.InvariantCulture))
+    | BooleanValue x -> sb.Append (if x then "true" else "false")
+    | StringValue x -> sb.Append (toStringLiteral x)
+    | EnumValue x -> sb.Append (x)
+    | NullValue -> sb.Append ("null")
+    | ListValue x -> printCompound sb "[]" (printInputValue sb) x
+    | ObjectValue x -> printCompound sb "{}" (printObjectField sb (printInputValue sb)) (Map.toList x)
+    | VariableName x -> sb.Append ("$" + x)
+
+/// Prints an input value as a GraphQL literal.
+let internal inputValueToQueryString (value : InputValue) =
+    let sb = PaddedStringBuilder ()
+    printInputValue sb value
+    sb.ToString ()
+
 type Document with
 
     /// <summary>
@@ -104,35 +161,7 @@ type Document with
     /// <param name="options">Specify custom printing voptions for the query string.</param>
     member x.ToQueryString ([<Optional; DefaultParameterValue (QueryStringPrintingOptions.None)>] options : QueryStringPrintingOptions) =
         let sb = PaddedStringBuilder ()
-        let withQuotes (s : string) = "\"" + s + "\""
-        let rec printValue x =
-            let printObjectValue (name, value) =
-                sb.Append (name)
-                sb.Append (": ")
-                printValue value
-            let printOne f n ov =
-                match n with
-                | 0 -> f ov
-                | _ ->
-                    sb.Append (", ")
-                    f ov
-            let printCompound braces f xs =
-                match xs with
-                | [] -> sb.Append (braces)
-                | xs ->
-                    sb.Append (braces.Substring (0, 1) + " ")
-                    List.iteri (printOne f) xs
-                    sb.Append (" " + braces.Substring (1, 1))
-            match x with
-            | IntValue x -> sb.Append (x.ToString (CultureInfo.InvariantCulture))
-            | FloatValue x -> sb.Append (x.ToString (CultureInfo.InvariantCulture))
-            | BooleanValue x -> sb.Append (if x then "true" else "false")
-            | StringValue x -> sb.Append (withQuotes x)
-            | EnumValue x -> sb.Append (x)
-            | NullValue -> sb.Append ("null")
-            | ListValue x -> printCompound "[]" printValue x
-            | ObjectValue x -> printCompound "{}" printObjectValue (Map.toList x)
-            | VariableName x -> sb.Append ("$" + x)
+        let printValue = printInputValue sb
         let printVariables (vdefs : VariableDefinition list) =
             let printVariable (vdef : VariableDefinition) =
                 sb.Append ("$")
