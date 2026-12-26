@@ -386,6 +386,53 @@ let ``Parser must reject malformed numbers`` (literal : string) =
     Assert.Throws<FormatException> (fun () -> parse $"{{ rate(by: %s{literal}) }}" |> ignore)
     |> ignore
 
+// The Unicode line (U+2028) and paragraph (U+2029) separators are not line terminators in GraphQL.
+// The tests build them from their codes because Fantomas would write an escape of them out as the raw character.
+
+[<Theory>]
+[<InlineData(0x2028)>]
+[<InlineData(0x2029)>]
+let ``Parser must not end a comment at a Unicode line or paragraph separator`` (separator : int) =
+    let expected = field "a" |> queryWithSelection |> doc1
+    test expected $"{{\n  a # note%c{char separator} b\n}}"
+
+[<Theory>]
+[<InlineData(0x2028)>]
+[<InlineData(0x2029)>]
+let ``Parser must keep a Unicode line or paragraph separator of a string`` (separator : int) =
+    let text = $"one%c{char separator}two"
+    test (queryWithArgumentValue (StringValue text)) $"{{ rate(by: \"%s{text}\") }}"
+
+[<Theory>]
+[<InlineData(0x2028, "{ a", " b }")>]
+[<InlineData(0x2029, "{ a", " b }")>]
+[<InlineData(0x2028, "", "{ a }")>]
+[<InlineData(0x2029, "", "{ a }")>]
+[<InlineData(0x2028, "{ a }", "")>]
+[<InlineData(0x2029, "{ a }", "")>]
+[<InlineData(0x2028, "query A { a }", "query B { b }")>]
+[<InlineData(0x2029, "query A { a }", "query B { b }")>]
+let ``Parser must reject a Unicode line or paragraph separator between tokens`` (separator : int) (before : string) (after : string) =
+    Assert.Throws<FormatException> (fun () -> parse $"%s{before}%c{char separator}%s{after}" |> ignore)
+    |> ignore
+
+[<Theory>]
+[<InlineData "???">]
+[<InlineData "}">]
+[<InlineData "b">]
+[<InlineData "\"text\"">]
+let ``Parser must reject text after the last definition`` (text : string) =
+    Assert.Throws<FormatException> (fun () -> parse $"{{ a }} %s{text}" |> ignore)
+    |> ignore
+
+[<Theory>]
+[<InlineData " , \r\n\t">]
+[<InlineData " # comment">]
+[<InlineData "\n# comment\n">]
+let ``Parser must skip ignored tokens after the last definition`` (ignoredTokens : string) =
+    let expected = field "a" |> queryWithSelection |> doc1
+    test expected $"{{ a }}%s{ignoredTokens}"
+
 [<Fact>]
 let ``Parser must parse query with multiple arguments``() =
     let profilePic =
