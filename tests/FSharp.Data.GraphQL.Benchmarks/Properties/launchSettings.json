@@ -16,6 +16,10 @@
       "commandName": "Project",
       "commandLineArgs": "--filter *SimpleExecutionWithMiddlewaresBenchmark*"
     },
+    "Optional inputs": {
+      "commandName": "Project",
+      "commandLineArgs": "--filter *Optional*"
+    },
     "Parsing": {
       "commandName": "Project",
       "commandLineArgs": "--filter *ParsingBenchmark*"

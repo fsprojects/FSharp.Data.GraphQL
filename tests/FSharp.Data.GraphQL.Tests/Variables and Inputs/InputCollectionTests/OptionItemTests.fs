@@ -102,53 +102,6 @@ let ``Nested nullable lists of nullable items of a variable must be built as the
     executeOn valueOptionSchema.Value query """{ "values": [[3, null], null, [2]] }"""
     |> ensureData expected
 
-// The results are compared as text, as it writes the case of a value option, which `string` of one leaves out
-let private convert (outputType : Type) (value : obj) = $"%A{Values.normalizeOptional outputType value}"
-
-[<Fact>]
-let ``Optional values must be converted between options and value options`` () =
-    Assert.Equal ("ValueSome 3", convert typeof<voption<int>> (Some 3))
-    // An option none is null
-    Assert.Equal ("ValueNone", convert typeof<voption<int>> null)
-    Assert.Equal ("Some 3", convert typeof<option<int>> (ValueSome 3))
-    Assert.Null (Values.normalizeOptional typeof<option<int>> (ValueNone : voption<int>))
-
-    // The wrappers are kept for the same kind, and are added to and taken off a plain value
-    Assert.Equal ("ValueSome 3", convert typeof<voption<int>> (ValueSome 3))
-    Assert.Equal ("Some 3", convert typeof<option<int>> (Some 3))
-    Assert.Equal ("ValueSome 3", convert typeof<voption<int>> 3)
-    Assert.Equal ("3", convert typeof<int> (ValueSome 3))
-    Assert.Equal ("3", convert typeof<int> (Some 3))
-
-    // An option is a value of the type obj, but it is still converted into the option of the other kind, and not wrapped by it
-    Assert.Equal ("ValueSome 3", convert typeof<voption<obj>> (Some (box 3)))
-    Assert.Equal ("Some 3", convert typeof<option<obj>> (ValueSome (box 3)))
-    Assert.Equal ("ValueSome 3", convert typeof<voption<obj>> (box 3))
-    Assert.Equal ("Some 3", convert typeof<option<obj>> (box 3))
-
-[<Fact>]
-let ``An option that a scalar gives must be put into the option that holds it and taken out of it`` () =
-    // The type of a scalar may be an option, so the option of its nullable definition is the option of an option
-    Assert.Equal ("Some (Some 3)", convert typeof<option<option<int>>> (Some 3))
-    Assert.Equal ("ValueSome (ValueSome 3)", convert typeof<voption<voption<int>>> (ValueSome 3))
-
-    // The option is taken out of the one that holds it when the definition is not nullable
-    Assert.Equal ("Some 3", convert typeof<option<int>> (Some (Some 3)))
-    Assert.Equal ("ValueSome 3", convert typeof<voption<int>> (ValueSome (ValueSome 3)))
-
-    // The option that holds it may be of the other kind
-    Assert.Equal ("ValueSome (Some 3)", convert typeof<voption<option<int>>> (Some 3))
-    Assert.Equal ("Some (ValueSome 3)", convert typeof<option<voption<int>>> (ValueSome 3))
-
-    // Nothing is none, however many options the output type has
-    Assert.Null (Values.normalizeOptional typeof<option<option<int>>> null)
-
-[<Fact>]
-let ``An option must stay as it is when the output option holds nothing of it`` () =
-    // An option of a text does not hold an option of a number
-    Assert.Equal ("Some 3", convert typeof<option<option<string>>> (Some 3))
-    Assert.Equal ("ValueSome 3", convert typeof<voption<voption<string>>> (ValueSome 3))
-
 /// A scalar whose values are objects, which an option is a value of as well
 let private anyType =
     Define.Scalar<obj> (
@@ -190,6 +143,45 @@ let ``Nullable items of a variable list must be built as the value options of it
     |> ensureData expected
     executeOn anyItemSchema.Value "query Items($values: [Any]!) { any(values: $values) }" """{ "values": ["a", null] }"""
     |> ensureData expected
+
+/// Its values are objects, and here options of numbers
+let private objectOptionType = defineNumberOption<obj> "ObjectOption" (fun number -> Some number)
+
+/// Its values are objects, and here value options of numbers
+let private objectValueOptionType = defineNumberOption<obj> "ObjectValueOption" (fun number -> ValueSome number)
+
+/// Its values are objects, and here the very options that a nullable list of them has for its items
+let private itemOptionType = defineNumberOption<obj> "ItemOption" (fun number -> Some (box number))
+
+/// The items are written with their cases, which tell whether the option that the scalar gives is kept as it is
+let private writtenItemsField (name : string) (itemsType : ListOfDef<'Item, list<'Item>>) =
+    Define.Field (name, StringType, "", [ Define.Input ("values", itemsType) ], fun ctx _ -> $"""%A{ctx.Arg<list<'Item>> "values"}""")
+
+let private objectOptionSchema =
+    lazy
+        createSchema [
+            writtenItemsField "options" (ListOf (Nullable objectOptionType))
+            writtenItemsField "valueOptions" (ListOf (Nullable objectValueOptionType))
+            writtenItemsField "optionsInValueOptions" (ListOf (StructNullable objectOptionType))
+            writtenItemsField "valueOptionsInValueOptions" (ListOf (StructNullable objectValueOptionType))
+            writtenItemsField "itemOptions" (ListOf (Nullable itemOptionType))
+        ]
+
+[<Theory>]
+[<InlineData("options", "ObjectOption", "[Some (Some 3); None]")>]
+[<InlineData("valueOptions", "ObjectValueOption", "[Some (ValueSome 3); None]")>]
+[<InlineData("optionsInValueOptions", "ObjectOption", "[ValueSome (Some 3); ValueNone]")>]
+[<InlineData("valueOptionsInValueOptions", "ObjectValueOption", "[ValueSome (ValueSome 3); ValueNone]")>]
+[<InlineData("itemOptions", "ItemOption", "[Some 3; None]")>]
+let ``An option that a scalar of objects gives must be wrapped unless it is the item of a variable list itself``
+    (field : string)
+    (scalar : string)
+    (expected : string)
+    =
+    let query = $"query Items($values: [%s{scalar}]!) {{ %s{field}(values: $values) }}"
+
+    executeOn objectOptionSchema.Value query """{ "values": ["3", null] }"""
+    |> ensureData (NameValueLookup.ofList [ field, upcast expected ])
 
 let private describeOptionalList<'Item, 'Collection when 'Collection :> seq<'Item>>
     (describeItems : seq<'Item> -> string)

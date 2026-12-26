@@ -25,6 +25,7 @@
     <Compile Include="ParsingBenchmark.fs" />
     <Compile Include="ExecutionBenchmark.fs" />
     <Compile Include="MiddlewareBenchmark.fs" />
+    <Compile Include="OptionalInputBenchmark.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
