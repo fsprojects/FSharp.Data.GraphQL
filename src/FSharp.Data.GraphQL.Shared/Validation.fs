@@ -799,10 +799,10 @@ module Ast =
     let private operationPath (operation : OperationDefinition) : FieldPath =
         operation.Name |> ValueOption.map box |> ValueOption.toList
 
-    /// The definition of the directive, when the schema has one. The rule of the defined directives reports the others
-    let private tryFindDirective (schemaInfo : SchemaInfo) (directive : Directive) =
+    /// The definition of the directive with this name, if the schema has one. The rule of the defined directives reports the others
+    let private tryFindDirective (schemaInfo : SchemaInfo) (directiveName : string) =
         schemaInfo.Directives
-        |> Array.vtryFind (fun definition -> definition.Name = directive.Name)
+        |> Array.vtryFind (fun definition -> definition.Name = directiveName)
 
     /// Checks each of the directives that the schema defines, with its definition
     let private onKnownDirectives
@@ -812,7 +812,7 @@ module Ast =
         =
         directives
         |> ValidationResult.collect (fun directive ->
-            match tryFindDirective schemaInfo directive with
+            match tryFindDirective schemaInfo directive.Name with
             | ValueSome definition -> check definition directive
             | ValueNone -> Success
         )
@@ -1583,10 +1583,13 @@ module Ast =
                 if count <= 1 then
                     Success
                 else
-                    AstError.AsResult (
-                        $"Directive '%s{name}' appears %i{count} times in the location it is used. Directives must be unique in their locations.",
-                        path
-                    )))
+                    match tryFindDirective ctx.Schema name with
+                    | ValueSome definition when definition.IsRepeatable -> Success
+                    | _ ->
+                        AstError.AsResult (
+                            $"Directive '%s{name}' appears %i{count} times in the location it is used. Directives must be unique in their locations.",
+                            path
+                        )))
 
     let internal validateVariableUniqueness (ctx : ValidationContext) =
         ctx.Document.Definitions

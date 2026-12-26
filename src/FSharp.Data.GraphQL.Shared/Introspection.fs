@@ -232,6 +232,7 @@ and __Directive =
             fun () -> [
                 Define.Field ("name", StringType, resolve = (fun _ directive -> directive.Name))
                 Define.Field ("description", StructNullable StringType, resolve = (fun _ directive -> directive.Description))
+                Define.Field ("isRepeatable", BooleanType, resolve = (fun _ directive -> directive.IsRepeatable))
                 Define.Field ("locations", ListOf __DirectiveLocation, resolve = (fun _ directive -> directive.Locations))
                 Define.Field ("args", ListOf __InputValue, resolve = (fun _ directive -> directive.Args))
                 Define.Field (

@@ -630,6 +630,7 @@ module SchemaDefinitions =
         { Name = "include"
           Description =
               ValueSome "Directs the executor to include this field or fragment only when the `if` argument is true."
+          IsRepeatable = false
           Locations =
               DirectiveLocation.FIELD ||| DirectiveLocation.FRAGMENT_SPREAD ||| DirectiveLocation.INLINE_FRAGMENT
           Args =
@@ -646,6 +647,7 @@ module SchemaDefinitions =
     let SkipDirective : DirectiveDef =
         { Name = "skip"
           Description = ValueSome "Directs the executor to skip this field or fragment when the `if` argument is true."
+          IsRepeatable = false
           Locations =
               DirectiveLocation.FIELD ||| DirectiveLocation.FRAGMENT_SPREAD ||| DirectiveLocation.INLINE_FRAGMENT
           Args =
@@ -688,6 +690,7 @@ module SchemaDefinitions =
     let DeferDirective : DirectiveDef =
         { Name = "defer"
           Description = ValueSome "Defers the resolution of this field or fragment"
+          IsRepeatable = false
           Locations = DirectiveLocation.FIELD ||| DirectiveLocation.FRAGMENT_SPREAD ||| DirectiveLocation.INLINE_FRAGMENT
           Args = [| incrementalIfArgument; incrementalLabelArgument |] }
 
@@ -699,6 +702,7 @@ module SchemaDefinitions =
     let StreamDirective : DirectiveDef =
         { Name = "stream"
           Description = ValueSome "Streams the resolution of this field or fragment"
+          IsRepeatable = false
           Locations = DirectiveLocation.FIELD
           Args =
               [| incrementalIfArgument
@@ -716,6 +720,7 @@ module SchemaDefinitions =
     let LiveDirective : DirectiveDef =
         { Name = "live"
           Description = ValueSome "Subscribes for live updates of this field or fragment"
+          IsRepeatable = false
           Locations =
             DirectiveLocation.FIELD ||| DirectiveLocation.FRAGMENT_SPREAD ||| DirectiveLocation.INLINE_FRAGMENT ||| DirectiveLocation.FRAGMENT_DEFINITION
           Args = [||] }

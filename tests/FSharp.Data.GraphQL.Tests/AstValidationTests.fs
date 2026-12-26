@@ -294,12 +294,12 @@ let Subscription =
 
 let directives =
     [
-        { Name = "queryOnly" ; Description = ValueNone ; Locations = DirectiveLocation.QUERY ; Args = [||] }
-        { Name = "mutationOnly" ; Description = ValueNone ; Locations = DirectiveLocation.MUTATION ; Args = [||] }
-        { Name = "subscriptionOnly" ; Description = ValueNone ; Locations = DirectiveLocation.SUBSCRIPTION ; Args = [||] }
-        { Name = "fragSpreadOnly" ; Description = ValueNone ; Locations = DirectiveLocation.FRAGMENT_SPREAD ; Args = [||] }
-        { Name = "inlineFragOnly" ; Description = ValueNone ; Locations = DirectiveLocation.INLINE_FRAGMENT ; Args = [||] }
-        { Name = "fieldOnly" ; Description = ValueNone ; Locations = DirectiveLocation.FIELD ; Args = [||] }
+        { Name = "queryOnly" ; Description = ValueNone ; IsRepeatable = false ; Locations = DirectiveLocation.QUERY ; Args = [||] }
+        { Name = "mutationOnly" ; Description = ValueNone ; IsRepeatable = false ; Locations = DirectiveLocation.MUTATION ; Args = [||] }
+        { Name = "subscriptionOnly" ; Description = ValueNone ; IsRepeatable = false ; Locations = DirectiveLocation.SUBSCRIPTION ; Args = [||] }
+        { Name = "fragSpreadOnly" ; Description = ValueNone ; IsRepeatable = false ; Locations = DirectiveLocation.FRAGMENT_SPREAD ; Args = [||] }
+        { Name = "inlineFragOnly" ; Description = ValueNone ; IsRepeatable = false ; Locations = DirectiveLocation.INLINE_FRAGMENT ; Args = [||] }
+        { Name = "fieldOnly" ; Description = ValueNone ; IsRepeatable = false ; Locations = DirectiveLocation.FIELD ; Args = [||] }
     ]
     |> List.append SchemaConfig.Default.Directives
 
@@ -1436,7 +1436,8 @@ let ``Validation by the introspection should require only the non-null input fie
         ]
     )
 
-/// A schema with directives in every place of a document, one of them with an argument of each kind of type
+/// A schema with directives in every place of a document, one of them with an argument of each kind of type and another one
+/// that is repeatable
 let private directivesSchema : ISchema =
     let allPlaces =
         DirectiveLocation.QUERY
@@ -1447,6 +1448,7 @@ let private directivesSchema : ISchema =
     let argsDirective = {
         Name = "args"
         Description = ValueNone
+        IsRepeatable = false
         Locations = allPlaces
         Args = [|
             Define.Input ("required", IntType)
@@ -1455,6 +1457,13 @@ let private directivesSchema : ISchema =
             Define.Input ("list", Nullable (ListOf IntType))
             Define.Input ("filter", Nullable ComplexInput)
         |]
+    }
+    let tagDirective = {
+        Name = "tag"
+        Description = ValueNone
+        IsRepeatable = true
+        Locations = allPlaces
+        Args = [| Define.Input ("name", Nullable StringType) |]
     }
     let nestedType = Define.Object<obj> ("Nested", [ Define.Field ("hello", Nullable StringType, fun _ _ -> None) ])
     let queryType =
@@ -1480,7 +1489,7 @@ let private directivesSchema : ISchema =
         )
     let config = {
         SchemaConfig.Default with
-            Directives = argsDirective :: SchemaConfig.Default.Directives
+            Directives = argsDirective :: tagDirective :: SchemaConfig.Default.Directives
             // A type that only an argument of a directive uses is not collected from the fields
             Types = [ DecimalScalar; Command; ComplexInput ]
     }
@@ -1760,6 +1769,35 @@ let ``Validation should grant that directives are unique in their locations`` ()
         getContext query2
         |> Validation.Ast.validateUniqueDirectivesPerLocation
     shouldPass |> equals Success
+
+[<Theory>]
+[<InlineData "query Q @tag(name: \"a\") @tag(name: \"b\") { hello }">]
+[<InlineData "query Q { hello @tag(name: \"a\") @tag(name: \"b\") }">]
+[<InlineData "query Q { hello @tag(name: \"a\") @tag(name: \"a\") }">]
+[<InlineData "query Q { ... @tag(name: \"a\") @tag(name: \"b\") { hello } }">]
+[<InlineData "query Q { ...F @tag(name: \"a\") @tag(name: \"b\") } fragment F on Query { hello }">]
+[<InlineData "query Q { ...F } fragment F on Query @tag(name: \"a\") @tag(name: \"b\") { hello }">]
+let ``Validation should let a repeatable directive repeat in a location`` (query : string) =
+    validateDirectives query |> equals Success
+
+    // The client provider knows the schema by its introspection only
+    Parser.parse query
+    |> validateDocument directivesSchema.Introspected
+    |> equals Success
+
+[<Theory>]
+[<InlineData ("query Q @tag @args(required: 1) @tag @args(required: 1) { hello }", "Q")>]
+[<InlineData ("query Q { hello @tag @args(required: 1) @tag @args(required: 1) }", "Q/hello")>]
+[<InlineData ("query Q { ... @tag @args(required: 1) @tag @args(required: 1) { hello } }", "Q")>]
+[<InlineData ("query Q { ...F @tag @args(required: 1) @tag @args(required: 1) } fragment F on Query { hello }", "Q")>]
+[<InlineData ("query Q { ...F } fragment F on Query @tag @args(required: 1) @tag @args(required: 1) { hello }", "F")>]
+let ``Validation should reject the repetition of a directive that is not repeatable beside a repeatable one`` (query : string, path : string) =
+    validateDirectives query
+    |> equals (
+        ValidationError [
+            errorAt path "Directive 'args' appears 2 times in the location it is used. Directives must be unique in their locations."
+        ]
+    )
 
 [<Fact>]
 let ``Validation should grant that variables are unique in their operations`` () =

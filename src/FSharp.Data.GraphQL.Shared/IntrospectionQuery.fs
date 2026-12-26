@@ -22,6 +22,7 @@ let [<Literal>] Definition = """query IntrospectionQuery {
     directives {
       name
       description
+      isRepeatable
       locations
       args {
         ...InputValue

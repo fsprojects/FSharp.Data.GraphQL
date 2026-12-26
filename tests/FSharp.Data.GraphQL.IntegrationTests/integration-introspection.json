@@ -1,5 +1,5 @@
 {
-  "documentId": 986164407,
+  "documentId": -1271304997,
   "data": {
     "__schema": {
       "queryType": {
@@ -241,6 +241,22 @@
               "deprecationReason": null
             },
             {
+              "name": "isRepeatable",
+              "description": null,
+              "args": [],
+              "type": {
+                "kind": "NON_NULL",
+                "name": null,
+                "ofType": {
+                  "kind": "SCALAR",
+                  "name": "Boolean",
+                  "ofType": null
+                }
+              },
+              "isDeprecated": false,
+              "deprecationReason": null
+            },
+            {
               "name": "locations",
               "description": null,
               "args": [],
@@ -426,9 +442,13 @@
                   "name": "includeDeprecated",
                   "description": null,
                   "type": {
-                    "kind": "SCALAR",
-                    "name": "Boolean",
-                    "ofType": null
+                    "kind": "NON_NULL",
+                    "name": null,
+                    "ofType": {
+                      "kind": "SCALAR",
+                      "name": "Boolean",
+                      "ofType": null
+                    }
                   },
                   "defaultValue": "false"
                 }
@@ -457,9 +477,13 @@
                   "name": "includeDeprecated",
                   "description": null,
                   "type": {
-                    "kind": "SCALAR",
-                    "name": "Boolean",
-                    "ofType": null
+                    "kind": "NON_NULL",
+                    "name": null,
+                    "ofType": {
+                      "kind": "SCALAR",
+                      "name": "Boolean",
+                      "ofType": null
+                    }
                   },
                   "defaultValue": "false"
                 }
@@ -1843,6 +1867,7 @@
         {
           "name": "include",
           "description": "Directs the executor to include this field or fragment only when the \u0060if\u0060 argument is true.",
+          "isRepeatable": false,
           "locations": [
             "FIELD",
             "FRAGMENT_SPREAD",
@@ -1868,6 +1893,7 @@
         {
           "name": "skip",
           "description": "Directs the executor to skip this field or fragment when the \u0060if\u0060 argument is true.",
+          "isRepeatable": false,
           "locations": [
             "FIELD",
             "FRAGMENT_SPREAD",
@@ -1893,28 +1919,87 @@
         {
           "name": "defer",
           "description": "Defers the resolution of this field or fragment",
+          "isRepeatable": false,
           "locations": [
             "FIELD",
-            "FRAGMENT_DEFINITION",
             "FRAGMENT_SPREAD",
             "INLINE_FRAGMENT"
           ],
-          "args": []
+          "args": [
+            {
+              "name": "if",
+              "description": "Deferred or streamed only when true.",
+              "type": {
+                "kind": "NON_NULL",
+                "name": null,
+                "ofType": {
+                  "kind": "SCALAR",
+                  "name": "Boolean",
+                  "ofType": null
+                }
+              },
+              "defaultValue": "true"
+            },
+            {
+              "name": "label",
+              "description": "An optional label identifying the deferred or streamed payload.",
+              "type": {
+                "kind": "SCALAR",
+                "name": "String",
+                "ofType": null
+              },
+              "defaultValue": null
+            }
+          ]
         },
         {
           "name": "stream",
           "description": "Streams the resolution of this field or fragment",
+          "isRepeatable": false,
           "locations": [
-            "FIELD",
-            "FRAGMENT_DEFINITION",
-            "FRAGMENT_SPREAD",
-            "INLINE_FRAGMENT"
+            "FIELD"
           ],
-          "args": []
+          "args": [
+            {
+              "name": "if",
+              "description": "Deferred or streamed only when true.",
+              "type": {
+                "kind": "NON_NULL",
+                "name": null,
+                "ofType": {
+                  "kind": "SCALAR",
+                  "name": "Boolean",
+                  "ofType": null
+                }
+              },
+              "defaultValue": "true"
+            },
+            {
+              "name": "label",
+              "description": "An optional label identifying the deferred or streamed payload.",
+              "type": {
+                "kind": "SCALAR",
+                "name": "String",
+                "ofType": null
+              },
+              "defaultValue": null
+            },
+            {
+              "name": "initialCount",
+              "description": "The number of list items delivered with the initial payload; the rest is streamed.",
+              "type": {
+                "kind": "SCALAR",
+                "name": "Int",
+                "ofType": null
+              },
+              "defaultValue": "0"
+            }
+          ]
         },
         {
           "name": "live",
           "description": "Subscribes for live updates of this field or fragment",
+          "isRepeatable": false,
           "locations": [
             "FIELD",
             "FRAGMENT_DEFINITION",
