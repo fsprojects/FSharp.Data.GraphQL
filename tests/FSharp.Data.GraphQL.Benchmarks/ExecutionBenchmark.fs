@@ -14,8 +14,6 @@ type MockInputExecutionContext() =
     interface IInputExecutionContext with
         member this.GetFile _ = failwith "todo"
 
-[<Config(typeof<GraphQLBenchConfig>)>]
-[<SimpleJob>]
 type SimpleExecutionBenchmark() =
     let mutable schema : Schema<unit> = Unchecked.defaultof<Schema<unit>>
     let mutable asyncSchema : Schema<unit> = Unchecked.defaultof<Schema<unit>>
@@ -41,6 +39,11 @@ type SimpleExecutionBenchmark() =
         simpleExecutionPlan <- schemaProcessor.CreateExecutionPlanOrFail(simpleAst)
         flatExecutionPlan <- schemaProcessor.CreateExecutionPlanOrFail(flatAst)
         nestedExecutionPlan <- schemaProcessor.CreateExecutionPlanOrFail(nestedAst)
+        for plan in [| simpleExecutionPlan; flatExecutionPlan; nestedExecutionPlan |] do
+            schemaProcessor.AsyncExecute(plan, getInputContext) |> Async.RunSynchronously |> ensureSucceeded
+        parallelSchemaProcessor.AsyncExecute({ nestedExecutionPlan with Strategy = Parallel }, getInputContext)
+        |> Async.RunSynchronously
+        |> ensureSucceeded
 
     [<Benchmark>]
     member _.BenchmarkSimpleQueryUnparsed() = schemaProcessor.AsyncExecute(QueryStrings.simple, getInputContext) |> Async.RunSynchronously
