@@ -923,8 +923,9 @@ module SchemaDefinitions =
                              [<Struct>] ?interfaces : InterfaceDef list, [<Struct>] ?isTypeOf : obj -> bool) : ObjectDef<'Val> =
             let fields =
                 lazy (fields
-                      |> List.map (fun f -> f.Name, f)
-                      |> Map.ofList)
+                      |> Seq.map (fun f -> f.Name, f)
+                      |> Map.ofSeq
+                )
             upcast { ObjectDefinition.Name = name
                      Description = description
                      FieldsFn = fields
@@ -2096,8 +2097,9 @@ module SchemaDefinitions =
                              [<Struct>] ?interfaces : InterfaceDef list, [<Struct>] ?isTypeOf : obj -> bool) : ObjectDef<'Val> =
             let fields =
                 lazy (fieldsFn()
-                      |> List.map (fun f -> f.Name, f)
-                      |> Map.ofList)
+                      |> Seq.map (fun f -> f.Name, f)
+                      |> Map.ofSeq
+                )
             upcast { ObjectDefinition.Name = name
                      Description = description
                      FieldsFn = fields
