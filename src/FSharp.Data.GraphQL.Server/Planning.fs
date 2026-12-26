@@ -4,8 +4,10 @@
 module FSharp.Data.GraphQL.Planning
 
 open System
+open System.Collections.Generic
 open System.Collections.Immutable
 open System.Diagnostics
+open System.Linq
 open FsToolkit.ErrorHandling
 
 open FSharp.Data.GraphQL.Ast
@@ -152,7 +154,14 @@ let private directiveIncluder (directive : Directive) : Includer =
     | VariableName variableName -> conditionOfVariable directive.Name variableName
     | literal -> fun _ -> coerceBoolInput (InlineConstant literal)
 
-let private incl: Includer = fun _ -> Ok true
+/// <summary>
+/// The includer of a selection that neither has nor inherits a <c>@skip</c> or an <c>@include</c>, always the same instance, so
+/// that such a selection is recognized by reference.
+/// </summary>
+let private alwaysIncluded : Includer =
+    // A lambda on its own would be compiled into a method, and every use of it would make another instance
+    let includer : Includer = fun _ -> Ok true
+    includer
 
 let private getIncluder (directives : Directive list) (parentIncluder : Includer) : Includer =
     /// The includer restricted by the directives of the name, which include the selection when their condition has the given value
@@ -278,6 +287,535 @@ let private isDeferredFragment (field : ExecutionInfo) =
     | ResolveDeferredFragment _ -> true
     | _ -> false
 
+/// The arguments of the directive on the field, none when the field does not have it
+let private directiveArguments (directiveName : string) (field : Field) =
+    field.Directives
+    |> List.vtryFind (fun directive -> directive.Name = directiveName)
+    |> ValueOption.map _.Arguments
+
+let private isLive (field : ExecutionInfo) = field.Kind.IsResolveLive
+
+/// The plan of the field without its delivery: a deferred, streamed or live field wraps the plan of the same field delivered with its object
+let private withoutDelivery (field : ExecutionInfo) =
+    match field.Kind with
+    | ResolveDeferred inner
+    | ResolveStreamed (inner, _)
+    | ResolveLive inner -> inner
+    | _ -> field
+
+/// Whether both lists have the same arguments, which are not ordered: the order in which a directive names its arguments means nothing
+let private haveSameArguments (arguments : Argument list) (other : Argument list) =
+    arguments.Length = other.Length
+    && arguments
+       |> List.forall (fun argument ->
+           other
+           |> List.exists (fun candidate -> candidate.Name = argument.Name && candidate.Value = argument.Value)
+       )
+
+/// Whether both fields have the directive with the same arguments
+let private haveSameDirective (directiveName : string) (field : ExecutionInfo) (other : ExecutionInfo) =
+    match directiveArguments directiveName field.Ast, directiveArguments directiveName other.Ast with
+    | ValueSome arguments, ValueSome otherArguments -> haveSameArguments arguments otherArguments
+    | _ -> false
+
+/// <summary>
+/// Whether both selections are executed under the same conditions, which are compared by reference: those of their <c>@skip</c>
+/// and <c>@include</c>, and for a deferred fragment that of its <c>@defer</c> as well.
+/// </summary>
+let private haveSameConditions (field : ExecutionInfo) (other : ExecutionInfo) =
+    let enabledOf (selection : ExecutionInfo) =
+        match selection.Kind with
+        | ResolveDeferredFragment (_, _, enabled, _) -> enabled
+        | _ -> alwaysIncluded
+    obj.ReferenceEquals (field.Include, other.Include)
+    && obj.ReferenceEquals (enabledOf field, enabledOf other)
+
+/// Compares lists of execution kinds element by element, by reference
+let private kindListComparer =
+    { new IEqualityComparer<ExecutionInfoKind list> with
+        member _.Equals (x, y) =
+            List.length x = List.length y
+            && List.forall2 (fun xKind yKind -> obj.ReferenceEquals (xKind, yKind)) x y
+        member _.GetHashCode kinds =
+            let mutable hash = HashCode ()
+            for kind in kinds do
+                hash.Add (LanguagePrimitives.PhysicalHash kind)
+            hash.ToHashCode () }
+
+/// Whether all the items are the first one, compared by reference
+let private areAllSame (first : 'Item) (items : 'Item list) =
+    items |> List.forall (fun item -> obj.ReferenceEquals (item, first))
+
+/// Raised when planning rejects a request, which is reported as an error of the request
+[<AbstractClass>]
+type internal PlanRejectedException
+    /// <param name="message">Why the request is rejected.</param>
+    (message : string) =
+    inherit GQLMessageExceptionBase (ErrorKind.Validation, message)
+
+/// <summary>
+/// Raised when planning meets fields of one response name that it cannot merge, such as a field with a selection set and
+/// one without. Validation does not look into the selection set of a field that is selected once, so such fields can
+/// reach planning, and the request is rejected then.
+/// </summary>
+type internal PlanMergeException
+    /// <param name="identifier">The response name of the fields.</param>
+    (identifier : string) =
+    inherit
+        PlanRejectedException (
+            $"Field name or alias '%s{identifier}' is used for fields that cannot be merged, such as a field with a selection set and one without. Use different aliases for them."
+        )
+
+/// <summary>
+/// Raised when a plan would hold more fields than a <see cref="PlanBudget"/> allows.
+/// </summary>
+type internal PlanTooLargeException
+    /// <param name="maxFields">The number of fields that the plan may hold.</param>
+    (maxFields : int) =
+    inherit
+        PlanRejectedException (
+            $"The operation is too complex: its plan needs more than %i{maxFields} fields. Select fewer fields on interfaces and unions, or nest fewer type conditions."
+        )
+
+/// <summary>
+/// The number of fields that may still be put into the selection sets of a plan, shared by everything that builds them.
+/// </summary>
+/// <remarks>
+/// The size of a document does not bound the size of its plan, see <see cref="DocumentLimitsDefaults.MaxPlannedFields"/>.
+/// </remarks>
+[<Sealed>]
+type internal PlanBudget
+    /// <param name="maxFields">The number of fields that the plan may hold.</param>
+    (maxFields : int) =
+    let mutable remaining = maxFields
+
+    /// <summary>
+    /// Counts one more field, or one more fragment that is read to find fields, and raises a
+    /// <see cref="PlanTooLargeException"/> when it is one too many.
+    /// </summary>
+    member _.Take () =
+        remaining <- remaining - 1
+        if remaining < 0 then
+            raise (PlanTooLargeException maxFields)
+
+    /// The number of fields that may still be taken
+    member _.Remaining = max 0 remaining
+
+/// <summary>
+/// Merges the plans of a field selected more than once, the selections under it in selection order, as
+/// <c>CollectFields</c> merges the selections of a response name.
+/// </summary>
+/// <remarks>
+/// <para>
+/// Only selections under the same conditions are merged. Whether the others are executed together is known with the variables
+/// of a request, so each keeps a place of its own in the plan until <see cref="applyVariables"/> leaves those that are executed.
+/// A selection is merged only into the one that comes right before it among those of its response name: a selection that is
+/// merged into an earlier one, over those under other conditions, would be executed before them when all of them are, and not
+/// in the order of the document.
+/// </para>
+/// <para>
+/// All the plans of a field are merged at once: merging them one after another would copy the growing selection set
+/// of the field for every selection of it, which is quadratic in the number of its selections.
+/// </para>
+/// <para>
+/// A plan shares the plans of the selection sets that are planned the same way, so merging the plans of a field
+/// selected twice with fields nested under an abstract type meets the same shared plans once for every possible type at
+/// every level. The merged plans are therefore remembered by the plans merged, compared by reference.
+/// </para>
+/// <para>
+/// That does not help with type conditions at several levels: every combination of them selects other plans, so the
+/// number of merged plans doubles with every level. The budget bounds them.
+/// </para>
+/// </remarks>
+[<Sealed>]
+type internal PlanMerger
+    /// <param name="budget">The number of fields that the merged plans may hold.</param>
+    (budget : PlanBudget) =
+    // Not sized: the merges of the document are known only by making them
+    let mergedKinds = Dictionary<ExecutionInfoKind list, ExecutionInfoKind> (kindListComparer)
+
+    /// The number of fields that the merged plans may still hold
+    member _.Budget = budget
+
+    /// <summary>
+    /// The first field with the plans of every selection of it merged.
+    /// </summary>
+    /// <remarks>
+    /// The field is deferred or streamed only when every selection of it is, with the same arguments. Otherwise one of them
+    /// asks for the field with its object, which then holds all of it: the directives let the server deliver sooner than
+    /// asked. The field is live when any selection of it is. A plan of the field that has no delivery left does not ask for one,
+    /// whatever directives the field has: merging the selections of the field under the same conditions has taken it away.
+    /// </remarks>
+    member this.MergeFields (first : ExecutionInfo, later : ExecutionInfo seq) : ExecutionInfo =
+        let kinds = [
+            (withoutDelivery first).Kind
+            for field in later do
+                (withoutDelivery field).Kind
+        ]
+        let kind = this.MergeKinds (first.Identifier, kinds)
+        if obj.ReferenceEquals (kind, first.Kind) && not (later |> Seq.exists isLive) then
+            first
+        else
+            let field = { first with Kind = kind }
+            match first.Kind with
+            | _ when isLive first || later |> Seq.exists isLive -> { field with Kind = ResolveLive field }
+            | ResolveDeferred _ when later |> Seq.forall (fun other -> other.Kind.IsResolveDeferred && haveSameDirective "defer" first other) ->
+                { field with Kind = ResolveDeferred field }
+            | ResolveStreamed (_, mode) when later |> Seq.forall (fun other -> other.Kind.IsResolveStreamed && haveSameDirective "stream" first other) ->
+                { field with Kind = ResolveStreamed (field, mode) }
+            | _ -> field
+
+    /// The plans of the selections of a field merged into one
+    member this.MergeKinds (identifier : string, kinds : ExecutionInfoKind list) : ExecutionInfoKind =
+        match kinds with
+        // Selections that share their plan, such as those of a fragment spread twice, select nothing more than one of them
+        | first :: later when areAllSame first later -> first
+        | _ ->
+            match mergedKinds.TryGetValue kinds with
+            | true, kind -> kind
+            | false, _ ->
+                let first = List.head kinds
+                let cannotMerge (_ : ExecutionInfoKind) : 'Merged = raise (PlanMergeException identifier)
+                let kind =
+                    match first with
+                    | ResolveValue ->
+                        for kind in kinds do
+                            match kind with
+                            | ResolveValue -> ()
+                            | other -> cannotMerge other
+                        first
+                    | ResolveCollection firstItem ->
+                        let laterItems =
+                            kinds.Tail
+                            |> List.map (function
+                                | ResolveCollection item -> item
+                                | other -> cannotMerge other
+                            )
+                        ResolveCollection (this.MergeFields (firstItem, laterItems))
+                    | SelectFields _ ->
+                        kinds
+                        |> List.map (function
+                            | SelectFields fields -> fields
+                            | other -> cannotMerge other
+                        )
+                        |> this.MergeLists
+                        |> SelectFields
+                    | ResolveAbstraction _ ->
+                        // Each plan is read once and its fields are collected by type, in the order of the plans: looking every
+                        // type up in every plan again takes time proportional to the number of plans times the number of types
+                        let typeFields =
+                            kinds
+                            |> Seq.collect (function
+                                | ResolveAbstraction typeFields -> typeFields
+                                | other -> cannotMerge other
+                            )
+                        typeFields.ToLookup (_.Key, _.Value, StringComparer.Ordinal)
+                        |> Seq.map (fun lists -> lists.Key, this.MergeLists (List.ofSeq lists))
+                        |> Map.ofSeq
+                        |> ResolveAbstraction
+                    | ResolveDeferredFragment (label, fragmentId, enabled, _) ->
+                        let fields =
+                            kinds
+                            |> List.map (function
+                                | ResolveDeferredFragment (_, _, _, fields) -> fields
+                                | other -> cannotMerge other
+                            )
+                            |> this.MergeLists
+                        ResolveDeferredFragment (label, fragmentId, enabled, fields)
+                    | _ -> cannotMerge (List.item 1 kinds)
+                mergedKinds.Add (kinds, kind)
+                kind
+
+    /// The fields of the selection sets of one object as one: the fields of the first in order, then the fields only the
+    /// others select, each field selected more than once under the same conditions with its plans merged
+    member this.MergeLists (lists : ExecutionInfo list list) : ExecutionInfo list =
+        match lists with
+        | [] -> []
+        | first :: later when areAllSame first later -> first
+        | first :: _ ->
+            let merged = PlannedFields (this, first.Length)
+            for fields in lists do
+                for field in fields do
+                    merged.Merge field
+            merged.ToList ()
+
+/// <summary>
+/// The fields and the deferred fragments of a selection set while it is planned, in selection order, indexed by the response
+/// name of the last selection of each, so that selecting one of them again takes constant time instead of a search through those
+/// selected so far.
+/// </summary>
+/// <remarks>
+/// A selection is merged into the last one of its response name only when both are under the same conditions, and otherwise
+/// stands on its own, so the selections of a response name keep the order of the document whichever of them the variables of a
+/// request leave. Merging it into an earlier selection under the same conditions would move it before the selections between
+/// them that are under other conditions.
+/// </remarks>
+and [<Sealed>] private PlannedFields
+    /// <param name="merger">Merges the plans of a field selected more than once.</param>
+    /// <param name="expectedCount">The expected number of fields, which the collections have room for from the start.</param>
+    (merger : PlanMerger, expectedCount : int) =
+    let fields = ResizeArray<ExecutionInfo> (expectedCount)
+    let lastPositions = Dictionary<string, int> (expectedCount, StringComparer.Ordinal)
+    // The later selections of the field at a position, merged into it all at once when the fields are listed. Few selection
+    // sets have any, so the dictionary is made for the first one
+    let mutable laterSelections : Dictionary<int, ResizeArray<ExecutionInfo>> voption = ValueNone
+
+    let addLaterSelection (position : int) (field : ExecutionInfo) =
+        let selections =
+            match laterSelections with
+            | ValueSome selections -> selections
+            | ValueNone ->
+                let selections = Dictionary<int, ResizeArray<ExecutionInfo>> ()
+                laterSelections <- ValueSome selections
+                selections
+        match selections.TryGetValue position with
+        | true, later -> later.Add field
+        | false, _ ->
+            // A field is seldom selected more than twice
+            let later = ResizeArray<ExecutionInfo> (1)
+            later.Add field
+            selections.Add (position, later)
+
+    /// The position of the last selection of the response name of the field, when the field is under the conditions of it
+    let tryFindMergeTarget (field : ExecutionInfo) : int voption =
+        match lastPositions.TryGetValue field.Identifier with
+        | true, position when haveSameConditions fields[position] field -> ValueSome position
+        | _ -> ValueNone
+
+    /// Whether the field is selected right before, under the same conditions, so that it is merged into that selection
+    member _.Contains (field : ExecutionInfo) = (tryFindMergeTarget field).IsSome
+
+    /// Merges the field into the last selection of its response name when that is under the same conditions, or adds it
+    member _.Merge (field : ExecutionInfo) =
+        merger.Budget.Take ()
+        match tryFindMergeTarget field with
+        // A selection with the same plan as the first one, as every selection of a leaf has, selects nothing more
+        | ValueSome position when obj.ReferenceEquals (field.Kind, fields[position].Kind) -> ()
+        | ValueSome position -> addLaterSelection position field
+        | ValueNone ->
+            lastPositions[field.Identifier] <- fields.Count
+            fields.Add field
+
+    /// The fields in selection order
+    member _.ToList () : ExecutionInfo list =
+        match laterSelections with
+        | ValueNone -> List.ofSeq fields
+        | ValueSome laterSelections -> [
+            for position in 0 .. fields.Count - 1 do
+                match laterSelections.TryGetValue position with
+                | true, later -> merger.MergeFields (fields[position], later)
+                | false, _ -> fields[position]
+          ]
+
+/// <summary>
+/// The fields that are delivered together: those of an object itself, or those of one of its deferred fragments.
+/// </summary>
+/// <remarks>
+/// The deferred fragments of an object are delivered after the object, and those nested in a deferred fragment after that
+/// fragment. A field is delivered with the first delivery on that way that selects it, together with whatever the later ones
+/// select under it, and none of the later ones delivers it again.
+/// </remarks>
+[<Sealed>]
+type private Delivery
+    /// <param name="merger">Merges the plans of a field selected more than once.</param>
+    /// <param name="previous">The delivery that this one follows, none for that of the object itself.</param>
+    (merger : PlanMerger, previous : Delivery voption) =
+    let fields = PlannedFields (merger, 0)
+    // Not sized: most deliveries defer and inline no fragment
+    let deferredFragments = ResizeArray<struct (ExecutionInfo * Delivery)> ()
+    let inlinedFragments = HashSet<string> (StringComparer.Ordinal)
+
+    /// The fields of the first delivery, from that of the object up to this one, that selects the field
+    member _.TryFindFirst (field : ExecutionInfo) : PlannedFields voption =
+        match previous |> ValueOption.bind (fun (previous : Delivery) -> previous.TryFindFirst field) with
+        | ValueNone when fields.Contains field -> ValueSome fields
+        | found -> found
+
+    /// Delivers the field with the first delivery that selects it
+    member this.Add (field : ExecutionInfo) =
+        let target = this.TryFindFirst field |> ValueOption.defaultValue fields
+        target.Merge field
+
+    /// Whether the fields of the fragment are not among those of this delivery yet, which they are to be added to now
+    member _.TryInline (fragment : ExecutionInfo) = inlinedFragments.Add fragment.Identifier
+
+    /// The delivery of the deferred fragment, which follows this one
+    member this.Defer (fragment : ExecutionInfo) =
+        let delivery = Delivery (merger, ValueSome this)
+        deferredFragments.Add (struct (fragment, delivery))
+        delivery
+
+    /// The fields, and then the deferred fragments. In the place of a deferred fragment that is left with no field to deliver
+    /// stand those nested in it, as there is nothing that they would have to wait for
+    member _.ToList () : ExecutionInfo list = [
+        yield! fields.ToList ()
+        for struct (fragment, delivery) in deferredFragments do
+            let fragmentFields = delivery.ToList ()
+            match fragment.Kind with
+            | ResolveDeferredFragment (label, fragmentId, _, _) when not (fragmentFields |> List.forall isDeferredFragment) ->
+                {
+                    fragment with
+                        Include = alwaysIncluded
+                        Kind = ResolveDeferredFragment (label, fragmentId, alwaysIncluded, fragmentFields)
+                }
+            | _ -> yield! fragmentFields
+    ]
+
+/// <summary>
+/// The plan with the variables of a request applied, which holds only what is executed, or the errors of the conditions that
+/// cannot be evaluated, or of a plan that gets too large.
+/// </summary>
+/// <remarks>
+/// <para>
+/// In every selection set, at any level, the selections that <c>@skip</c> or <c>@include</c> excludes are left out, the fields
+/// of a fragment that <c>@defer</c> does not defer, because its <c>if</c> argument is <see langword="false"/>, stand among the
+/// fields of the object, and the selections of a field, whatever their conditions were, are merged in the order in which
+/// they are selected. A deferred fragment is delivered once for an object, however often it is spread, without the fields
+/// that are delivered before it.
+/// </para>
+/// <para>
+/// The whole plan is gone through before anything is executed, so a request fails with the same errors whatever its resolvers
+/// return and whichever of them finishes first, and the selection set of the objects of a list is worked out once for all of
+/// them. What no variable changes is returned as it is, so applying the variables to the result returns an equal plan.
+/// </para>
+/// </remarks>
+/// <param name="maxFields">
+/// The number of fields that merging may put into the selection sets, which is the limit that the plan was made with.
+/// </param>
+/// <param name="variables">The variables of the request.</param>
+/// <param name="fields">The fields of the operation.</param>
+let internal applyVariables
+    (maxFields : int)
+    (variables : ImmutableDictionary<string, obj>)
+    (fields : ExecutionInfo list)
+    : Result<ExecutionInfo list, IGQLError list> =
+    let merger = PlanMerger (PlanBudget maxFields)
+    // Not sized: how many distinct conditions, errors and plans the fields have is known only by going through them
+    let conditions = Dictionary<Includer, bool> (HashIdentity.Reference)
+    let errors = ResizeArray<IGQLError> ()
+    let appliedKinds = Dictionary<ExecutionInfoKind, ExecutionInfoKind> (HashIdentity.Reference)
+
+    /// Whether the condition holds; one that cannot be evaluated does not, and leaves its errors
+    let holds (condition : Includer) =
+        match conditions.TryGetValue condition with
+        | true, value -> value
+        | false, _ ->
+            let value =
+                match condition variables with
+                | Ok value -> value
+                | Error errs ->
+                    errors.AddRange errs
+                    false
+            conditions.Add (condition, value)
+            value
+
+    let withoutCondition (field : ExecutionInfo) =
+        if obj.ReferenceEquals (field.Include, alwaysIncluded) then
+            field
+        else
+            { field with Include = alwaysIncluded }
+
+    /// The fields that the conditions leave of an object without deferred fragments
+    let selectFields (fields : ExecutionInfo list) =
+        let selected = PlannedFields (merger, fields.Length)
+        for field in fields do
+            if holds field.Include then
+                selected.Merge (withoutCondition field)
+        selected.ToList ()
+
+    /// The fields of an object, and those of each of its deferred fragments, that the conditions leave
+    let selectWithDeferredFragments (fields : ExecutionInfo list) =
+        let ofObject = Delivery (merger, ValueNone)
+        // Not sized, neither is the queue: how many deferred fragments the fields hold is known only by going through them
+        let deferredFragments = HashSet<string> (StringComparer.Ordinal)
+        let remaining = Queue<struct (Delivery * ExecutionInfo list)> ()
+        let rec addTo (delivery : Delivery) (fields : ExecutionInfo list) =
+            for field in fields do
+                if holds field.Include then
+                    match field.Kind with
+                    | ResolveDeferredFragment (_, _, enabled, fragmentFields) when holds enabled ->
+                        if deferredFragments.Add field.Identifier then
+                            remaining.Enqueue (struct (delivery.Defer field, fragmentFields))
+                    | ResolveDeferredFragment (_, _, _, fragmentFields) ->
+                        if delivery.TryInline field then
+                            addTo delivery fragmentFields
+                    | _ -> delivery.Add (withoutCondition field)
+        remaining.Enqueue (struct (ofObject, fields))
+        // A deferred fragment is gone through only after everything that is delivered before it, which takes its fields out of
+        // it, and after the deferred fragments that stand closer to the object, which are the ones to hold a fragment that
+        // is spread at several levels: were it delivered with a fragment nested deeper, it would be lost when that one fails
+        while remaining.Count > 0 do
+            let struct (delivery, fields) = remaining.Dequeue ()
+            addTo delivery fields
+        ofObject.ToList ()
+
+    let isUnconditional (field : ExecutionInfo) =
+        obj.ReferenceEquals (field.Include, alwaysIncluded)
+        && not (isDeferredFragment field)
+
+    let rec applyToSelectionSet (fields : ExecutionInfo list) : ExecutionInfo list =
+        if fields |> List.forall isUnconditional then applyToFields fields
+        elif fields |> List.exists isDeferredFragment then applyToFields (selectWithDeferredFragments fields)
+        else applyToFields (selectFields fields)
+    /// The fields with the variables applied to what is under them, the list itself when they change nothing there, as in most
+    /// requests: the list is not copied to find that out, and what is applied to a field is remembered
+    and applyToFields (fields : ExecutionInfo list) : ExecutionInfo list =
+        if areUnchanged fields then fields else [ for field in fields -> applyToField field ]
+
+    and areUnchanged (fields : ExecutionInfo list) : bool =
+        match fields with
+        | [] -> true
+        | field :: later -> obj.ReferenceEquals (applyToField field, field) && areUnchanged later
+
+    and applyToField (field : ExecutionInfo) : ExecutionInfo =
+        let kind = applyToKind field.Kind
+        if obj.ReferenceEquals (kind, field.Kind) then field else { field with Kind = kind }
+
+    and applyToKind (kind : ExecutionInfoKind) : ExecutionInfoKind =
+        match appliedKinds.TryGetValue kind with
+        | true, applied -> applied
+        | false, _ ->
+            let applied =
+                match kind with
+                | ResolveValue -> kind
+                | SelectFields fields ->
+                    let applied = applyToSelectionSet fields
+                    if obj.ReferenceEquals (applied, fields) then kind else SelectFields applied
+                | ResolveAbstraction typeFields ->
+                    // A type whose selections are all excluded stays in the plan, as its values are still selected
+                    if typeFields |> Map.forall (fun _ fields -> fields |> List.forall isUnconditional && areUnchanged fields) then
+                        kind
+                    else
+                        typeFields
+                        |> Map.map (fun _ fields -> applyToSelectionSet fields)
+                        |> ResolveAbstraction
+                // The conditions of a deferred fragment and of its fields are applied with those of the object that holds it
+                | ResolveDeferredFragment (label, fragmentId, enabled, fields) ->
+                    let applied = applyToFields fields
+                    if obj.ReferenceEquals (applied, fields) then
+                        kind
+                    else
+                        ResolveDeferredFragment (label, fragmentId, enabled, applied)
+                | ResolveCollection item -> applyToPlan item ResolveCollection kind
+                | ResolveDeferred plan -> applyToPlan plan ResolveDeferred kind
+                | ResolveStreamed (plan, mode) -> applyToPlan plan (fun plan -> ResolveStreamed (plan, mode)) kind
+                | ResolveLive plan -> applyToPlan plan ResolveLive kind
+            appliedKinds.Add (kind, applied)
+            applied
+
+    and applyToPlan (plan : ExecutionInfo) (wrap : ExecutionInfo -> ExecutionInfoKind) (kind : ExecutionInfoKind) =
+        let applied = applyToField plan
+        if obj.ReferenceEquals (applied, plan) then kind else wrap applied
+
+    try
+        let applied = applyToSelectionSet fields
+        match errors.Count with
+        | 0 -> Ok applied
+        // The condition of a fragment is evaluated again as a part of the conditions of the selections in it
+        | _ -> Error (errors |> Seq.distinctBy _.Message |> List.ofSeq)
+    with :? PlanRejectedException as ex ->
+        Error [ ex :> IGQLError ]
+
 /// <summary>
 /// The includer of a field that is merged from several selections, which includes it when any of their includers does.
 /// </summary>
@@ -349,18 +887,6 @@ let rec private shiftFragmentIds (offset : int) (fields : ExecutionInfo list) =
                 Kind = ResolveDeferredFragment (label, fragmentId, enabled, shiftFragmentIds offset fragmentFields) }
         | _ -> field
     )
-
-/// <summary>
-/// Raised when planning meets fields of one response name that it cannot merge, such as a field with a selection set and
-/// one without. Validation does not look into the selection set of a field that is selected once, so such fields can
-/// reach planning, and the request is rejected then.
-/// </summary>
-type internal PlanMergeException
-    /// <param name="identifier">The response name of the fields.</param>
-    (identifier : string) =
-    inherit
-        GQLMessageException
-            $"Field name or alias '%s{identifier}' is used for fields that cannot be merged, such as a field with a selection set and one without. Use different aliases for them."
 
 /// <summary>
 /// The fields of both selections as one: a field selected by both has the selections under it merged, in the order
@@ -515,7 +1041,7 @@ let private directiveEnabledAtExecution (directive : Directive) : Includer =
             match variables.TryGetValue name with
             | true, (:? bool as enabled) -> Ok enabled
             | _ -> Ok true
-    | _ -> incl
+    | _ -> alwaysIncluded
 
 /// The next id of a deferred fragment of the selection set.
 let private allocateFragmentId (scope : SelectionScope) =
@@ -683,7 +1209,7 @@ let internal planOperation (ctx: PlanningContext) : ExecutionPlan =
         ParentDef = ctx.RootDef
         ReturnDef = ctx.RootDef
         Definition = Unchecked.defaultof<FieldDef>
-        Include = incl
+        Include = alwaysIncluded
         IsNullable = false }
     let resolvedInfo = planSelection ctx ctx.Operation.SelectionSet rootInfo (newScope ())
     let fields =
