@@ -61,6 +61,7 @@
     <Compile Include="ParserTests.fs" />
     <Compile Include="SchemaTests.fs" />
     <Compile Include="IntrospectionTests.fs" />
+    <Compile Include="ValueLiteralsTests.fs" />
     <Compile Include="PlanningTests.fs" />
     <Compile Include="PropertyTrackerTests.fs" />
     <Compile Include="ExecutionTests.fs" />
