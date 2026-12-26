@@ -263,6 +263,38 @@ let ``A client that takes one large message slowly is not given up on, as long a
     Assert.Equal (ValueSome WebSocketCloseStatus.NormalClosure, session.Socket.ServerCloseStatus)
 }
 
+[<Fact>]
+let ``A client that stops taking a message is given up on in the time after the last part it took`` () : Task = task {
+    let stalledClientTimeout = TimeSpan.FromSeconds 2.0
+    let session = startConnectionForStalledClient stalledClientTimeout id
+    use _ = session.Scope
+    do! initialize session
+
+    // As above: the control loop waits for room with a pong while the client takes a large one in parts, and the reader reads no more
+    session.Socket.BlockSends ()
+    session.Socket.TakeBytesPerRelease WebSocketConnectionLimits.SendFragmentSize
+    session.Socket.EnqueueText (numberedPing 1 WebSocketConnectionLimits.OutgoingQueueByteLimit)
+    let waitingPings = 1 + WebSocketConnectionLimits.IncomingMessageQueueCapacity + 1
+    for number in 2 .. 1 + waitingPings do
+        session.Socket.EnqueueText (numberedPing number 0)
+    let readWithFullQueues = 1 + 1 + waitingPings
+    do!
+        (fun () -> session.Socket.DeliveredMessages >= readWithFullQueues)
+        |> waitUntil (fun () ->
+            $"The server read only %d{session.Socket.DeliveredMessages} messages, fewer than the %d{readWithFullQueues} it can hold"
+        )
+
+    // The client takes one part of the pong some time into the wait, and nothing after it
+    do! Task.Delay (stalledClientTimeout / 4.0)
+    session.Socket.ResumeOneSend ()
+    let sinceLastPart = Diagnostics.Stopwatch.StartNew ()
+
+    do! session.Run.WaitAsync timeout
+    Assert.Equal (WebSocketState.Aborted, session.Socket.State)
+    // Checking for progress once in the time would give the client up almost two times the time after its last part
+    Assert.InRange (sinceLastPart.Elapsed, stalledClientTimeout * 0.9, stalledClientTimeout * 1.5)
+}
+
 /// A schema whose fields make a result over the limit of what may wait for a client: one of them alone, the other as a list
 module private LargeResultSchema =
 

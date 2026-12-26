@@ -256,8 +256,7 @@ type internal WebSocketMessageSender
     do ArgumentOutOfRangeException.ThrowIfNegativeOrZero (fragmentSize, nameof fragmentSize)
 
     // Written by the sender loop alone
-    [<VolatileField>]
-    let mutable sentFragments = 0
+    let mutable lastFragmentSentAt = 0L
 
     let closeSocket (status : WebSocketCloseStatus) (description : string) : Task = task {
         if socket |> WebSocketStates.canClose then
@@ -277,8 +276,9 @@ type internal WebSocketMessageSender
             logger.LogTrace ("Ignoring socket close request, since its state is neither writable nor closeable, but '{state}'", socket.State)
     }
 
-    /// How many fragments of messages the client has taken so far, which tells whether it reads.
-    member _.SentFragments = sentFragments
+    /// The <see cref="Stopwatch"/> timestamp of the last fragment of a message that the client has taken, which tells whether it
+    /// reads, or zero before the first one.
+    member _.LastFragmentSentAt = Volatile.Read &lastFragmentSentAt
 
     /// <summary>
     /// Sends every queued message until the queue is completed, closing the socket at the first close request.
@@ -326,7 +326,7 @@ type internal WebSocketMessageSender
                                         endOfMessage = isLast,
                                         cancellationToken = sendCancellation
                                     )
-                                sentFragments <- sentFragments + 1
+                                Volatile.Write (&lastFragmentSentAt, Stopwatch.GetTimestamp ())
                                 sent <- sent + count
                                 sending <- not isLast
                         with ex ->

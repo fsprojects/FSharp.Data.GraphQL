@@ -43,6 +43,8 @@ type FakeWebSocket () =
     // Written by the server's reader, read by the test
     let mutable deliveredBytes = 0L
     let mutable deliveredMessages = 0
+    // Written by the server's sender, read by the test
+    let mutable sentFrames = 0
     // Set while the client does not read: the sends wait for it
     let mutable sendGate : TaskCompletionSource voption = ValueNone
     let mutable waitingSends = 0
@@ -68,6 +70,8 @@ type FakeWebSocket () =
     member _.HasWaitingSend = Volatile.Read &waitingSends > 0
     member _.EnqueueClose () = incoming.Writer.TryWrite ValueNone |> ignore
     member _.Sent = sent.Reader
+    /// How many frames of messages the client has taken, one for every send of the server
+    member _.SentFrames = Volatile.Read &sentFrames
     member _.ServerCloseStatus : WebSocketCloseStatus voption = serverCloseStatus
     /// How many bytes of text frames the server has received so far
     member _.DeliveredBytes = Interlocked.Read &deliveredBytes
@@ -140,6 +144,7 @@ type FakeWebSocket () =
                 finally
                     Interlocked.Decrement &waitingSends |> ignore
             | ValueNone -> ()
+        Interlocked.Increment &sentFrames |> ignore
         // The message is recorded as a whole, as the client receives it, once its last fragment has arrived
         fragments.Write (buffer.Array, buffer.Offset, buffer.Count)
         if isLast then
