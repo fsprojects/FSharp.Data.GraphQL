@@ -151,14 +151,21 @@ type FilterSet = { Filters : Filter list }
 
 let private filterType () = Define.InputObject<Filter> ("Filter", [ Define.Input ("name", StringType) ])
 
-let private schemaWithDirective (argument : InputFieldDef) (types : NamedDef list) (fields : FieldDef<Data> list) =
-    let directive : DirectiveDef =
-        { Name = "tag"; Description = ValueNone; Locations = DirectiveLocation.FIELD; Args = [| argument |] }
+let private tagDirective (argument : InputFieldDef) : DirectiveDef =
+    { Name = "tag"
+      Description = ValueNone
+      IsRepeatable = false
+      Locations = DirectiveLocation.FIELD
+      Args = [| argument |] }
+
+let private schemaWithDirectiveDef (directive : DirectiveDef) (types : NamedDef list) (fields : FieldDef<Data> list) =
     let config =
         { SchemaConfig.Default with
             Directives = directive :: SchemaConfig.Default.Directives
             Types = types }
     Schema<Data> (Define.Object<Data> ("TestType", fields), config = config)
+
+let private schemaWithDirective (argument : InputFieldDef) = schemaWithDirectiveDef (tagDirective argument)
 
 let private fieldA = Define.Field ("a", StringType, fun _ (d : Data) -> d.A)
 
@@ -290,3 +297,24 @@ let ``Schema compiles an input object that the config lists before the one that 
     Executor (schema) |> ignore
     Assert.NotNull (box filter.ExecuteInput)
     execute schema "{ a @tag(value: { filters: [[{ name: \"x\" }]] }) }" [ "a", box "a" ]
+
+// REPEATABLE DIRECTIVES
+
+[<Fact>]
+let ``Execute gives a resolver each use of a repeatable directive in the order of the document`` () =
+    let directive = { tagDirective (Define.Input ("value", StringType)) with IsRepeatable = true }
+    let tagsField =
+        Define.Field (
+            "a",
+            StringType,
+            fun ctx (_ : Data) ->
+                ctx.ExecutionInfo.Ast.Directives
+                |> Seq.map (fun directive ->
+                    match directive.Arguments with
+                    | [ { Value = StringValue value } ] -> $"%s{directive.Name}=%s{value}"
+                    | arguments -> failwith $"Unexpected arguments of directive '%s{directive.Name}': %A{arguments}"
+                )
+                |> String.concat ", "
+        )
+    let schema = schemaWithDirectiveDef directive [] [ tagsField ]
+    execute schema "{ a @tag(value: \"x\") @tag(value: \"y\") }" [ "a", box "tag=x, tag=y" ]
