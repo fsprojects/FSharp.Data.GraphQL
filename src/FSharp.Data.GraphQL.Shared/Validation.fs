@@ -786,6 +786,13 @@ module Ast =
         | ObjectValue fields -> box fields
         | _ -> box value
 
+    /// The number of the items of a list or of the fields of an object, which takes a step for each of them to count
+    let private heldCount (value : InputValue) =
+        match value with
+        | ListValue items -> items.Length
+        | ObjectValue fields -> fields.Count
+        | _ -> 0
+
     /// The most lists, objects and items that walking a value once for each path to its lists and objects may visit
     [<Literal>]
     let private WalkBudget = 1_024
@@ -2061,14 +2068,85 @@ module Ast =
             && number <= Int64.MaxInt32Value
         | _ -> true
 
-    /// Checks that the value can be coerced to the type, leaving each variable that it references to the given check.
+    /// <summary>
+    /// A list or an object that passed the check as a value of a type, under the name of the argument or input field that
+    /// takes it.
+    /// </summary>
+    /// <remarks>
+    /// The name is part of the identity because the references to the variables in the value are recorded under it.
+    /// </remarks>
+    [<Struct; NoEquality; NoComparison>]
+    type private CoercedValue = {
+        /// The list or the map that holds the items or the fields of the value, which is compared by reference
+        Held : obj
+        /// The type that the value was checked against, which is compared by reference
+        Type : IntrospectionTypeRef
+        /// The argument or input field that takes the value
+        ArgumentName : string
+    }
+
+    /// Compares the lists and objects that passed the check
+    let private coercedValueComparer =
+        HashIdentity.FromFunctions<CoercedValue>
+            // The netstandard2.0 build has no System.HashCode, so the hash is that of a tuple of the parts
+            (fun coerced ->
+                let parts =
+                    struct (
+                        LanguagePrimitives.PhysicalHash coerced.Held,
+                        LanguagePrimitives.PhysicalHash coerced.Type,
+                        StringComparer.Ordinal.GetHashCode coerced.ArgumentName
+                    )
+                parts.GetHashCode ()
+            )
+            (fun coerced other ->
+                LanguagePrimitives.PhysicalEquality coerced.Held other.Held
+                && LanguagePrimitives.PhysicalEquality coerced.Type other.Type
+                && String.Equals (coerced.ArgumentName, other.ArgumentName, StringComparison.Ordinal)
+            )
+
+    /// <summary>
+    /// Checks that the value can be coerced to the type, passing each variable that it references to
+    /// <paramref name="checkVariable"/> along with the name of the argument or input field that takes the variable.
+    /// </summary>
+    /// <remarks>
+    /// A document that is built in code can hold the same list or object many times over, so lists that each hold the one below
+    /// them twice have as many paths to the innermost one as two to the number of levels. So once a check has visited more than
+    /// <see cref="WalkBudget"/> lists, objects and items, it remembers those that passed, by the list or the map that holds them,
+    /// their type and the argument or input field that takes them, and checks each of them only once.
+    /// </remarks>
     let private checkIsCoercible
         (schemaInfo : SchemaInfo)
         (path : FieldPath)
         (checkVariable : string -> string -> ValidationResult<GQLProblemDetails>)
         =
+        // The lists, objects and items that were visited, and the lists and objects that passed once too many of them were
+        let visited = ref 0
+        let passed = lazy (HashSet<CoercedValue> (coercedValueComparer))
+
         /// Checks one value against the type of its place, going into the items of lists and the fields of input objects
         let rec check (tref : IntrospectionTypeRef) (argName : string) (value : InputValue) =
+            match value with
+            | ListValue _
+            | ObjectValue _ -> checkHeld tref argName value
+            | _ -> checkValue tref argName value
+
+        // The items are counted within the budget only: past it a list that is held many times is met as many times,
+        // and counting it each time would take the product of its length and the number of the times
+        and checkHeld (tref : IntrospectionTypeRef) (argName : string) (value : InputValue) =
+            if visited.Value <= WalkBudget then
+                visited.Value <- visited.Value + 1 + heldCount value
+                checkValue tref argName value
+            else
+                let coerced = { Held = heldBy value; Type = tref; ArgumentName = argName }
+                if passed.Value.Contains coerced then
+                    Success
+                else
+                    let result = checkValue tref argName value
+                    if result.IsSuccess then
+                        passed.Value.Add coerced |> ignore
+                    result
+
+        and checkValue (tref : IntrospectionTypeRef) (argName : string) (value : InputValue) =
             match value with
             | NullValue when tref.Kind = TypeKind.NON_NULL ->
                 AstError.AsResult (
@@ -2148,21 +2226,75 @@ module Ast =
 
         check
 
-    // A default value is a constant, so a variable in one is not followed: it would never end for a default that refers to its
-    // own variable. validateVariableDefaultsAreConstant reports it at the definition of the variable
-    let private checkVariableDefault
-        (schemaInfo : SchemaInfo)
-        (variables : VariableDefinition list)
-        (path : FieldPath)
-        (argName : string)
-        (varName : string)
-        =
-        match variables |> List.vtryFind (fun v -> v.VariableName = varName) with
-        | ValueSome { Type = variableType; DefaultValue = Some defaultValue } ->
-            match schemaInfo.TryGetInputType variableType with
+    /// <summary>
+    /// Checks the default value of the variable against its declared type. A default value is a constant, so a variable in
+    /// one is not followed: it would never end for a default that refers to its own variable. It is reported along with the
+    /// definition of the variable by <see cref="validateVariableDefaultsAreConstant"/>, whether a field uses the variable or not.
+    /// </summary>
+    let private checkVariableDefault (schemaInfo : SchemaInfo) (path : FieldPath) (argName : string) (variable : VariableDefinition) =
+        match variable.DefaultValue with
+        | None -> Success
+        | Some defaultValue ->
+            match schemaInfo.TryGetInputType (variable.Type) with
             | Some typeRef -> checkIsCoercible schemaInfo path (fun _ _ -> Success) typeRef argName defaultValue
             | None -> canNotCoerceError path argName
-        | _ -> Success
+
+    /// <summary>
+    /// A variable whose default value does not match its type, along with the errors that were found in the default.
+    /// </summary>
+    type private InvalidDefault = {
+        Variable : VariableDefinition
+        /// The errors of the default for each name of an argument or input field that takes the variable, as the errors name it.
+        /// The fields that take the variable under one name differ in the path of the errors only, so the default is not checked
+        /// again for each of them.
+        Reported : RememberedResults<string>
+    }
+
+    /// The variables of a definition whose default values do not match their types. The first definition of a name wins.
+    let private getVariablesWithInvalidDefaults (schemaInfo : SchemaInfo) (variables : VariableDefinition list) =
+        let names = HashSet.ordinalNames variables.Length
+        // Not sized: it is empty unless a definition has a default that does not match its type
+        let invalid = Dictionary<string, InvalidDefault> (StringComparer.Ordinal)
+        for variable in variables do
+            if
+                names.Add variable.VariableName
+                && not (ErrorLimit.passes (fun () -> checkVariableDefault schemaInfo [] variable.VariableName variable))
+            then
+                invalid.Add (
+                    variable.VariableName,
+                    {
+                        Variable = variable
+                        Reported = RememberedResults<string> (StringComparer.Ordinal)
+                    }
+                )
+        invalid
+
+    /// A reference to a variable among the argument values of a field or a directive
+    [<Struct>]
+    type private VariableReference = {
+        /// The position of the reference among all the references of the field
+        Order : int
+        /// The number of errors of the literal values that are found before the reference
+        ErrorsBefore : int
+        /// The argument or input field that takes the variable, as the errors name it
+        ArgumentName : string
+        /// The variable that is referenced
+        VariableName : string
+    }
+
+    /// <summary>
+    /// The outcome of the check of the literal values of the arguments of a selected field or of a directive, which every
+    /// definition shares: their errors, and the references to variables among them, whose defaults each definition checks for
+    /// itself.
+    /// </summary>
+    type private CheckedLiterals = {
+        /// The path of the selection that the literals were checked for, which the paths of the errors start with
+        Path : FieldPath
+        /// The errors of the literal values
+        Result : ValidationResult<GQLProblemDetails>
+        /// The references to each variable, in the order of the values
+        References : Dictionary<string, ResizeArray<VariableReference>>
+    }
 
     /// Checks the argument values against the inputs that take them, leaving each variable that they reference to the given check.
     let private checkArgumentValues
@@ -2180,32 +2312,144 @@ module Ast =
             | ValueNone -> Success
         )
 
+    /// Checks the literal values of the arguments, recording each reference to a variable
+    let private checkLiterals (schemaInfo : SchemaInfo) (path : FieldPath) (inputs : IntrospectionInputVal[]) (arguments : Argument list) =
+        // Not sized: the variables that the literals reference are known only by the check, and most fields reference none
+        let references = Dictionary<string, ResizeArray<VariableReference>> (StringComparer.Ordinal)
+        let recorded = ref 0
+        let record (argName : string) (varName : string) =
+            let found =
+                match references.TryGetValue varName with
+                | true, found -> found
+                | false, _ ->
+                    // A field seldom references a variable more than once
+                    let found = ResizeArray (1)
+                    references.Add (varName, found)
+                    found
+            found.Add {
+                Order = recorded.Value
+                ErrorsBefore = (ErrorLimit.scope ()).Count
+                ArgumentName = argName
+                VariableName = varName
+            }
+            recorded.Value <- recorded.Value + 1
+            Success
+        // In a scope of its own, which counts from zero, so that the references know how many errors of the literals precede them
+        use _ = ErrorLimit.within (ErrorLimit.current ())
+        let result = checkArgumentValues schemaInfo record path inputs arguments
+        {
+            Path = path
+            Result = result
+            References = references
+        }
+
+    /// <summary>
+    /// The errors of the argument values of a field or a directive in one definition: those of the literal values, with the
+    /// errors of each invalid default where the variable that has it is referenced.
+    /// </summary>
+    let private reportArguments
+        (checkDefault : string -> string -> ValidationResult<GQLProblemDetails>)
+        (invalidDefaults : Dictionary<string, InvalidDefault>)
+        (path : FieldPath)
+        (literals : CheckedLiterals)
+        =
+        let literalResult = moveResult literals.Path path literals.Result
+        if invalidDefaults.Count = 0 then
+            literalResult
+        else
+            // Only the references to variables with invalid defaults report anything, while the others can be many, so the
+            // smaller of the two sets of names is walked, as either can be large
+            let references =
+                (if literals.References.Count <= invalidDefaults.Count then
+                     literals.References.Keys |> Seq.filter invalidDefaults.ContainsKey
+                 else
+                     invalidDefaults.Keys |> Seq.filter literals.References.ContainsKey)
+                |> Seq.collect (fun name -> literals.References[name])
+                |> Seq.sortBy _.Order
+            seq {
+                let mutable errors =
+                    match literalResult with
+                    | Success -> []
+                    | ValidationError errors -> errors
+                let mutable reported = 0
+                for reference in references do
+                    // The errors of the literals that come before the reference
+                    while reported < reference.ErrorsBefore && not errors.IsEmpty do
+                        let error = errors.Head
+                        yield fun () -> ValidationError [ error ]
+                        errors <- errors.Tail
+                        reported <- reported + 1
+                    // Run by the collection rather than by the sequence, so that the errors that the check counts are not counted again
+                    yield fun () -> checkDefault reference.ArgumentName reference.VariableName
+                for error in errors do
+                    yield fun () -> ValidationError [ error ]
+            }
+            |> ValidationResult.collect (fun check -> check ())
+
     let internal validateInputValues (ctx : ValidationContext) =
+        // The literal values of a field pass or fail alike in every definition, so they are checked once. Only the defaults of
+        // the variables that the field references differ between the definitions. Neither this dictionary nor that of the
+        // directives is sized: the numbers of the fields and of the directives are known only by going through the definitions
+        let checkedLiterals = Dictionary<SelectedField, CheckedLiterals> (selectedFieldComparer)
+        // So are those of a directive, by the directive as it is written, which selections and definitions share
+        let checkedDirectiveLiterals = lazy (Dictionary<Directive, CheckedLiterals> (HashIdentity.Reference))
+        let checkDefaultOf = fun struct (path, argName, variable) -> checkVariableDefault ctx.Schema path argName variable
         ctx.Definitions
         |> ValidationResult.collect (fun def ->
             let struct (variables, selectionSet) =
                 match def with
                 | OperationDefinitionInfo odef -> struct (odef.Definition.VariableDefinitions, odef.SelectionSet)
                 | FragmentDefinitionInfo fdef -> struct ([], fdef.SelectionSet)
-
-            /// Checks arguments against their inputs, where a variable stands for the default value of its definition
-            let check (path : FieldPath) (inputs : IntrospectionInputVal[]) (arguments : Argument list) =
-                checkArgumentValues ctx.Schema (checkVariableDefault ctx.Schema variables path) path inputs arguments
+            let invalidDefaults = getVariablesWithInvalidDefaults ctx.Schema variables
+            // The errors of the literals along with those of the invalid defaults of this definition, at the path
+            let report (path : FieldPath) (literals : CheckedLiterals) =
+                // Called for the variables with invalid defaults only
+                let checkDefault (argName : string) (varName : string) =
+                    let invalid = invalidDefaults[varName]
+                    invalid.Reported.GetOrCheck (argName, path, checkDefaultOf, struct (path, argName, invalid.Variable))
+                reportArguments checkDefault invalidDefaults path literals
 
             /// Checks the argument values of each of the directives that the schema defines
             let checkDirectives (path : FieldPath) (directives : Directive list) =
-                onKnownDirectives ctx.Schema directives (fun directiveDef directive -> check path directiveDef.Args directive.Arguments)
+                onKnownDirectives ctx.Schema directives (fun directiveDef directive ->
+                    if directive.Arguments.IsEmpty then
+                        Success
+                    else
+                        let literals =
+                            match checkedDirectiveLiterals.Value.TryGetValue directive with
+                            | true, literals -> literals
+                            | false, _ ->
+                                let literals = checkLiterals ctx.Schema path directiveDef.Args directive.Arguments
+                                checkedDirectiveLiterals.Value.Add (directive, literals)
+                                literals
+                        report path literals
+                )
 
             /// Checks the argument values of a field and of its directives
             let checkSelection (selection : SelectionInfo) =
-                let argumentsValid = check selection.Path selection.InputValues selection.Field.Arguments
+                let argumentsValid =
+                    if selection.Field.Arguments.IsEmpty then
+                        Success
+                    else
+                        let field = selectedField selection
+                        let literals =
+                            match checkedLiterals.TryGetValue field with
+                            | true, literals -> literals
+                            | false, _ ->
+                                let literals =
+                                    checkLiterals ctx.Schema selection.Path selection.InputValues selection.Field.Arguments
+                                checkedLiterals[field] <- literals
+                                literals
+                        report selection.Path literals
                 argumentsValid @@ checkDirectives selection.Path selection.Field.Directives
 
+            // The variables, and so the outcome of the check, are those of one definition
+            let checkSelectionOnce = checkOncePerField ctx checkSelection
             let directivesValid =
                 def.Definition
                 |> onDirectivesOutsideFields (fun _ -> ValueNone) (fun path _ directives -> checkDirectives path directives)
             directivesValid
-            @@ (selectionSet |> onSelectionsAndBelow checkSelection)
+            @@ (selectionSet |> onSelectionsAndBelow checkSelectionOnce)
         )
 
     let rec private getDistinctDirectiveNamesInSelection (path : FieldPath) (selection : Selection) : (FieldPath * Set<string>) list =
@@ -2462,11 +2706,19 @@ module Ast =
             | _ -> Success)
 
     /// Whether the value is a variable or has one among its items or fields, at any depth
-    let rec private refersToVariable (value : InputValue) =
+    let private refersToVariable (value : InputValue) =
+        // A document that is built in code can hold the same list or object many times over, so each of them is entered once
+        let rec refers (entered : HashSet<obj>) (value : InputValue) =
+            match value with
+            | VariableName _ -> true
+            | ListValue items -> entered.Add (heldBy value) && items |> List.exists (refers entered)
+            | ObjectValue props -> entered.Add (heldBy value) && props |> Map.exists (fun _ item -> refers entered item)
+            | _ -> false
+        // The set of the entered lists and objects is not sized: how many the value holds is known only by the walk
         match value with
         | VariableName _ -> true
-        | ListValue items -> items |> List.exists refersToVariable
-        | ObjectValue props -> props |> Map.exists (fun _ item -> refersToVariable item)
+        | ListValue _
+        | ObjectValue _ -> refers (HashSet<obj> (HashIdentity.Reference)) value
         | _ -> false
 
     /// Reports a default value of a variable that refers to a variable, as a default value is a constant: it is used when no value
@@ -2523,6 +2775,72 @@ module Ast =
             |> ValidationResult.collect (checkVariablesDefinedInValue variableDefinitions reportUndefined)
         | _ -> Success
 
+    /// The variables that the values of the arguments of a field or of a directive refer to, at any depth
+    type private ReferencedVariables = {
+        /// Each reference, with the name of the argument that holds it, in the order of the values
+        References : struct (string * string)[]
+        /// The name of each referenced variable, once
+        Names : string[]
+    }
+
+    /// Finds the variables that the values of the arguments refer to
+    let private findReferencedVariables (arguments : Argument list) =
+        // Not sized: how many references the values hold is known only by walking them
+        let references = ResizeArray<struct (string * string)> ()
+        for argument in arguments do
+            // With no variable defined, the walk reports each reference, which is recorded here
+            argument.Value
+            |> checkVariablesDefinedInValue Set.empty (fun varName ->
+                references.Add (struct (argument.Name, varName))
+                Success
+            )
+            |> ignore
+        {
+            References = references.ToArray ()
+            Names =
+                references
+                |> Seq.map (fun (struct (_, varName)) -> varName)
+                |> Seq.distinct
+                |> Seq.toArray
+        }
+
+    /// <summary>
+    /// Gives the error that <paramref name="reportUndefined"/> creates from the names of the argument and of the variable for
+    /// each reference of the arguments to a variable that the operation does not define.
+    /// </summary>
+    /// <remarks>
+    /// A fragment is looked into by every operation that spreads it, while the values of its arguments are the same for all of
+    /// them, so they are walked once: <paramref name="referenced"/> keeps what was found, by the list of the arguments.
+    /// </remarks>
+    let private checkVariablesDefinedInArguments
+        (referenced : Dictionary<Argument list, ReferencedVariables>)
+        (variableDefinitions : Set<string>)
+        (reportUndefined : string -> string -> ValidationResult<GQLProblemDetails>)
+        (arguments : Argument list)
+        =
+        if arguments.IsEmpty then
+            Success
+        else
+            let variables =
+                match referenced.TryGetValue arguments with
+                | true, variables -> variables
+                | false, _ ->
+                    let variables = findReferencedVariables arguments
+                    referenced.Add (arguments, variables)
+                    variables
+            // The references can be many more than the names, so they are gone through only when one of the names is undefined,
+            // which gives an error
+            if variables.Names |> Array.forall variableDefinitions.Contains then
+                Success
+            else
+                variables.References
+                |> ValidationResult.collect (fun (struct (argumentName, varName)) ->
+                    if variableDefinitions.Contains varName then
+                        Success
+                    else
+                        reportUndefined argumentName varName
+                )
+
     /// What a directive is on, which the error of a variable that the directive refers to names
     [<Struct>]
     type private DirectiveOwner =
@@ -2532,26 +2850,24 @@ module Ast =
         | OfFragmentDefinition of fragment : string
 
     let private checkVariablesDefinedInDirective
+        (referenced : Dictionary<Argument list, ReferencedVariables>)
         (variableDefinitions : Set<string>)
         (path : FieldPath)
         (owner : DirectiveOwner)
         (directive : Directive)
         =
         directive.Arguments
-        |> ValidationResult.collect (fun arg ->
-            arg.Value
-            |> checkVariablesDefinedInValue variableDefinitions (fun varName ->
-                // The path cannot name the owner: it is empty for an inline fragment at the root of an anonymous operation
-                let ownerDescription =
-                    match owner with
-                    | OfField field -> $"field with alias or name '%s{field}'"
-                    | OfInlineFragment -> "an inline fragment"
-                    | OfFragmentSpread spread -> $"fragment spread '%s{spread}'"
-                    | OfFragmentDefinition fragment -> $"fragment '%s{fragment}'"
-                AstError.AsResult (
-                    $"A variable '%s{varName}' is referenced in an argument '%s{arg.Name}' of directive '%s{directive.Name}' of %s{ownerDescription}, but that variable is not defined in the operation.",
-                    path
-                )
+        |> checkVariablesDefinedInArguments referenced variableDefinitions (fun argumentName varName ->
+            // The path cannot name the owner: it is empty for an inline fragment at the root of an anonymous operation
+            let ownerDescription =
+                match owner with
+                | OfField field -> $"field with alias or name '%s{field}'"
+                | OfInlineFragment -> "an inline fragment"
+                | OfFragmentSpread spread -> $"fragment spread '%s{spread}'"
+                | OfFragmentDefinition fragment -> $"fragment '%s{fragment}'"
+            AstError.AsResult (
+                $"A variable '%s{varName}' is referenced in an argument '%s{argumentName}' of directive '%s{directive.Name}' of %s{ownerDescription}, but that variable is not defined in the operation.",
+                path
             )
         )
 
@@ -2578,22 +2894,20 @@ module Ast =
     /// </remarks>
     let private getVariableDefinitionChecks
         (fragments : IReadOnlyDictionary<string, FragmentDefinition>)
+        (referenced : Dictionary<Argument list, ReferencedVariables>)
         (variableDefinitions : Set<string>)
         (path : FieldPath)
         (selections : Selection list)
         : (unit -> ValidationResult<GQLProblemDetails>) seq =
         let checkDirectives (path : FieldPath) (owner : DirectiveOwner) (directives : Directive list) () =
             directives
-            |> ValidationResult.collect (checkVariablesDefinedInDirective variableDefinitions path owner)
+            |> ValidationResult.collect (checkVariablesDefinedInDirective referenced variableDefinitions path owner)
         let checkArguments (path : FieldPath) (field : Field) () =
             field.Arguments
-            |> ValidationResult.collect (fun arg ->
-                arg.Value
-                |> checkVariablesDefinedInValue variableDefinitions (fun varName ->
-                    AstError.AsResult (
-                        $"A variable '$%s{varName}' is referenced in argument '%s{arg.Name}' of field with alias or name '%s{field.AliasOrName}', but that variable is not defined in the operation.",
-                        path
-                    )
+            |> checkVariablesDefinedInArguments referenced variableDefinitions (fun argumentName varName ->
+                AstError.AsResult (
+                    $"A variable '$%s{varName}' is referenced in argument '%s{argumentName}' of field with alias or name '%s{field.AliasOrName}', but that variable is not defined in the operation.",
+                    path
                 )
             )
         seq {
@@ -2635,6 +2949,8 @@ module Ast =
         for fragment in fragmentDefinitions do
             if not (fragments.ContainsKey fragment.Name.Value) then
                 fragments.Add (fragment.Name.Value, fragment)
+        // Not sized: how many lists of arguments the operations reach is known only by going through them
+        let referenced = Dictionary<Argument list, ReferencedVariables> (HashIdentity.Reference)
         ctx.Document.Definitions
         |> ValidationResult.collect (function
             | OperationDefinition def ->
@@ -2644,7 +2960,7 @@ module Ast =
                     |> Seq.map _.VariableName
                     |> Set.ofSeq
                 def.SelectionSet
-                |> getVariableDefinitionChecks fragments varNames path
+                |> getVariableDefinitionChecks fragments referenced varNames path
                 |> ValidationResult.collect (fun check -> check ())
             | _ -> Success)
 
