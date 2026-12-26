@@ -1435,6 +1435,9 @@ and [<CustomEquality; NoComparison>] internal ObjectDefinition<'Val> = {
     /// Lazy resolver for the object fields. It must be lazy in
     /// order to allow self-recursive type references.
     FieldsFn : Lazy<Map<string, FieldDef<'Val>>>
+    /// The same fields for the code that does not know the type of the object, such as planning, which looks every
+    /// selected field up in them. The map is converted once, as a conversion makes a new map with all the fields.
+    UntypedFields : Lazy<Map<string, FieldDef>>
     /// Collection of interfaces implemented by the current object.
     Implements : InterfaceDef[]
     /// Optional function used to recognize of provided
@@ -1458,7 +1461,7 @@ and [<CustomEquality; NoComparison>] internal ObjectDefinition<'Val> = {
     interface ObjectDef with
         member x.Name = x.Name
         member x.Description = x.Description
-        member x.Fields = x.FieldsFn.Force () |> Map.map (fun k v -> upcast v)
+        member x.Fields = x.UntypedFields.Force ()
         member x.Implements = x.Implements
         member x.IsTypeOf = x.IsTypeOf
 

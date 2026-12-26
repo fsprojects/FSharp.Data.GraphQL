@@ -76,7 +76,10 @@ module internal List =
     /// <param name="predicate">Function to test each element.</param>
     /// <param name="source">The input list.</param>
     /// <returns>ValueSome of the first matching element, or ValueNone if no match is found.</returns>
-    let vtryFind predicate list = list |> Seq.where predicate |> Seq.vtryHead
+    let rec vtryFind predicate (source : 'T list) =
+        match source with
+        | [] -> ValueNone
+        | head :: tail -> if predicate head then ValueSome head else vtryFind predicate tail
 
     let vtryItem index list =
         let rec loop currentIndex list =
