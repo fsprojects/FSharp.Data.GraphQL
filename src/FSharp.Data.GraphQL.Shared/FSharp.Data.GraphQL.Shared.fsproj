@@ -6,6 +6,13 @@
     <ProduceReferenceAssembly>true</ProduceReferenceAssembly>
     <Deterministic>true</Deterministic>
 
+    <!-- With parallel compilation, on by default, the compiler now and then emits "obj" in place of a type argument in Introspection.fs, without any
+         diagnostic, and every schema then fails with an InvalidCastException. It looks like https://github.com/dotnet/fsharp/issues/20812.
+         Remove both properties once the pinned SDK has the fixes of the compiler (dotnet/fsharp#20879 and #20821, in the release notes of 11.0.200).
+         FS0075 only says that the switch is meant for tests -->
+    <ParallelCompilation>false</ParallelCompilation>
+    <NoWarn>$(NoWarn);FS0075</NoWarn>
+
     <Description>Shared library for FSharp.Data.GraphQL.Server and FSharp.Data.GraphQL.Cient</Description>
 
     <!--<AssemblyOriginatorKeyFile>..\..\FSharp.Data.GraphQL.snk</AssemblyOriginatorKeyFile>
