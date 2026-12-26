@@ -64,6 +64,13 @@
     <Compile Include="PlanningTests.fs" />
     <Compile Include="PropertyTrackerTests.fs" />
     <Compile Include="ExecutionTests.fs" />
+    <Compile Include="CollectFieldsTests\Common.fs" />
+    <Compile Include="CollectFieldsTests\RepeatedFieldTests.fs" />
+    <Compile Include="CollectFieldsTests\TypeConditionTests.fs" />
+    <Compile Include="CollectFieldsTests\DirectiveConditionTests.fs" />
+    <Compile Include="CollectFieldsTests\DirectiveVariableTests.fs" />
+    <Compile Include="CollectFieldsTests\DeferAndStreamTests.fs" />
+    <Compile Include="CollectFieldsTests\SubscriptionTests.fs" />
     <Compile Include="ExecutorMiddlewareTests.fs" />
     <Compile Include="MutationTests.fs" />
     <Compile Include="ResolveTests.fs" />
@@ -132,6 +139,10 @@
     <Compile Include="ValidationDoSTests\InputValueTests.fs" />
     <Compile Include="ValidationDoSTests\OperationTests.fs" />
     <Compile Include="ParserLimitsTests.fs" />
+    <Compile Include="PlanningDoSTests\Common.fs" />
+    <Compile Include="PlanningDoSTests\PlanReuseTests.fs" />
+    <Compile Include="PlanningDoSTests\PlannedFieldLimitTests.fs" />
+    <Compile Include="PlanningDoSTests\DeferredExecutionTests.fs" />
     <Compile Include="AssemblyInfo.fs" />
   </ItemGroup>
 

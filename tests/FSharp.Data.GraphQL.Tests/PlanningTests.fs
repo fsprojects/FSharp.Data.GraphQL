@@ -7,6 +7,7 @@ module FSharp.Data.GraphQL.Tests.PlanningTests
 
 open System
 open System.Collections.Immutable
+open System.Text.Json
 open Xunit
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Ast
@@ -248,71 +249,102 @@ let private describeField (field : ExecutionInfo) =
 let private skipVariables (skipFirst : bool) (skipSecond : bool) =
     ImmutableDictionary<string, obj>.Empty.Add("skipFirst", box skipFirst).Add("skipSecond", box skipSecond)
 
-/// Whether the field is included for the variables of a request
-let private isIncluded (variables : ImmutableDictionary<string, obj>) (field : ExecutionInfo) =
-    match field.Include variables with
-    | Ok included -> included
-    | Error errors ->
-        fail $"Expected to decide whether the field '%s{field.Identifier}' is included, but got the errors %A{errors}"
-        false
-
-/// Whether the field is included for the requests that skip neither of two selections, the first, the second and both of them
-let private includedForEachSkip (field : ExecutionInfo) =
-    [| struct (false, false); struct (true, false); struct (false, true); struct (true, true) |]
-    |> Array.map (fun struct (skipFirst, skipSecond) -> isIncluded (skipVariables skipFirst skipSecond) field)
+/// The fields that a request with the variables executes at the root of the operation, which are the fields of its plan with
+/// the variables applied: the selections that a condition excludes are gone and those of a field are merged
+let private executedFields (plan : ExecutionPlan) (variables : ImmutableDictionary<string, obj>) =
+    match applyVariables DocumentLimitsDefaults.MaxPlannedFields variables plan.Fields with
+    | Ok fields -> fields
+    | Error errors -> failwith $"Expected to apply the variables to the plan, but got the errors %A{errors}"
 
 [<Fact>]
-let ``Planning must include a field selected more than once when any of its selections is included``() =
-    let peopleField =
-        planRootField peopleExecutor """query ($skipFirst : Boolean!, $skipSecond : Boolean!) {
+let ``Applying the variables must leave a field selected more than once to the selections that are included``() =
+    // The selections of a field that have other conditions stay apart in the plan, and the variables of a request decide
+    // which of them are executed
+    let describeWhenSkipping query skipFirst skipSecond =
+        let plan = peopleExecutor.CreateExecutionPlanOrFail(query)
+        executedFields plan (skipVariables skipFirst skipSecond) |> List.map describeField |> Seq.toArray
+    let describeSkipping = describeWhenSkipping """query ($skipFirst : Boolean!, $skipSecond : Boolean!) {
             people @skip(if: $skipFirst) { firstName }
             people @skip(if: $skipSecond) { lastName }
         }"""
-    // The field is left out of the response only when both of its selections are skipped
-    includedForEachSkip peopleField |> equals [| true; true; true; false |]
-    // while each field under it is there as far as the selection that has it is included
-    let personFields = fieldsUnder peopleField
-    includedForEachSkip (personFields |> List.find (fun field -> field.Identifier = "firstName"))
-    |> equals [| true; false; true; false |]
-    includedForEachSkip (personFields |> List.find (fun field -> field.Identifier = "lastName"))
-    |> equals [| true; true; false; false |]
+    // The field is left out of the response only when both of its selections are skipped, and has the fields of those that are not
+    describeSkipping false false |> equals [| "plain [firstName, lastName]" |]
+    describeSkipping true false |> equals [| "plain [lastName]" |]
+    describeSkipping false true |> equals [| "plain [firstName]" |]
+    describeSkipping true true |> equals [||]
     // A field selected by both selections is there as far as any of them includes it
-    let sharedField =
-        planRootField peopleExecutor """query ($skipFirst : Boolean!, $skipSecond : Boolean!) {
+    let describeSharedSkipping = describeWhenSkipping """query ($skipFirst : Boolean!, $skipSecond : Boolean!) {
             people { firstName @skip(if: $skipFirst) }
             people { firstName @skip(if: $skipSecond) }
         }"""
-    includedForEachSkip (single (fieldsUnder sharedField)) |> equals [| true; true; true; false |]
+    describeSharedSkipping false false |> equals [| "plain [firstName]" |]
+    describeSharedSkipping true false |> equals [| "plain [firstName]" |]
+    describeSharedSkipping false true |> equals [| "plain [firstName]" |]
+    describeSharedSkipping true true |> equals [| "plain []" |]
+
+[<Theory>]
+[<InlineData "{ people { firstName @skip(if: true) firstName } }">]
+[<InlineData "{ people { firstName firstName @skip(if: true) } }">]
+[<InlineData "{ people { firstName @include(if: false) firstName } }">]
+let ``Applying the variables must leave a leaf field that one of its selections includes`` (query : string) =
+    let plan = peopleExecutor.CreateExecutionPlanOrFail query
+    executedFields plan ImmutableDictionary.Empty
+    |> List.map describeField
+    |> Seq.toArray
+    |> equals [| "plain [firstName]" |]
+
+[<Theory>]
+// The selections of a field under other conditions are kept apart, so only the streamed one is executed
+[<InlineData("{ people @skip(if: true) { firstName } ... { people @stream { lastName } } }", "streamed [lastName]")>]
+// The same goes for a plain selection after a skipped streamed one
+[<InlineData("{ people @skip(if: true) @stream { firstName } ... { people { lastName } } }", "plain [lastName]")>]
+// The field is delivered with its object as soon as one of the included selections asks for that
+[<InlineData("{ people @skip(if: true) { firstName } ... { people @stream { lastName } } ... { people { lastName } } }", "plain [lastName]")>]
+let ``Applying the variables must execute only the selections of a field that are included`` (query : string, expected : string) =
+    let plan = peopleExecutor.CreateExecutionPlanOrFail query
+    executedFields plan ImmutableDictionary.Empty
+    |> List.map describeField
+    |> Seq.toArray
+    |> equals [| expected |]
 
 [<Theory>]
 [<InlineData true>]
 [<InlineData false>]
-let ``Planning must include a field selected very many times under conditions without overflowing the stack`` (skipFirst : bool) =
-    // The conditions of the merged selections are evaluated one after another: a call nested in the one before for each of
-    // them would overflow the stack, which ends the process. A call for each of six thousand selections overflows 256 KiB
+let ``Applying the variables must handle a field selected very many times under conditions without overflowing the stack``
+    (skipFirst : bool)
+    =
+    // The conditions of the selections are evaluated one after another: a call nested in the one before for each of them would
+    // overflow the stack, which ends the process. A call for each of six thousand selections overflows 256 KiB
     let selections = String.replicate 6_000 "people @skip(if: $skipFirst) { firstName } "
-    let peopleField = planRootField peopleExecutor $"query ($skipFirst : Boolean!) {{ %s{selections} }}"
+    let plan = peopleExecutor.CreateExecutionPlanOrFail $"query ($skipFirst : Boolean!) {{ %s{selections} }}"
     let variables = skipVariables skipFirst false
-    let struct (peopleIncluded, firstNameIncluded) =
+    let executed =
         runOnThread (256 * 1024) (TimeSpan.FromSeconds 10.0) (fun () ->
-            struct (isIncluded variables peopleField, isIncluded variables (single (fieldsUnder peopleField)))
+            executedFields plan variables |> Seq.map describeField |> Seq.toArray
         )
-    peopleIncluded |> equals (not skipFirst)
-    firstNameIncluded |> equals (not skipFirst)
+    executed |> equals (if skipFirst then [||] else [| "plain [firstName]" |])
 
 [<Fact>]
-let ``Planning must include a field selected in a skipped fragment and again outside of it``() =
-    let peopleField =
-        planRootField peopleExecutor """query ($skipFirst : Boolean!) {
+let ``Applying the variables must leave a field selected in a skipped fragment and again outside of it to the selection outside``() =
+    let plan =
+        peopleExecutor.CreateExecutionPlanOrFail """query ($skipFirst : Boolean!) {
             ... @skip(if: $skipFirst) { people { firstName } }
             people { lastName }
         }"""
+
+    let describeSkipping skipFirst = executedFields plan (skipVariables skipFirst false) |> List.map describeField |> Seq.toArray
     // The selection outside of the fragment is never skipped
-    includedForEachSkip peopleField |> equals [| true; true; true; true |]
+    describeSkipping false |> equals [| "plain [firstName, lastName]" |]
+    describeSkipping true |> equals [| "plain [lastName]" |]
 
 [<Fact>]
-let ``Planning must not defer a field that another selection of the same field selects directly``() =
-    let describePeople query = planRootField peopleExecutor query |> fieldsUnder |> describeFields
+let ``Applying the variables must not defer a field that another selection of the same field selects directly``() =
+    // The plan holds the field in the fragment as well, and the variables of a request decide which fragments are deferred
+    let describeExecuted query (find : ExecutionInfo -> ExecutionInfo) =
+        let plan = peopleExecutor.CreateExecutionPlanOrFail(query)
+        executedFields plan ImmutableDictionary.Empty |> single |> find |> fieldsUnder |> describeFields
+
+    let describePeople query = describeExecuted query id
     // The field is delivered with the object and left out of the fragment, whichever selection comes first
     describePeople "{ people { firstName } people { ... @defer { firstName lastName } } }"
     |> equals [| "firstName"; "@defer#0 (id 0) [lastName]" |]
@@ -323,43 +355,43 @@ let ``Planning must not defer a field that another selection of the same field s
     |> equals [| "firstName"; "lastName" |]
     // The same goes for the fields under a field selected more than once, at any depth
     let describeFriends query =
-        planRootField peopleExecutor query
-        |> fieldsUnder
-        |> List.find (fun field -> field.Identifier = "friends")
-        |> fieldsUnder
-        |> describeFields
+        describeExecuted query (fun people -> fieldsUnder people |> List.find (fun field -> field.Identifier = "friends"))
     describeFriends "{ people { friends { firstName } } people { friends { ... @defer { firstName lastName } } } }"
     |> equals [| "firstName"; "@defer#0 (id 0) [lastName]" |]
 
 [<Fact>]
-let ``Planning must keep the first selection of a deferred, live or streamed field selected more than once``() =
+let ``Planning must merge the selections of a deferred, live or streamed field selected more than once``() =
     let describeFriends query =
         planRootField peopleExecutor query
         |> fieldsUnder
         |> List.find (fun field -> field.Identifier = "friends")
         |> describeField
-    // The selections of such a field are not merged yet, so the one that comes first stays, as it did before the selections were
-    // merged. The specification merges them (CollectFields), so `lastName` below is lost: #672 merges these selections as well
-    // and rewrites this test
+    // Every selection of the field defers or streams it alike, so the merged field does, with everything they select
     describeFriends "{ people { friends @stream { firstName } } people { friends @stream { lastName } } }"
-    |> equals "streamed [firstName]"
+    |> equals "streamed [firstName, lastName]"
     describeFriends "{ people { friends @defer { firstName } } people { friends @defer { lastName } } }"
-    |> equals "deferred [firstName]"
+    |> equals "deferred [firstName, lastName]"
+    // A selection that asks for the field to be live makes all of it live
     describeFriends "{ people { friends @live { firstName } } people { friends @live { lastName } } }"
-    |> equals "live [firstName]"
-    // That is so even when only one of the selections wraps the field, or each wraps it another way
+    |> equals "live [firstName, lastName]"
+    describeFriends "{ people { friends { firstName } } people { friends @live { lastName } } }"
+    |> equals "live [firstName, lastName]"
+    // A selection that does not defer or stream the field asks for it with its object, which then holds all of it, and so does
+    // a selection that defers or streams it another way
     describeFriends "{ people { friends { firstName } } people { friends @stream { lastName } } }"
-    |> equals "plain [firstName]"
+    |> equals "plain [firstName, lastName]"
     describeFriends "{ people { friends @stream { firstName } } people { friends { lastName } } }"
-    |> equals "streamed [firstName]"
+    |> equals "plain [firstName, lastName]"
     describeFriends "{ people { friends @stream { firstName } } people { friends @defer { lastName } } }"
-    |> equals "streamed [firstName]"
-    // The fields that are not wrapped are merged still
+    |> equals "plain [firstName, lastName]"
     describeFriends "{ people { friends { firstName } } people { friends { lastName } } }"
     |> equals "plain [firstName, lastName]"
+    // also one that streams it between two that do not
+    describeFriends "{ people { friends { firstName } } people { friends @stream { lastName } } people { friends { age } } }"
+    |> equals "plain [firstName, lastName, age]"
 
 [<Fact>]
-let ``Planning must keep the first selection of a streamed field of an abstract type selected more than once``() =
+let ``Planning must merge the selections of a streamed field of an abstract type selected more than once``() =
     let describeFriends executor query =
         planRootField executor query
         |> fieldsUnderOfType "Person"
@@ -367,9 +399,9 @@ let ``Planning must keep the first selection of a streamed field of an abstract 
         |> describeField
     // The selections under the same type condition are merged by the abstraction, whichever abstract type it is
     describeFriends interfaceNamesExecutor "{ names { ... on Person { friends @stream { firstName } } ... on Person { friends @stream { lastName } } } }"
-    |> equals "streamed [firstName]"
+    |> equals "streamed [firstName, lastName]"
     describeFriends unionNamesExecutor "{ names { ... on Person { friends @stream { firstName } friends @stream { lastName } } } }"
-    |> equals "streamed [firstName]"
+    |> equals "streamed [firstName, lastName]"
 
 [<Fact>]
 let ``Planning must keep the deferred fragments of every selection of a field selected more than once``() =
@@ -388,12 +420,12 @@ let ``Planning must keep the deferred fragments of every selection of a field se
     |> equals [| "@defer#0 (id 0, label 'first') [firstName]"
                  "@defer#1 (id 1, label 'last') [lastName]"
                  "@defer#2 (id 2, label 'age') [age]" |]
-    // also when a fragment is nested in a deferred fragment, which has the id after the nested one
+    // also when a fragment is nested in a deferred fragment, as the ids follow the order of the document
     describePeople """{
         people { ... @defer(label: "outer") { ... @defer(label: "inner") { firstName } } }
         people { ... @defer(label: "last") { lastName } }
     }"""
-    |> equals [| "@defer#1 (id 1, label 'outer') [@defer#0 (id 0, label 'inner') [firstName]]"
+    |> equals [| "@defer#0 (id 0, label 'outer') [@defer#1 (id 1, label 'inner') [firstName]]"
                  "@defer#2 (id 2, label 'last') [lastName]" |]
     // and when the selection is merged with the selection of a fragment spread
     describePeople """query {
@@ -737,10 +769,13 @@ let ``Planning must return ResolveAbstraction even when all fragments are non-ma
 [<Fact>]
 let ``Executor rejects fields that planning cannot merge instead of throwing`` () =
     // Validation does not look into the selection set of a field that is selected once, so these reach planning. A field
-    // with a selection set and one without cannot be merged, whether they are selected side by side or through a fragment
+    // with a selection set and one without cannot be merged, in either order, whether they are selected side by side or
+    // through a fragment
     let queries = [|
         "{ people { x: firstName x: friends { firstName } } }"
         "{ people { x: firstName ... on Person { x: friends { firstName } } } }"
+        "{ people { x: friends { firstName } x: firstName } }"
+        "{ people { x: friends { firstName } ... on Person { x: firstName } } }"
     |]
     let message =
         "Field name or alias 'x' is used for fields that cannot be merged, such as a field with a selection set and one without. Use different aliases for them."
@@ -749,3 +784,25 @@ let ``Executor rejects fields that planning cannot merge instead of throwing`` (
         ensureRequestError result <| fun errors ->
             let error = Assert.Single errors
             equals message error.Message
+
+[<Fact>]
+let ``Executor rejects fields that cannot be merged once the variables include both of them`` () =
+    // Selections under other conditions are kept apart by planning, and merged when the variables include both of them
+    let query =
+        """query ($skipFirst : Boolean!, $skipSecond : Boolean!) {
+            people { x: firstName @skip(if: $skipFirst) x: friends @skip(if: $skipSecond) { firstName } }
+        }"""
+
+    let execute (skipFirst : bool) (skipSecond : bool) =
+        let variables =
+            ImmutableDictionary<string, JsonElement>.Empty
+                .Add("skipFirst", JsonSerializer.SerializeToElement skipFirst)
+                .Add ("skipSecond", JsonSerializer.SerializeToElement skipSecond)
+        peopleExecutor.AsyncExecute (query, getMockInputContext, variables = variables)
+        |> sync
+    execute true false |> ensureDirect <| fun _ errors -> Assert.Empty errors
+    execute false false |> ensureRequestError <| fun errors ->
+        let error = Assert.Single errors
+        equals
+            "Field name or alias 'x' is used for fields that cannot be merged, such as a field with a selection set and one without. Use different aliases for them."
+            error.Message
