@@ -6,6 +6,7 @@ module FSharp.Data.GraphQL.Parser
 
 open System
 open System.Globalization
+open System.Text
 open FParsec
 open FSharp.Data.GraphQL.Ast
 open FsToolkit.ErrorHandling
@@ -85,33 +86,108 @@ module internal Internal =
         let isIdentifierChar c = isAsciiLetter c || isDigit c || c = '_'
         many1Satisfy2 isIdentifierFirstChar isIdentifierChar
 
+    /// The quotes around a block string. tryFindNestingViolation looks for them as well.
+    [<Literal>]
+    let BlockStringQuotes = "\"\"\""
+
+    /// <summary>
+    /// The value of a block string by the characters between its quotes, see
+    /// <see href="https://spec.graphql.org/September2025/#BlockStringValue()">BlockStringValue</see>: without the indentation that
+    /// all the lines have in common and without the blank lines at the beginning and at the end.
+    /// </summary>
+    /// <param name="rawValue">The characters between the quotes, in which every line ends with a line feed.</param>
+    let blockStringValue (rawValue : string) =
+        // Only these two are white space here, unlike between the tokens
+        let indentOf (line : string) = line.Length - line.AsSpan().TrimStart(" \t".AsSpan ()).Length
+        let hasText (line : string) = indentOf line < line.Length
+        let lines = rawValue.Split '\n'
+        match Array.FindIndex (lines, hasText) with
+        | -1 -> ""
+        | firstLine ->
+            // The text of the first line starts right after the quotes, so its white space is not an indentation
+            let commonIndent =
+                lines
+                |> Seq.skip 1
+                |> Seq.filter hasText
+                |> Seq.map indentOf
+                |> Seq.fold min Int32.MaxValue
+            let value = StringBuilder rawValue.Length
+            for index in firstLine .. Array.FindLastIndex (lines, hasText) do
+                let line = lines[index]
+                // A blank line may be shorter than the indentation
+                let start = if index = 0 then 0 else min commonIndent line.Length
+                if index > firstLine then
+                    value.Append '\n' |> ignore
+                value.Append (line, start, line.Length - start) |> ignore
+            value.ToString ()
+
     // 2.9.4 StringValue
     let stringValue =
         let escapedCharacter =
             let escaped =
                 anyOf [| '"'; '\\'; '/'; 'b'; 'f'; 'n'; 'r'; 't' |]
                 |>> function
-                    | 'b' -> '\b'
-                    | 'f' -> '\u000C'
-                    | 'n' -> '\n'
-                    | 'r' -> '\r'
-                    | 't' -> '\t'
-                    | c -> c
-            let unicode =
-                pchar 'u'
-                >>. pipe4 hex hex hex hex (fun h3 h2 h1 h0 ->
-                    let hex2int c = (int c &&& 15) + (int c >>> 6) * 9
-                    (hex2int h3) * 4096
-                    + (hex2int h2) * 256
-                    + (hex2int h1) * 16
-                    + hex2int h0
-                    |> char)
-            pchar '\\' >>. (escaped <|> unicode)
+                    | 'b' -> "\b"
+                    | 'f' -> "\u000C"
+                    | 'n' -> "\n"
+                    | 'r' -> "\r"
+                    | 't' -> "\t"
+                    | c -> string c
 
-        let normalCharacter = noneOf [| yield! lineTerminatorChars; '"' |]
+            // An escape must describe a Unicode scalar value, which a surrogate is not
+            let scalarValue (digits : string) =
+                match Int32.TryParse (digits, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture) with
+                | true, value when (value >= 0 && value < 0xD800) || (value > 0xDFFF && value <= 0x10FFFF) ->
+                    preturn (Char.ConvertFromUtf32 value)
+                | _ -> fail "The escape sequence does not describe a Unicode character."
+
+            // { HexDigit+ }
+            let variableWidth =
+                between (pchar '{') (pchar '}') (many1SatisfyL isHex "hexadecimal digit")
+                >>= scalarValue
+
+            // HexDigit HexDigit HexDigit HexDigit
+            let fixedWidth =
+                let digits = manyMinMaxSatisfyL 4 4 isHex "hexadecimal digit"
+                let codeUnit (digits : string) = Convert.ToUInt16 (digits, 16) |> char
+                digits
+                >>= fun leading ->
+                    // A character above U+FFFF may be written as the two escapes of its surrogate pair
+                    if Char.IsHighSurrogate (codeUnit leading) then
+                        pstring "\\u" >>. digits
+                        >>= fun trailing ->
+                            if Char.IsLowSurrogate (codeUnit trailing) then
+                                preturn (String [| codeUnit leading; codeUnit trailing |])
+                            else
+                                fail "The two escape sequences are not a surrogate pair."
+                    else
+                        scalarValue leading
+
+            pchar '\\'
+            >>. (escaped <|> (pchar 'u' >>. (variableWidth <|> fixedWidth)))
+
+        let normalCharacters = many1Satisfy (isNoneOf [| yield! lineTerminatorChars; '"'; '\\' |])
         let quote = pchar '"'
 
-        between quote quote (manyChars (escapedCharacter <|> normalCharacter))
+        // BlockString
+        //   """ BlockStringCharacter* """
+        let blockString =
+            let quotes = skipString BlockStringQuotes
+            let blockStringCharacters =
+                choice [
+                    // FParsec turns every line terminator of the specification into a line feed
+                    many1Satisfy (isNoneOf [| '"'; '\\' |])
+                    // The only escape sequence of a block string
+                    stringReturn ("\\" + BlockStringQuotes) BlockStringQuotes
+                    pstring "\\"
+                    notFollowedByString BlockStringQuotes >>. pstring "\""
+                ]
+            between quotes quotes (manyStrings blockStringCharacters)
+            |>> blockStringValue
+
+        // Three quotes always begin a block string, never an empty string that is followed by another one
+        blockString
+        <|> between quote quote (manyStrings (escapedCharacter <|> normalCharacters))
 
 
     // 2.9.3 Boolean value
@@ -384,7 +460,7 @@ module internal Internal =
 /// <para>
 /// It must split comments and strings exactly as the grammar does: a bracket the scan takes for comment or string text,
 /// but the grammar parses, escapes the limit. Comments and strings therefore end at the same line terminators as in the
-/// grammar, and there are no block strings, which the grammar does not support either.
+/// grammar, and three quotes always begin a block string, in which only three quotes after a backslash are escaped.
 /// </para>
 /// <para>
 /// Lines and columns are 1-based and columns count UTF-16 code units. As in FParsec error positions,
@@ -394,6 +470,8 @@ module internal Internal =
 let internal tryFindNestingViolation (maxDepth : int) (query : string) : struct (int * int) voption =
     let length = query.Length
     let isLineTerminator (c : char) = Array.contains c lineTerminatorChars
+    let hasBlockStringQuotes (start : int) = String.CompareOrdinal (query, start, BlockStringQuotes, 0, BlockStringQuotes.Length) = 0
+    let mutable inBlockString = false
     let mutable depth = 0
     let mutable line = 1
     let mutable lineStart = 0
@@ -401,6 +479,22 @@ let internal tryFindNestingViolation (maxDepth : int) (query : string) : struct 
     let mutable violation = ValueNone
     while violation.IsNone && index < length do
         match query[index] with
+        | '"' when hasBlockStringQuotes index ->
+            index <- index + BlockStringQuotes.Length
+            inBlockString <- not inBlockString
+        | '\\' when inBlockString && hasBlockStringQuotes (index + 1) -> index <- index + 1 + BlockStringQuotes.Length
+        | '\r' ->
+            if index + 1 < length && query[index + 1] = '\n' then
+                index <- index + 1
+            index <- index + 1
+            line <- line + 1
+            lineStart <- index
+        | '\n' ->
+            index <- index + 1
+            line <- line + 1
+            lineStart <- index
+        // The rest of a block string is text
+        | _ when inBlockString -> index <- index + 1
         | '#' ->
             // A comment runs to the line terminator, which the next iteration handles
             while index < length && not (isLineTerminator query[index]) do
@@ -432,16 +526,6 @@ let internal tryFindNestingViolation (maxDepth : int) (query : string) : struct 
             if depth > 0 then
                 depth <- depth - 1
             index <- index + 1
-        | '\r' ->
-            if index + 1 < length && query[index + 1] = '\n' then
-                index <- index + 1
-            index <- index + 1
-            line <- line + 1
-            lineStart <- index
-        | '\n' ->
-            index <- index + 1
-            line <- line + 1
-            lineStart <- index
         | _ -> index <- index + 1
     violation
 

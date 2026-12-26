@@ -149,15 +149,35 @@ let ``Brackets in comments do not count as nesting`` () =
     |> wantDocument
     |> ignore
 
-[<Fact>]
-let ``Runs of quotes do not hide nesting`` () =
-    // The grammar has no block strings: it reads """" as two empty strings, so the brackets after them are nested values
+[<Theory>]
+[<InlineData "\"\" \"\"">]
+// An empty block string, and one that an empty string follows
+[<InlineData "\"\"\"\"\"\"">]
+[<InlineData "\"\"\"\"\"\"\"\"">]
+// Escaped quotes do not end a block string, and the backslash before them is not escaped by another one
+[<InlineData "\"\"\"\\\"\"\"\"\"\"">]
+[<InlineData "\"\"\"\\\\\"\"\"\"\"\"">]
+// A backslash and a number sign are text in a block string
+[<InlineData "\"\"\"\\ # \"\"\"">]
+let ``Runs of quotes do not hide nesting`` (strings : string) =
     let opening = String.replicate 140 "["
     let closing = String.replicate 140 "]"
     let value = $"%s{opening}1%s{closing}"
-    parseIsolated $"{{ f(a: [\"\"\"\" %s{value} \"\"\"\"\n]) }}"
+    parseIsolated $"{{ f(a: [%s{strings} %s{value} %s{strings}]) }}"
     |> wantError
     |> assertNestedTooDeeply
+    // The grammar reads the same strings
+    parseIsolated $"{{ f(a: [%s{strings} 1 %s{strings}]) }}"
+    |> wantDocument
+    |> ignore
+
+[<Fact>]
+let ``Brackets in block strings do not count as nesting`` () =
+    let brackets = String.replicate 200 "["
+    for text in [| brackets; $"\n\"%s{brackets}\"\n"; $"\\\"\"\"%s{brackets}"; $"\\\\\"\"\"%s{brackets}"; $"# %s{brackets}" |] do
+        parseIsolated $"{{ f(a: \"\"\"%s{text}\"\"\") }}"
+        |> wantDocument
+        |> ignore
 
 [<Theory>]
 [<InlineData(0x2028)>]
@@ -206,3 +226,8 @@ let ``Nesting violation reports its line and column`` () =
 let ``A line terminator after a backslash in a string starts a new line`` () =
     Parser.tryFindNestingViolation 2 "\"\\\n{{{"
     |> equals (ValueSome (struct (2, 3)))
+
+[<Fact>]
+let ``The lines of a block string count for the position of a nesting violation`` () =
+    Parser.tryFindNestingViolation 2 "\"\"\"a\nb\rc\r\n\"\"\" {{{"
+    |> equals (ValueSome (struct (4, 7)))
