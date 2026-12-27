@@ -1,4 +1,4 @@
-/// The keys of the cache: when two of them are equal
+/// The keys of the cache: when two of them are equal, and the memory that their documents take
 module FSharp.Data.GraphQL.Tests.ValidationCacheTests.KeyTests
 
 open System
@@ -103,7 +103,7 @@ let private keyOfDroppedSchema () =
 [<Fact>]
 let ``Key does not keep its schema alive`` () =
     // A cache holds the keys of its entries after the application has dropped a schema, and the schema takes far more memory
-    // than the documents and errors of the entries
+    // than the documents and errors that the cache counts
     let struct (schema, key) = keyOfDroppedSchema ()
 
     GC.Collect ()
@@ -147,3 +147,20 @@ let ``Nested lists and objects with different items have different hash codes`` 
     let inner = keyOfValue (ObjectValue (Map [ "a", ObjectValue (Map [ "b", NullValue ]) ]))
     let outer = keyOfValue (ObjectValue (Map [ "a", ObjectValue Map.empty; "b", NullValue ]))
     Assert.NotEqual (inner.GetHashCode (), outer.GetHashCode ())
+
+[<Fact>]
+let ``Document size estimates the memory of the nodes and strings of the document`` () =
+    let withInt = keyOf "{ f(x: 1) }"
+
+    // The documents have the same nodes, with an Int and a String value for x, so they differ by the characters of the
+    // string, two bytes each: a document with a single large literal must count as large
+    let characters = String ('s', 100_000)
+    let withString = keyOf $"{{ f(x: \"%s{characters}\") }}"
+    Assert.Equal (200_000L, withString.DocumentSize - withInt.DocumentSize)
+
+    let complex =
+        keyOf "query Q($v: [Int!]) { a: f(x: $v) @include(if: true) ...F } fragment F on Query { f }"
+    Assert.True (
+        complex.DocumentSize > withInt.DocumentSize,
+        $"Expected a document with more nodes to be larger, but got %d{complex.DocumentSize} and %d{withInt.DocumentSize}"
+    )
