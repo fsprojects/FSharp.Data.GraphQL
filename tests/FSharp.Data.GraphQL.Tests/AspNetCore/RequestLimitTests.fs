@@ -51,7 +51,7 @@ let private requestWith (members : struct (string * string) array) =
 /// Sends the JSON of a request and returns what the client gets and the requests that were executed
 let private send (configureOptions : GraphQLOptions<Root> -> GraphQLOptions<Root>) (isMultipart : bool) (json : string) = task {
     let struct (handler, recorder, ctx, scope) =
-        createHandlerWithOptions<RecordingHandler> configureOptions (fun ctx ->
+        createConfiguredHandlerFor<RecordingHandler> configureOptions (fun ctx ->
             ctx.Request.Method <- HttpMethods.Post
             ctx.Request
             |> if isMultipart then setMultipartOperations json else setJsonBody json
@@ -201,7 +201,7 @@ let ``Default limits are 1 MiB of variables and 64 KiB of extensions`` () : Task
 [<InlineData(-1)>]
 let ``Limit that is not positive fails when the options are created`` (limit : int) =
     let assertInvalid (settingName : string) (configureOptions : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
-        let struct (_, _, ctx, scope) = createHandlerWithOptions<RecordingHandler> configureOptions ignore
+        let struct (_, _, ctx, scope) = createConfiguredHandlerFor<RecordingHandler> configureOptions ignore
         use _ = scope
         let options = ctx.RequestServices.GetRequiredService<IOptionsMonitor<GraphQLOptions<Root>>>()
 
