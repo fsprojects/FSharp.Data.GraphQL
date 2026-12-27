@@ -78,6 +78,7 @@ Agents discover servers from #file:'.mcp.json'; these are only hints on when to 
 * Always use the latest F# 10 features over old syntax.
 * If you are running outside of an IDE, or the IDE does not provide F# semantic tools, use FsLangMCP as the primary tool for F# code navigation, symbol discovery, diagnostics, usage search and refactoring preview. Prefer its semantic tools over plain text search.
 * The compiler generates `IsCaseName` instance properties (for example `IsOk`, `IsNone`) for each DU case – use them when a single-case check is needed.
+* Write the directives `#if`, `#else` and `#endif` at the very start of the line, however deeply the code around them is indented. The code between them keeps its own indentation.
 * Code is formatted with Fantomas using the settings in #file:'.editorconfig'. After making code changes, run `dotnet fantomas <changed files>` (or #file:'format-changed-files.ps1') before committing.
 
 ### Asynchrony and Cancellation
