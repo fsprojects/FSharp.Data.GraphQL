@@ -1,6 +1,7 @@
 module FSharp.Data.GraphQL.Tests.AspNetCore.SubscriptionWorkerTests
 
 open System
+open System.Collections.Immutable
 open System.Reactive.Disposables
 open System.Reactive.Linq
 open System.Reactive.Subjects
@@ -51,13 +52,13 @@ type private Harness<'T>
         SubscriptionWorker<'T> (subscriptionId, generation, source, payloads, maxWaitingEvents, prepareMessage, inbox.Writer, NullLogger.Instance)
 
     let drain (reader : ChannelReader<'Event>) =
-        let events = ResizeArray<'Event> ()
+        let events = ImmutableArray.CreateBuilder<'Event> ()
         let mutable more = true
         while more do
             match reader.TryRead () with
             | true, event -> events.Add event
             | false, _ -> more <- false
-        List.ofSeq events
+        events.DrainToImmutable ()
 
     /// Starts the worker; the task ends with it
     member _.Run () = worker.RunAsync cancellation.Token
@@ -89,11 +90,13 @@ let private kindOf message =
     | ServerError _ -> MessageTypes.Error
     | other -> $"%A{other}"
 
-let private nextPayloads messages =
+let private nextPayloads (messages : ImmutableArray<ServerMessage>) =
     messages
-    |> List.vchoose (function
+    |> Seq.vchoose (function
         | Next (_, payload) -> ValueSome payload
-        | _ -> ValueNone)
+        | _ -> ValueNone
+    )
+    |> ImmutableArray.CreateRange
 
 let private deferredPayloads () : ISubscriptionPayloads<GQLDeferredResponseContent> =
     DeferredPayloads (NullLogger.Instance, NameValueLookup.ofList [ "items", upcast [||] ], [])
@@ -108,15 +111,16 @@ let ``A pending announced before the initial payload is emitted in the initial p
     let harness = Harness (source, deferredPayloads ())
     do! runToEnd harness
     let messages = harness.SentMessages ()
-    messages |> List.map kindOf |> equals [ MessageTypes.Next; MessageTypes.Next; MessageTypes.Next; MessageTypes.Complete ]
-    match nextPayloads messages with
-    | [ initial; completed; final ] ->
-        initial.HasNext |> equals (Include true)
-        (initial.Pending |> Skippable.toValueOption |> wantValueSome |> single).Path |> equals itemsPath
-        (completed.Completed |> Skippable.toValueOption |> wantValueSome |> single).Errors |> equals Skip
-        final.HasNext |> equals (Include false)
-    | payloads -> fail $"Unexpected payloads %A{payloads}"
-    harness.InboxEvents () |> equals [ SubscriptionEnded (subscriptionId, generation) ]
+    Assert.Equal<string> ([| MessageTypes.Next; MessageTypes.Next; MessageTypes.Next; MessageTypes.Complete |], messages |> Seq.map kindOf)
+
+    let payloads = nextPayloads messages
+    let initial, completed, final = payloads[0], payloads[1], payloads[2]
+    initial.HasNext |> equals (Include true)
+    (initial.Pending |> Skippable.toValueOption |> wantValueSome |> single).Path |> equals itemsPath
+    (completed.Completed |> Skippable.toValueOption |> wantValueSome |> single).Errors |> equals Skip
+    final.HasNext |> equals (Include false)
+
+    Assert.Equal<ConnectionEvent> ([| SubscriptionEnded (subscriptionId, generation) |], harness.InboxEvents ())
 }
 
 [<Fact>]
@@ -124,14 +128,15 @@ let ``A source completing before any event still sends the initial payload first
     let harness = Harness (Observable.Empty<GQLDeferredResponseContent> (), deferredPayloads ())
     do! runToEnd harness
     let messages = harness.SentMessages ()
-    messages |> List.map kindOf |> equals [ MessageTypes.Next; MessageTypes.Next; MessageTypes.Complete ]
-    match nextPayloads messages with
-    | [ initial; final ] ->
-        initial.HasNext |> equals (Include true)
-        initial.Pending |> equals Skip
-        final.HasNext |> equals (Include false)
-    | payloads -> fail $"Unexpected payloads %A{payloads}"
-    harness.InboxEvents () |> equals [ SubscriptionEnded (subscriptionId, generation) ]
+    Assert.Equal<string> ([| MessageTypes.Next; MessageTypes.Next; MessageTypes.Complete |], messages |> Seq.map kindOf)
+
+    let payloads = nextPayloads messages
+    let initial, final = payloads[0], payloads[1]
+    initial.HasNext |> equals (Include true)
+    initial.Pending |> equals Skip
+    final.HasNext |> equals (Include false)
+
+    Assert.Equal<ConnectionEvent> ([| SubscriptionEnded (subscriptionId, generation) |], harness.InboxEvents ())
 }
 
 [<Fact>]
@@ -139,14 +144,16 @@ let ``A source failing before any event still sends the initial payload first, t
     let harness = Harness (Observable.Throw<GQLDeferredResponseContent> (InvalidOperationException "sensitive backend failure"), deferredPayloads ())
     do! runToEnd harness
     let messages = harness.SentMessages ()
-    messages |> List.map kindOf |> equals [ MessageTypes.Next; MessageTypes.Error ]
-    match messages with
-    | [ Next (_, initial); ServerError (id, errors) ] ->
+    Assert.Equal<string> ([| MessageTypes.Next; MessageTypes.Error |], messages |> Seq.map kindOf)
+
+    match messages[0], messages[1] with
+    | Next (_, initial), ServerError (id, errors) ->
         initial.HasNext |> equals (Include true)
         id |> equals subscriptionId
         (errors |> single).Message |> equals UnexpectedObservableErrorMessage
     | messages -> fail $"Unexpected messages %A{messages}"
-    harness.InboxEvents () |> equals [ SubscriptionEnded (subscriptionId, generation) ]
+
+    Assert.Equal<ConnectionEvent> ([| SubscriptionEnded (subscriptionId, generation) |], harness.InboxEvents ())
 }
 
 [<Fact>]
@@ -160,14 +167,15 @@ let ``A subscription stream sends next per item and complete when the source com
     let harness = Harness (source, streamPayloads ())
     do! runToEnd harness
     let messages = harness.SentMessages ()
-    messages |> List.map kindOf |> equals [ MessageTypes.Next; MessageTypes.Next; MessageTypes.Complete ]
-    nextPayloads messages
-    |> List.map _.Data
-    |> equals [
-        Include (ValueSome (box (NameValueLookup.ofList [ "value", upcast 1 ])))
-        Include (ValueSome (box (NameValueLookup.ofList [ "value", upcast 2 ])))
-    ]
-    harness.InboxEvents () |> equals [ SubscriptionEnded (subscriptionId, generation) ]
+    Assert.Equal<string> ([| MessageTypes.Next; MessageTypes.Next; MessageTypes.Complete |], messages |> Seq.map kindOf)
+    Assert.Equal<Skippable<obj voption>> (
+        [|
+            Include (ValueSome (box (NameValueLookup.ofList [ "value", upcast 1 ])))
+            Include (ValueSome (box (NameValueLookup.ofList [ "value", upcast 2 ])))
+        |],
+        nextPayloads messages |> Seq.map _.Data
+    )
+    Assert.Equal<ConnectionEvent> ([| SubscriptionEnded (subscriptionId, generation) |], harness.InboxEvents ())
 }
 
 [<Fact>]
@@ -178,12 +186,12 @@ let ``A source whose Subscribe throws sends error, sends no next, and ends the s
         }
     let harness = Harness (source, streamPayloads ())
     do! runToEnd harness
-    match harness.SentMessages () with
-    | [ ServerError (id, errors) ] ->
+    match Assert.Single (harness.SentMessages ()) with
+    | ServerError (id, errors) ->
         id |> equals subscriptionId
         (errors |> single).Message |> equals UnexpectedObservableErrorMessage
-    | messages -> fail $"Unexpected messages %A{messages}"
-    harness.InboxEvents () |> equals [ SubscriptionEnded (subscriptionId, generation) ]
+    | message -> fail $"Unexpected message %A{message}"
+    Assert.Equal<ConnectionEvent> ([| SubscriptionEnded (subscriptionId, generation) |], harness.InboxEvents ())
 }
 
 [<Fact>]
@@ -201,8 +209,8 @@ let ``Cancelling the worker disposes the source, sends nothing further, and post
     Assert.False (subject.HasObservers, "The source must be unsubscribed when the worker is cancelled")
     // An item published after the cancellation reaches nobody
     subject.OnNext (SubscriptionResult (NameValueLookup.ofList [ "value", upcast 2 ]))
-    harness.SentMessages () |> List.map kindOf |> equals [ MessageTypes.Next ]
-    harness.InboxEvents () |> equals [ SubscriptionEnded (subscriptionId, generation) ]
+    Assert.Equal<string> ([| MessageTypes.Next |], harness.SentMessages () |> Seq.map kindOf)
+    Assert.Equal<ConnectionEvent> ([| SubscriptionEnded (subscriptionId, generation) |], harness.InboxEvents ())
 }
 
 [<Fact>]
@@ -216,8 +224,8 @@ let ``A source whose disposal throws still posts SubscriptionEnded`` () : Task =
     harness.Cancel ()
     do! waitForTask timeout "The worker did not end after cancellation" run
     do! run
-    harness.SentMessages () |> empty
-    harness.InboxEvents () |> equals [ SubscriptionEnded (subscriptionId, generation) ]
+    Assert.Empty (harness.SentMessages ())
+    Assert.Equal<ConnectionEvent> ([| SubscriptionEnded (subscriptionId, generation) |], harness.InboxEvents ())
 }
 
 let private resultOf (value : int) = NameValueLookup.ofList [ "value", upcast value ]
@@ -246,16 +254,16 @@ let ``A subscription ends with an error after the events that wait once more of 
     room.SetResult ()
     do! run.WaitAsync timeout
     let messages = harness.SentMessages ()
-    Assert.Equal<string> ([| "next"; "next"; "next"; "next"; "error" |], messages |> Seq.map kindOf)
+    Assert.Equal<string> ([| MessageTypes.Next; MessageTypes.Next; MessageTypes.Next; MessageTypes.Next; MessageTypes.Error |], messages |> Seq.map kindOf)
     Assert.Equal<Skippable<obj voption>> (
         [| for value in 1..4 -> Include (ValueSome (box (resultOf value))) |],
         nextPayloads messages |> Seq.map _.Data
     )
-    match List.last messages with
+    match messages[messages.Length - 1] with
     | ServerError (_, errors) ->
         Assert.Equal ("The subscription ended because too many of its events were waiting to be sent", (errors |> single).Message)
     | message -> fail $"Unexpected last message %A{message}"
-    harness.InboxEvents () |> equals [ SubscriptionEnded (subscriptionId, generation) ]
+    Assert.Equal<ConnectionEvent> ([| SubscriptionEnded (subscriptionId, generation) |], harness.InboxEvents ())
 }
 
 [<Fact>]
@@ -269,8 +277,8 @@ let ``Cancelling a worker that waits for room ends it without a message`` () : T
     // The event is not sent, and the end is still reported
     harness.Cancel ()
     do! run.WaitAsync timeout
-    harness.SentMessages () |> empty
-    harness.InboxEvents () |> equals [ SubscriptionEnded (subscriptionId, generation) ]
+    Assert.Empty (harness.SentMessages ())
+    Assert.Equal<ConnectionEvent> ([| SubscriptionEnded (subscriptionId, generation) |], harness.InboxEvents ())
 }
 
 [<Fact>]
@@ -296,8 +304,8 @@ let ``Cancelling the worker ends it before the next event, however many of them 
     // The other nine events are neither translated nor sent
     do! runToEnd harness
     Assert.Equal (1, translated.Value)
-    harness.SentMessages () |> empty
-    harness.InboxEvents () |> equals [ SubscriptionEnded (subscriptionId, generation) ]
+    Assert.Empty (harness.SentMessages ())
+    Assert.Equal<ConnectionEvent> ([| SubscriptionEnded (subscriptionId, generation) |], harness.InboxEvents ())
 }
 
 [<Fact>]
@@ -325,8 +333,8 @@ let ``The source is unsubscribed before the error of a subscription waits for ro
     // The client reads again and gets the error
     room.SetResult ()
     do! run.WaitAsync timeout
-    Assert.Equal<string> ([| "error" |], harness.SentMessages () |> Seq.map kindOf)
-    harness.InboxEvents () |> equals [ SubscriptionEnded (subscriptionId, generation) ]
+    Assert.Equal<string> ([| MessageTypes.Error |], harness.SentMessages () |> Seq.map kindOf)
+    Assert.Equal<ConnectionEvent> ([| SubscriptionEnded (subscriptionId, generation) |], harness.InboxEvents ())
 }
 
 [<Fact>]
