@@ -151,13 +151,16 @@ Agents discover servers from #file:'.mcp.json'; these are only hints on when to 
   ```
 
 * Every public API must have XML documentation.
-* The primary constructor of an F# class is the parenthesized parameter list that follows the type name, and it is documented as a member of its own: the type's `<summary>` stays above `type`, and the constructor's `<param>` lines go on their own lines between the type name and the opening parenthesis, indented like the parameter list. Never put the constructor's `<param>` lines into the type's comment:
+* The primary constructor of an F# class is the parenthesized parameter list that follows the type name, and it is documented as a member of its own: the type's `<summary>` stays above `type`, and the constructor's own `<summary>` and `<param>` lines go between the type name and the opening parenthesis, indented like the parameter list. Never put the constructor's `<param>` lines into the type's comment. Write the constructor's `<summary>` on several lines, with the tags on lines of their own, even when its text is a single short sentence – on one line it is hard to read between the type name and the parameters:
 
   ```fsharp
   /// <summary>
   /// Translates the events of one subscription into payloads.
   /// </summary>
   type internal SubscriptionPayloads
+      /// <summary>
+      /// Creates a translator for the events of one subscription.
+      /// </summary>
       /// <param name="logger">The logger of the connection.</param>
       /// <param name="options">The options of the middleware.</param>
       (logger : ILogger, options : Options) =
