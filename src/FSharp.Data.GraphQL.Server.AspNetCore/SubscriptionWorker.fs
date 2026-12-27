@@ -37,7 +37,8 @@ type internal SubscriptionHandle = {
 /// </para>
 /// <para>
 /// Every message waits for room in the connection's sender queue, so when the events come faster than the client reads, they wait in the channel. Once as
-/// many wait as may, the next one ends the subscription: the source is unsubscribed, and an error follows the events that wait.
+/// many wait as may, the next one ends the subscription: the source is unsubscribed, and an error follows the events that wait. The source is
+/// unsubscribed on another thread than the one that produced the event, which may deliver to other subscribers next.
 /// </para>
 /// <para>
 /// Cancellation ends the worker silently: nothing further is sent, the source is unsubscribed, and the end is reported.
@@ -91,14 +92,22 @@ type internal SubscriptionWorker<'T>
                 subscription.Dispose ()
             with ex ->
                 logger.LogError (ex, "Disposing the source of subscription with Id = '{id}' failed", id)
+        // Completed when more events wait than may. The worker may be waiting for room then, and unsubscribing may block, which would
+        // hold up the publisher, so neither of them unsubscribes
+        let overflow = TaskCompletionSource TaskCreationOptions.RunContinuationsAsynchronously
+        let unsubscribeOnOverflow : Task = task {
+            do! overflow.Task
+            unsubscribe ()
+        }
         let observer =
             new AnonymousObserver<'T> (
                 onNext =
                     (fun item ->
                         if not (events.Writer.TryWrite item) then
                             let error = GQLMessageException "The subscription ended because too many of its events were waiting to be sent"
-                            events.Writer.TryComplete error |> ignore
-                            unsubscribe ()
+                            // Only the first event over the limit completes the channel
+                            if events.Writer.TryComplete error then
+                                overflow.SetResult ()
                     ),
                 onError = (fun ex -> events.Writer.TryComplete ex |> ignore),
                 onCompleted = (fun () -> events.Writer.TryComplete () |> ignore)
@@ -148,6 +157,9 @@ type internal SubscriptionWorker<'T>
                 // Nothing reads the events of the source any more, and the last message may wait long for room. The source of
                 // a subscription that a translation has failed for would go on producing them all that time
                 unsubscribe ()
+                // After an overflow another thread may still be at it, and the end is reported only once the source has stopped
+                if overflow.Task.IsCompleted then
+                    do! unsubscribeOnOverflow
                 let! queueMessage = prepareMessage cancellationToken lastMessage
                 queueLastMessage <- queueMessage
             with
