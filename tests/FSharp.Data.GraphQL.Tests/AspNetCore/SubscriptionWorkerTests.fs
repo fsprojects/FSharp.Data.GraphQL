@@ -92,11 +92,10 @@ let private kindOf message =
 
 let private nextPayloads (messages : ImmutableArray<ServerMessage>) =
     messages
-    |> Seq.vchoose (function
+    |> ImmutableArray.vchoose (function
         | Next (_, payload) -> ValueSome payload
         | _ -> ValueNone
     )
-    |> ImmutableArray.CreateRange
 
 let private deferredPayloads () : ISubscriptionPayloads<GQLDeferredResponseContent> =
     DeferredPayloads (NullLogger.Instance, NameValueLookup.ofList [ "items", upcast [||] ], [])

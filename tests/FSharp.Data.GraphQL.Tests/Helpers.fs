@@ -5,6 +5,7 @@ module internal Helpers
 
 open System
 open System.Collections.Generic
+open System.Collections.Immutable
 open System.IO
 open System.Linq
 open System.Text
@@ -12,6 +13,17 @@ open System.Text.Json.Serialization
 open System.Threading
 open FSharp.Data.GraphQL
 open Xunit
+
+module ImmutableArray =
+
+    /// The values that the chooser finds in the items of the array. Goes through the array itself, which the functions of Seq would box
+    let inline vchoose ([<InlineIfLambda>] chooser : 'T -> 'Result voption) (source : ImmutableArray<'T>) : ImmutableArray<'Result> =
+        let chosen = ImmutableArray.CreateBuilder<'Result> source.Length
+        for item in source do
+            match chooser item with
+            | ValueSome value -> chosen.Add value
+            | ValueNone -> ()
+        chosen.DrainToImmutable ()
 
 let serializerOptions = Shared.Json.getWSSerializerOptions Seq.empty
 
