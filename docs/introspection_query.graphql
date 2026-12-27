@@ -15,6 +15,7 @@ query IntrospectionQuery {
     directives {
       name
       description
+      isRepeatable
       locations
       args {
         ...InputValue
