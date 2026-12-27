@@ -223,7 +223,8 @@ module Ast =
                 )
                 |> ValueOption.defaultValue InputLiteralKinds.Any
                 |> ValueSome
-            // An input object has at least one field, so a type without fields is a custom input type, such as ObjectListFilter
+            // An input object has at least one field, so a type without fields is a custom input type, such as ObjectListFilter as
+            // earlier versions of this library publish it
             | ValueNone, TypeKind.INPUT_OBJECT ->
                 match x.TryGetTypeByRef tref |> ValueOption.bind _.InputFields with
                 | ValueNone

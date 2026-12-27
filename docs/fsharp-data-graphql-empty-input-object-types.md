@@ -1,5 +1,7 @@
 # FSharp.Data.GraphQL exposes `File` and `ObjectListFilter` as `INPUT_OBJECT` with zero fields (spec-illegal)
 
+> **Resolved in 4.0.0:** the server publishes both types as `SCALAR` now. The other suggestions of this report, renaming `File` to `Upload` and generating typed filters, are not done.
+
 ## Summary
 
 The server libraries `FSharp.Data.GraphQL.Server.AspNetCore` and `FSharp.Data.GraphQL.Server.Middleware` publish two input types via introspection that violate the GraphQL specification:

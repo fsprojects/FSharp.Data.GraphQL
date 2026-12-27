@@ -8,6 +8,7 @@ open System
 open System.Text.Json
 open System.Text.Json.Serialization
 open FSharp.Data.GraphQL.Server.AspNetCore
+open FSharp.Data.GraphQL.Server.Middleware
 
 #nowarn "25"
 
@@ -24,6 +25,9 @@ type IntrospectionResult = {
 type IntrospectionData = {
     Data:  IntrospectionResult
 }
+
+type FilteredItem = { Name : string }
+
 let inputFieldQuery = """{
   __type(name: "Query") {
     fields {
@@ -1659,3 +1663,33 @@ let ``Defer and stream directives expose the spec arguments`` () =
                 ]
             ]
         )
+
+[<Fact>]
+let ``Custom input types are published as scalars, as an input object must have fields`` () =
+    let itemType = Define.Object<FilteredItem> ("FilteredItem", [ Define.Field ("name", StringType, fun _ (item : FilteredItem) -> item.Name) ])
+
+    let queryType =
+        Define.Object<unit> (
+            "Query",
+            [
+                Define.Field ("items", ListOf itemType, fun _ () -> Seq.singleton { FilteredItem.Name = "first" })
+                Define.Field ("size", IntType, "", [ Define.Input ("file", FileType) ], fun _ () -> 0)
+            ]
+        )
+
+    let executor =
+        Executor (Schema queryType, [ Define.ObjectListFilterMiddleware<unit, FilteredItem> () ])
+
+    let query = """{
+      file: __type(name: "File") { kind inputFields { name } }
+      filter: __type(name: "ObjectListFilter") { kind inputFields { name } }
+    }"""
+
+    let scalar = NameValueLookup.ofList [ "kind", upcast "SCALAR"; "inputFields", null ]
+    let expected = NameValueLookup.ofList [ "file", upcast scalar; "filter", upcast scalar ]
+    let result = sync <| executor.AsyncExecute (query, getMockInputContext)
+
+    ensureDirect result
+    <| fun data errors ->
+        empty errors
+        data |> equals (upcast expected)
