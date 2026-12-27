@@ -6,8 +6,11 @@ namespace FSharp.Data.GraphQL.Validation
 open System
 open System.Collections.Frozen
 open System.Collections.Generic
+open System.Collections.Immutable
 open System.Linq
+open System.Runtime.InteropServices
 open System.Text.Json.Serialization
+open Microsoft.FSharp.Core.CompilerServices
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Ast
 open FSharp.Data.GraphQL.Extensions
@@ -1545,13 +1548,14 @@ module Ast =
         member _.Length : int = length
 
         /// The object types of all the levels, the outermost one first
-        member this.ToArray () : string voption[] =
+        member this.ToImmutableArray () : ImmutableArray<string voption> =
             let objectTypes = Array.zeroCreate length
             let mutable level = ValueSome this
             while level.IsSome do
                 objectTypes[level.Value.Length - 1] <- level.Value.ObjectType
                 level <- level.Value.Parent
-            objectTypes
+            // Wraps the new array instead of copying it: nothing else refers to it
+            ImmutableCollectionsMarshal.AsImmutableArray objectTypes
 
     /// <summary>
     /// A field selected under a response name, as <see cref="EarlierFields"/> keeps it.
@@ -1576,6 +1580,7 @@ module Ast =
     /// </remarks>
     [<Sealed>]
     type private PathNode () =
+
         let mutable first : IndexedField voption = ValueNone
         let mutable firstWithOtherSignature : IndexedField voption = ValueNone
         let mutable objectChildren : Dictionary<string, PathNode> voption = ValueNone
@@ -1626,11 +1631,11 @@ module Ast =
         /// The first field below the node whose path can be of the same object of a response as the rest of the path, and
         /// whose signature is not the given one, unless <paramref name="best"/> is an earlier field.
         /// </summary>
-        /// <param name="path">The object types of the path, see <see cref="ObjectTypePath.ToArray"/>.</param>
+        /// <param name="path">The object types of the path, see <see cref="ObjectTypePath.ToImmutableArray"/>.</param>
         /// <param name="level">The position in the path of the first level that is left.</param>
         /// <param name="signature">The signature that the field must not have.</param>
         /// <param name="best">The earliest field found so far.</param>
-        member this.FindConflict (path : string voption[], level : int, signature : int, best : IndexedField voption) =
+        member this.FindConflict (path : ImmutableArray<string voption>, level : int, signature : int, best : IndexedField voption) =
             match this.FirstWithOtherSignature signature with
             | ValueNone -> best
             // Nothing below the node comes before the best field found
@@ -1680,11 +1685,12 @@ module Ast =
     /// </remarks>
     [<Sealed>]
     type private EarlierFields () =
+
         let root = PathNode ()
         let mutable count = 0
 
         /// Adds the field with the object types of its path after those added so far
-        member _.Add (field : SelectionInfo, path : string voption[], signature : int) =
+        member _.Add (field : SelectionInfo, path : ImmutableArray<string voption>, signature : int) =
             let indexed = { Field = field; Signature = signature; Order = count }
             count <- count + 1
             let mutable node = root
@@ -1694,7 +1700,7 @@ module Ast =
                 node.Record indexed
 
         /// The earliest field added that can be of the same object as the field and has another signature
-        member _.FindConflict (path : string voption[], signature : int) =
+        member _.FindConflict (path : ImmutableArray<string voption>, signature : int) =
             root.FindConflict (path, 0, signature, ValueNone)
 
     /// Orders the names and arguments of fields. The structural comparer of F# boxes both struct tuples for every comparison.
@@ -1772,6 +1778,15 @@ module Ast =
                 fieldSignatures.Add (field, signature)
                 signature
 
+    /// The field that conflicts, when it selects the field of this name, and so differs in its arguments only, such as
+    /// `x: name(a: 1)` beside `x: name(a: 2)`
+    [<return: Struct>]
+    let private (|OfFieldNamed|_|) (name : string) (conflicting : IndexedField) =
+        if String.Equals (conflicting.Field.Field.Name, name, StringComparison.Ordinal) then
+            ValueSome conflicting.Field
+        else
+            ValueNone
+
     /// <summary>
     /// Reports the fields, all with one response name, that can be of the same object as an earlier one but select another
     /// field or other arguments.
@@ -1803,12 +1818,12 @@ module Ast =
                 if not (kinds.Add (struct (path, signature))) then
                     Success
                 else
-                    let objectTypes = path.ToArray ()
+                    let objectTypes = path.ToImmutableArray ()
                     let conflicting = earlier.FindConflict (objectTypes, signature)
                     earlier.Add (field, objectTypes, signature)
                     match conflicting with
                     | ValueNone -> Success
-                    | ValueSome { Field = other } when String.Equals (other.Field.Name, field.Field.Name, StringComparison.Ordinal) ->
+                    | ValueSome (OfFieldNamed field.Field.Name other) ->
                         state.Report (
                             $"Field name or alias '%s{other.AliasOrName}' refers to field '%s{other.Field.Name}' two times, but each reference has different argument sets.",
                             other.Path
@@ -1902,9 +1917,8 @@ module Ast =
                         first.Path
                     ))
             let identical = fieldsMustBeIdentical state fields
-            sameShape
-            @@ identical
-            @@ (fieldsByShape
+            let selected =
+                fieldsByShape
                 |> state.WithinBudget
                 |> ValidationResult.collect (fun fieldsOfShape ->
                     let struct (first, _) = Seq.head fieldsOfShape
@@ -1912,7 +1926,22 @@ module Ast =
                         fieldsOfShape
                         |> Seq.exists (fun struct (field, _) -> not (returnSameType first field))
                     selectionSetsCanMerge state (checksSingleFields || returnDifferentTypes) fieldsOfShape
-                ))
+                )
+            // Joins the three results with one collector, which is faster than a chain of @@
+            let mutable errors = ListCollector<GQLProblemDetails> ()
+            match sameShape with
+            | ValidationError reported -> errors.AddMany reported
+            | Success -> ()
+            match identical with
+            | ValidationError reported -> errors.AddMany reported
+            | Success -> ()
+            match selected with
+            // The last list is linked rather than copied
+            | ValidationError reported -> ValidationError (errors.AddManyAndClose reported)
+            | Success ->
+                match errors.Close () with
+                | [] -> Success
+                | reported -> ValidationError reported
 
     /// Checks the fields that the fields select, all together
     and private selectionSetsCanMerge
