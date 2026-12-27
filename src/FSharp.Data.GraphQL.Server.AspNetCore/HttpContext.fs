@@ -3,6 +3,7 @@ module FSharp.Data.GraphQL.Server.AspNetCore.HttpContextExtensions
 
 open System.Runtime.CompilerServices
 open System.Text.Json
+open System.Text.Json.Serialization.Metadata
 open System.Threading.Tasks
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.DependencyInjection
@@ -47,8 +48,17 @@ type HttpContext with
     /// The deserialized object, or the problem details <see cref="IResult"/> that tells why the body could not be deserialized.
     /// </returns>
     [<Extension>]
-    member ctx.TryBindJsonAsync<'T> (expectedJson : string) : Task<Result<'T, IResult>> = task {
-        let serializerOptions = ctx.RequestServices.GetRequiredService<IOptions<IGraphQLOptions>>().Value.SerializerOptions
+    member ctx.TryBindJsonAsync<'T> (expectedJson : string) : Task<Result<'T, IResult>> =
+        ctx.TryBindJsonAsync<'T> (expectedJson, JsonTypeInfo.ofOptions<'T>)
+
+    /// <summary>
+    /// Does what the other overload does, but reads the JSON the way that <paramref name="getTypeInfo"/> gives for the serializer
+    /// options of <see cref="IGraphQLOptions"/>.
+    /// </summary>
+    member internal ctx.TryBindJsonAsync<'T>
+        (expectedJson : string, getTypeInfo : JsonSerializerOptions -> JsonTypeInfo<'T>)
+        : Task<Result<'T, IResult>> = task {
+        let typeInfo = getTypeInfo (ctx.RequestServices.GetRequiredService<IOptions<IGraphQLOptions>>().Value.SerializerOptions)
         let request = ctx.Request
 
         try
@@ -57,12 +67,12 @@ type HttpContext with
                 | Error problem -> return Error problem
                 | Ok operations ->
                     ctx.RequestAborted.ThrowIfCancellationRequested ()
-                    return Ok (JsonSerializer.Deserialize<'T>(operations, serializerOptions))
+                    return Ok (JsonSerializer.Deserialize<'T>(operations, typeInfo))
             else
                 if not request.Body.CanSeek then
                     request.EnableBuffering ()
 
-                let! value = JsonSerializer.DeserializeAsync<'T>(request.Body, serializerOptions, ctx.RequestAborted)
+                let! value = JsonSerializer.DeserializeAsync<'T>(request.Body, typeInfo, ctx.RequestAborted)
                 return Ok value
         with
         | :? JsonException as ex -> return Error (RequestBody.invalidJson request expectedJson ex.Message)

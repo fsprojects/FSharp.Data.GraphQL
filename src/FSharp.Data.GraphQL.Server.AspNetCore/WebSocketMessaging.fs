@@ -56,6 +56,6 @@ module internal ClientMessagePatterns =
     let (|ConnectionInitReceived|SubscribeBeforeConnectionInit|InvalidConnectionInitMessage|UnexpectedConnectionInitMessage|) receivedMessage =
         match receivedMessage with
         | Ok (ValueSome (ConnectionInit _)) -> ConnectionInitReceived
-        | Ok (ValueSome (Subscribe _)) -> SubscribeBeforeConnectionInit
+        | Ok (ValueSome (Subscribe _ | RejectedSubscribe _)) -> SubscribeBeforeConnectionInit
         | Error (InvalidMessage (code, explanation)) -> InvalidConnectionInitMessage (code, explanation)
         | _ -> UnexpectedConnectionInitMessage

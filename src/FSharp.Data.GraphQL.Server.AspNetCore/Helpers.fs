@@ -25,6 +25,27 @@ module StringHelpers =
     let isNullOrWhiteSpace (str : string) = String.IsNullOrWhiteSpace (str)
 
 
+/// How the serializer reads and writes a type
+module internal JsonTypeInfo =
+
+    open System.Text.Json
+    open System.Text.Json.Serialization
+    open System.Text.Json.Serialization.Metadata
+
+    /// What the serializer does itself before it uses options, which give no type information before that
+    let private prepare (options : JsonSerializerOptions) = options.MakeReadOnly (populateMissingResolver = true)
+
+    /// The information that the options have about the type
+    let ofOptions<'T> (options : JsonSerializerOptions) : JsonTypeInfo<'T> =
+        prepare options
+        options.GetTypeInfo typeof<'T> :?> JsonTypeInfo<'T>
+
+    /// The information about a type that is read by the given converter instead of one that the options have
+    let ofConverter (converter : JsonConverter<'T>) (options : JsonSerializerOptions) : JsonTypeInfo<'T> =
+        prepare options
+        JsonMetadataServices.CreateValueInfo<'T> (options, converter)
+
+
 [<AutoOpen>]
 module LoggingHelpers =
 

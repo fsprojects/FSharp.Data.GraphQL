@@ -8,8 +8,17 @@ open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Shared
 open FSharp.Data.GraphQL.Shared.WebSockets
 
+module internal ClientMessageTypes =
+
+    /// The type of the message that starts an operation
+    [<Literal>]
+    let Subscribe = "subscribe"
+
+/// <summary>Reads a <see cref="ClientMessage"/> of the <c>graphql-transport-ws</c> protocol.</summary>
 [<Sealed>]
-type ClientMessageConverter () =
+type ClientMessageConverter
+    /// <param name="limits">The largest sizes of the members of a request, or none to read a request of any size.</param>
+    internal (limits : RequestLimits voption) =
     inherit JsonConverter<ClientMessage> ()
 
     let raiseInvalidMsg explanation = raise <| InvalidWebsocketMessageException explanation
@@ -62,27 +71,49 @@ type ClientMessageConverter () =
                 invalidMsg
                 <| $"Invalid payload received: {ex.Message}."
 
-    let readRawMessage (reader : byref<Utf8JsonReader>, options : JsonSerializerOptions) : RawMessage =
+    /// Reads the message. A request with an oversized member is left out of it, and the member is returned instead
+    let readRawMessage (reader : byref<Utf8JsonReader>, options : JsonSerializerOptions) : struct (RawMessage * OversizedMember voption) =
         if not (reader.TokenType.Equals (JsonTokenType.StartObject)) then
             raise (new JsonException ($"reader's first token was not \"%A{JsonTokenType.StartObject}\", but \"%A{reader.TokenType}\""))
         else
             let mutable id : string voption = ValueNone
             let mutable theType : string voption = ValueNone
-            let mutable payload : JsonDocument voption = ValueNone
+            // The payload is parsed once the type of the message is known, which can come after it: a request that is over a limit
+            // is not parsed at all
+            let mutable payloadReader = reader
+            let mutable payloadSize = 0L
             while reader.Read ()
                   && (not (reader.TokenType.Equals (JsonTokenType.EndObject))) do
                 match reader.GetString () with
                 | "id" -> id <- readPropertyValueAsAString "id" &reader
                 | "type" -> theType <- readPropertyValueAsAString "type" &reader
-                | "payload" -> payload <- ValueSome <| JsonDocument.ParseValue (&reader)
+                | "payload" ->
+                    reader.Read () |> ignore
+                    payloadReader <- reader
+                    JsonReader.skipValue &reader
+                    payloadSize <- reader.BytesConsumed - payloadReader.TokenStartIndex
                 | other -> raiseInvalidMsg <| $"Unknown property \"%s{other}\""
 
             match theType with
             | ValueNone -> raiseInvalidMsg "Property \"type\" is missing"
-            | ValueSome msgType -> { Id = id; Type = msgType; Payload = payload }
+            | ValueSome msgType ->
+                let oversized =
+                    match limits with
+                    | ValueSome limits when msgType = ClientMessageTypes.Subscribe ->
+                        limits.TryFindOversized (payloadReader, payloadSize, options)
+                    | _ -> ValueNone
+                let payload =
+                    if payloadSize > 0L && oversized.IsNone then
+                        ValueSome (JsonDocument.ParseValue &payloadReader)
+                    else
+                        ValueNone
+                struct ({ Id = id; Type = msgType; Payload = payload }, oversized)
+
+    /// Reads messages with requests of any size
+    new () = ClientMessageConverter ValueNone
 
     override __.Read (reader : byref<Utf8JsonReader>, typeToConvert : Type, options : JsonSerializerOptions) : ClientMessage =
-        let raw = readRawMessage (&reader, options)
+        let struct (raw, oversized) = readRawMessage (&reader, options)
         match raw.Type with
         | "connection_init" -> ConnectionInit raw.Payload
         | "ping" -> ClientPing raw.Payload
@@ -92,14 +123,17 @@ type ClientMessageConverter () =
             |> requireId
             |> Result.map ClientComplete
             |> unpackRopResult
-        | "subscribe" ->
+        | ClientMessageTypes.Subscribe ->
             raw
             |> requireId
             |> Result.bind (fun id ->
-                raw.Payload
-                |> requireSubscribePayload options
-                |> Result.map (fun payload -> (id, payload)))
-            |> Result.map Subscribe
+                match oversized with
+                | ValueSome oversized -> Ok (RejectedSubscribe (id, GQLProblemDetails.Create oversized.Message))
+                | ValueNone ->
+                    raw.Payload
+                    |> requireSubscribePayload options
+                    |> Result.map (fun payload -> Subscribe (id, payload))
+            )
             |> unpackRopResult
         | other ->
             raiseInvalidMsg

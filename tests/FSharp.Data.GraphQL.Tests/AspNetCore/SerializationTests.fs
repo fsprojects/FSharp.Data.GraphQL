@@ -110,6 +110,29 @@ let ``Deserializes client subscription correctly`` () =
         Assert.Equal ("subscription { watchMoon(id: \"1\") { id name isMoon } }", payload.Query)
         Assert.Equal (Skip, payload.OperationName)
         Assert.Equal (Skip, payload.Variables)
+        Assert.Equal (Skip, payload.Extensions)
+    | other -> Assert.Fail ($"unexpected actual value: '%A{other}'")
+
+[<Fact>]
+let ``Deserializes the extensions of a client subscription`` () =
+    let input =
+        """{
+            "id": "1",
+            "type": "subscribe",
+            "payload" : {
+                "query": "subscription { watchMoon(id: \"1\") { id } }",
+                "extensions": { "tracing": true }
+            }
+           }
+        """
+
+    let result = JsonSerializer.Deserialize<ClientMessage>(input, serializerOptions)
+
+    match result with
+    | Subscribe (_, { Extensions = Include extensions }) ->
+        let extension = Assert.Single extensions
+        Assert.Equal ("tracing", extension.Key)
+        Assert.True (extension.Value.GetBoolean ())
     | other -> Assert.Fail ($"unexpected actual value: '%A{other}'")
 
 open FSharp.Data.GraphQL

@@ -15,6 +15,7 @@ open Microsoft.Extensions.Logging
 open Collections.Pooled
 open FsToolkit.ErrorHandling
 
+open FSharp.Data.GraphQL.Shared
 open FSharp.Data.GraphQL.Shared.WebSockets
 open FSharp.Data.GraphQL.Server.AspNetCore.ServerMessageSerialization
 
@@ -42,16 +43,21 @@ module internal WebSocketStates =
 type internal WebSocketMessageReader
     /// <param name="socket">The socket to read from.</param>
     /// <param name="serializerOptions">The options client messages are deserialized with.</param>
+    /// <param name="requestLimits">The largest sizes of the members of a request in a client message.</param>
     /// <param name="readBufferSize">The size of the buffer rented for every receive.</param>
     /// <param name="logger">The logger of the connection.</param>
-    (socket : WebSocket, serializerOptions : JsonSerializerOptions, readBufferSize : int, logger : ILogger) =
+    (socket : WebSocket, serializerOptions : JsonSerializerOptions, requestLimits : RequestLimits, readBufferSize : int, logger : ILogger) =
 
     static let invalidJsonInClientMessageError =
         Error (InvalidMessage (CustomWebSocketStatus.InvalidMessage, "Invalid json in client message"))
 
+    // The converter among the options does not know the limits, which are set after it is made
+    let clientMessageTypeInfo =
+        serializerOptions |> JsonTypeInfo.ofConverter (ClientMessageConverter (ValueSome requestLimits))
+
     let deserializeClientMessage (message : IReadOnlyPooledList<byte>) = taskResult {
         try
-            return JsonSerializer.Deserialize<ClientMessage>(message.Span, serializerOptions)
+            return JsonSerializer.Deserialize (message.Span, clientMessageTypeInfo)
         with
         | :? InvalidWebsocketMessageException as ex ->
             logger.LogError (ex, "Invalid websocket message:\n{payload}", message)

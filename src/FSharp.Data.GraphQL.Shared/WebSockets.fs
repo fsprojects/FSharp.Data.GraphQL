@@ -196,6 +196,8 @@ type ClientMessage =
     | ClientPong of payload : JsonDocument voption
     /// Starts a GraphQL subscription or operation.
     | Subscribe of id : string * query : GQLRequestContent
+    /// Would start an operation, but the request is over a limit of the server. The operation gets the error instead of a result.
+    | RejectedSubscribe of id : string * error : GQLProblemDetails
     /// Completes a client-side operation.
     | ClientComplete of id : string
 

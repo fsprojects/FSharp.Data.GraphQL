@@ -91,5 +91,24 @@ Finally run the server (e.g. make it listen at `localhost:8086`).
 There's a demo chat application backend in the `samples/chat-app` folder that showcases the use of `FSharp.Data.GraphQL.Server.AspNetCore` in a real-time application scenario, that is: with usage of GraphQL subscriptions (but not only).
 The tried and trusted `star-wars-api` also shows how to use subscriptions, but is a more basic example in that regard. As a side note, the implementation in `star-wars-api` was used as a starting point for the development of `FSharp.Data.GraphQL.Server.AspNetCore`.
 
+#### Limits of a request
+
+The server keeps the `variables` and the `extensions` of a request in memory while it executes the operation, and they take up to about 30 times the size of their JSON. Two settings limit the size of that JSON, in bytes:
+
+* `GraphQLOptions.MaxVariablesSize`, 1 MiB by default.
+* `GraphQLOptions.MaxExtensionsSize`, 64 KiB by default.
+
+A request over a limit is neither parsed nor executed. Over HTTP it is answered with `413 Content Too Large` and problem details that name the member and the limit. Over WebSocket its operation gets an `error` message, and the other operations of the connection go on. Set the limits where the options are configured:
+
+```fsharp
+services.AddGraphQL<Root> (
+    Schema.executor,
+    rootFactory,
+    configure = (fun options -> { options with MaxVariablesSize = 256 * 1024 })
+)
+```
+
+The size of the whole request is limited by the server: by `MaxRequestBodySize` of Kestrel and, for the files and fields of a form, by `FormOptions`.
+
 ### Client
 Using your favorite (or not :)) client library (e.g.: [Apollo Client](https://www.apollographql.com/docs/react/get-started), [Relay](https://relay.dev), [Strawberry Shake](https://chillicream.com/docs/strawberryshake/v13), [elm-graphql](https://github.com/dillonkearns/elm-graphql) ❤️), just point to `localhost:8086/graphql` (as per the example above) and, as long as the client implements the `graphql-transport-ws` subprotocol, subscriptions should work.

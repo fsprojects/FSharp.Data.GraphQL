@@ -14,6 +14,7 @@ open Microsoft.Extensions.Options
 open Xunit
 
 open FSharp.Data.GraphQL.Server.AspNetCore
+open FSharp.Data.GraphQL.Shared
 open FSharp.Data.GraphQL.Shared.WebSockets
 open FSharp.Data.GraphQL.Tests.ParserTests.SyntaxErrorTests
 
@@ -131,6 +132,10 @@ let private subscribe (session : Session) (id : string) (query : string) =
 let private subscribeToOperation (session : Session) (id : string) (operationName : string) (query : string) =
     let payload = {| query = query; operationName = operationName |}
     session.Socket.EnqueueText (JsonSerializer.Serialize {| id = id; ``type`` = "subscribe"; payload = payload |})
+
+/// Sends a subscribe message with the JSON of its payload
+let private subscribeWithPayload (session : Session) (id : string) (payload : string) =
+    session.Socket.EnqueueText $"""{{"id":"%s{id}","type":"subscribe","payload":%s{payload}}}"""
 
 let private initialize (session : Session) : Task = task {
     session.Socket.EnqueueText """{"type":"connection_init"}"""
@@ -352,4 +357,97 @@ let ``Closing the connection cancels a running subscription`` () : Task = task {
     subscribe session "1" """subscription { watchMoon(id: "1") { id isMoon } }"""
     do! closeFromClient session
     session.Socket.ServerCloseStatus |> equals (ValueSome WebSocketCloseStatus.NormalClosure)
+}
+
+// The limits of the members of a request that the server keeps as JSON
+
+let private requestLimit = 100
+
+let private startWithRequestLimits () =
+    startConnection (fun options -> { options with MaxVariablesSize = requestLimit; MaxExtensionsSize = requestLimit })
+
+/// The payload of a request with a member that is an object of exactly the given size, and has the variable of the query
+let private payloadWith (memberName : string) (size : int) =
+    let build (padding : string) = $"""{{"id":"1000","padding":"%s{padding}"}}"""
+    let value = build (String ('x', size - (build "").Length))
+    let variables = if memberName = RequestMembers.Variables then "" else ""","variables":{"id":"1000"}"""
+    $"""{{"query":"query ($id: String!) {{ hero(id: $id) {{ name }} }}"%s{variables},"%s{memberName}":%s{value}}}"""
+
+[<Theory>]
+[<InlineData(RequestMembers.Variables)>]
+[<InlineData(RequestMembers.Extensions)>]
+let ``A request over a limit gets an error message and the connection goes on`` (memberName : string) : Task = task {
+    let session = startWithRequestLimits ()
+    use _ = session.Scope
+    do! initialize session
+
+    payloadWith memberName (requestLimit + 1) |> subscribeWithPayload session "1"
+    let! messages = receiveUntilTerminal session "1"
+
+    let error = List.exactlyOne messages
+    typeOf error |> equals "error"
+    (Assert.Single ((payloadOf error).EnumerateArray ())).GetProperty("message").GetString ()
+    |> equals $"The '%s{memberName}' of the request exceed the maximum size of %d{requestLimit} bytes."
+
+    // The id is free again, and a request of the largest size is executed
+    payloadWith memberName requestLimit |> subscribeWithPayload session "1"
+    let! messages = receiveUntilTerminal session "1"
+    messages |> List.map typeOf |> equals [ "next"; "complete" ]
+
+    do! closeFromClient session
+}
+
+[<Fact>]
+let ``A request over a limit is recognized when the type of the message comes after it`` () : Task = task {
+    let session = startWithRequestLimits ()
+    use _ = session.Scope
+    do! initialize session
+
+    session.Socket.EnqueueText $"""{{"payload":%s{payloadWith RequestMembers.Variables (requestLimit + 1)},"id":"1","type":"subscribe"}}"""
+    let! messages = receiveUntilTerminal session "1"
+
+    messages |> List.map typeOf |> equals [ "error" ]
+    do! closeFromClient session
+}
+
+[<Fact>]
+let ``A request over a limit before connection_init closes the connection with 4401`` () : Task = task {
+    let session = startWithRequestLimits ()
+    use _ = session.Scope
+
+    payloadWith RequestMembers.Variables (requestLimit + 1) |> subscribeWithPayload session "1"
+
+    do! waitForTask timeout "The connection did not end after the unauthorized subscribe" session.Run
+    do! session.Run
+    session.Socket.ServerCloseStatus |> equals (ValueSome (enum<WebSocketCloseStatus> CustomWebSocketStatus.Unauthorized))
+}
+
+[<Fact>]
+let ``A request over a limit with the id of a running subscription closes the connection with 4409`` () : Task = task {
+    let session = startWithRequestLimits ()
+    use _ = session.Scope
+    do! initialize session
+
+    subscribe session "1" """subscription { watchMoon(id: "1") { id isMoon } }"""
+    payloadWith RequestMembers.Variables (requestLimit + 1) |> subscribeWithPayload session "1"
+
+    do! waitForTask timeout "The connection did not end after the duplicate subscription id" session.Run
+    do! session.Run
+    session.Socket.ServerCloseStatus
+    |> equals (ValueSome (enum<WebSocketCloseStatus> CustomWebSocketStatus.SubscriberAlreadyExists))
+}
+
+[<Fact>]
+let ``The limits of a request do not apply to the payload of a ping`` () : Task = task {
+    let session = startWithRequestLimits ()
+    use _ = session.Scope
+    do! initialize session
+
+    let payload = payloadWith RequestMembers.Variables (requestLimit + 1)
+    session.Socket.EnqueueText $"""{{"type":"ping","payload":%s{payload}}}"""
+    use! pong = receive session
+
+    typeOf pong |> equals "pong"
+    (payloadOf pong).GetRawText () |> equals payload
+    do! closeFromClient session
 }

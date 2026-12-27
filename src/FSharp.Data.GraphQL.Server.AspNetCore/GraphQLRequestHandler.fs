@@ -63,10 +63,6 @@ module internal PersistedQueries =
     [<Literal>]
     let ExtensionsParameterName = "extensions"
 
-    /// The member of a request body carrying the request extensions
-    [<Literal>]
-    let ExtensionsMemberName = "extensions"
-
     /// Forbids caching the answer, so that the full query the client sends next is not answered from a cache
     let notSupportedCacheControl = StringValues "private, no-cache, must-revalidate"
 
@@ -83,8 +79,7 @@ module internal PersistedQueries =
 /// <remarks>
 /// <para>
 /// <see cref="PersistedQueryRequestConverter"/> reads it straight from the JSON of the request and skips every other value,
-/// so that extensions of any size are never copied: a client could otherwise make every request allocate a copy of a
-/// body as large as the server accepts.
+/// so that a persisted query is answered without copying the extensions, whatever their size is.
 /// </para>
 /// <para>
 /// It is a struct rather than a record: the converters of the serializer options take precedence over the converter of a
@@ -123,16 +118,6 @@ and [<Sealed>] internal PersistedQueryRequestConverter () =
 
     let persistedQueryHashPath = [ PersistedQueries.ExtensionName ]
 
-    /// <summary>Moves the reader to the end of the JSON value it is at.</summary>
-    /// <remarks>
-    /// <see cref="Utf8JsonReader.Skip"/> throws unless the reader knows that nothing follows what it has. The serializer gives a
-    /// converter the complete value, but a body that fills its buffer exactly, such as one of 16 KiB, hides from it that the
-    /// body ends there.
-    /// </remarks>
-    static member SkipValue (reader : byref<Utf8JsonReader>) =
-        if not (reader.TrySkip ()) then
-            raise (JsonException "The JSON value is incomplete.")
-
     /// <summary>
     /// Whether the JSON value the reader is at is truthy in JavaScript, leaving the reader at the end of the value
     /// </summary>
@@ -140,7 +125,7 @@ and [<Sealed>] internal PersistedQueryRequestConverter () =
         match reader.TokenType with
         | JsonTokenType.StartObject
         | JsonTokenType.StartArray ->
-            PersistedQueryRequestConverter.SkipValue (&reader)
+            JsonReader.skipValue &reader
             true
         | JsonTokenType.True -> true
         // The empty string is the only one that is not truthy
@@ -169,10 +154,10 @@ and [<Sealed>] internal PersistedQueryRequestConverter () =
                     if isNext then
                         isTruthy <- PersistedQueryRequestConverter.IsTruthyAt (&reader, rest)
                     else
-                        PersistedQueryRequestConverter.SkipValue (&reader)
+                        JsonReader.skipValue &reader
             else
                 // A value that is not an object holds no member
-                PersistedQueryRequestConverter.SkipValue (&reader)
+                JsonReader.skipValue &reader
             isTruthy
 
     override _.Read (reader, _, _) =
@@ -180,27 +165,27 @@ and [<Sealed>] internal PersistedQueryRequestConverter () =
 
     override _.Write (_, _, _) = raise (NotSupportedException "Persisted query requests are only read.")
 
-/// <summary>
-/// A GraphQL over HTTP request body as the request handler reads it: a <see cref="GQLRequestContent"/>, unless its
-/// <c>extensions</c> ask for a persisted query, which leaves out the query <see cref="GQLRequestContent"/> requires.
-/// </summary>
-/// <remarks>
-/// <para>It lets the handler deserialize a request once and leaves the public request type unchanged.</para>
-/// <para>It is a struct rather than a union for the reason <see cref="PersistedQueryRequest"/> is not a record.</para>
-/// </remarks>
-[<Struct; JsonConverter(typeof<GQLRequestEnvelopeConverter>)>]
-type internal GQLRequestEnvelope
-    /// <param name="request">The request, or <see cref="ValueNone"/> when it asks for a persisted query.</param>
-    (request : GQLRequestContent voption) =
-
-    /// The request, or ValueNone when it asks for a persisted query
-    member _.Request = request
+/// <summary>A GraphQL over HTTP request body as the request handler reads it. It lets the handler deserialize a request once.</summary>
+[<Struct>]
+type internal GQLRequestEnvelope =
+    /// A request to execute
+    | Request of request : GQLRequestContent
+    /// <summary>
+    /// A request whose <c>extensions</c> ask for a persisted query, which leaves out the query that
+    /// <see cref="GQLRequestContent"/> requires
+    /// </summary>
+    | PersistedQuery
+    /// A request that is over a limit, which is not deserialized
+    | Oversized of oversized : OversizedMember
 
 /// <summary>Reads a <see cref="GQLRequestEnvelope"/> from the body of a request.</summary>
-and [<Sealed>] internal GQLRequestEnvelopeConverter () =
+[<Sealed>]
+type internal GQLRequestEnvelopeConverter
+    /// <param name="limits">The largest sizes of the members of a request.</param>
+    (limits : RequestLimits) =
     inherit JsonConverter<GQLRequestEnvelope> ()
 
-    let persistedQueryHashPath = [ PersistedQueries.ExtensionsMemberName; PersistedQueries.ExtensionName ]
+    let persistedQueryHashPath = [ RequestMembers.Extensions; PersistedQueries.ExtensionName ]
 
     // A null body goes to the deserializer of GQLRequestContent too, which reports it as any other value but an object
     override _.HandleNull = true
@@ -209,10 +194,14 @@ and [<Sealed>] internal GQLRequestEnvelopeConverter () =
         // A copy of the reader looks ahead for the persisted query hash, so that the request is deserialized only once
         let mutable lookahead = reader
         if PersistedQueryRequestConverter.IsTruthyAt (&lookahead, persistedQueryHashPath) then
-            PersistedQueryRequestConverter.SkipValue (&reader)
-            GQLRequestEnvelope ValueNone
+            reader <- lookahead
+            PersistedQuery
         else
-            GQLRequestEnvelope (ValueSome (JsonSerializer.Deserialize<GQLRequestContent> (&reader, options)))
+            match limits.TryFindOversized (reader, lookahead.BytesConsumed - reader.TokenStartIndex, options) with
+            | ValueSome oversized ->
+                reader <- lookahead
+                Oversized oversized
+            | ValueNone -> Request (JsonSerializer.Deserialize<GQLRequestContent> (&reader, options))
 
     override _.Write (_, _, _) = raise (NotSupportedException "GraphQL request envelopes are only read.")
 
@@ -369,6 +358,11 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
         // the error result stops the request from going any further
         Error (TypedResults.Ok response :> IResult)
 
+    /// Rejects a request with a member that is larger than the server accepts
+    let rejectOversized (oversized : OversizedMember) : Result<'Accepted, IResult> =
+        logger.LogWarning ("The request is rejected: {reason}", oversized.Message)
+        Error (RequestBody.problem ctx.Request StatusCodes.Status413PayloadTooLarge RequestBody.BodyTooLargeTitle oversized.Message)
+
     /// Execute default or custom introspection query
     abstract ExecuteIntrospectionQuery : ast : Ast.Document voption -> Task<IResult>
 
@@ -405,20 +399,25 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
     /// </remarks>
     /// <returns>
     /// Result of check of <see cref="OperationType"/>, or a problem details result when the request body cannot be
-    /// read as a GraphQL request: usually 400 for a malformed body or 413 for a body over a size limit.
+    /// read as a GraphQL request: usually 400 for a malformed body or 413 for a body over a size limit, or with
+    /// <c>variables</c> or <c>extensions</c> over <see cref="GraphQLOptions{Root}.MaxVariablesSize"/> or
+    /// <see cref="GraphQLOptions{Root}.MaxExtensionsSize"/>.
     /// Other status codes supplied by the host are preserved (see <see cref="HttpContextExtensions.TryBindJsonAsync"/>).
     /// </returns>
     member _.CheckOperationType () = taskResult {
 
         let checkAnonymousFieldsOnly (ctx : HttpContext) = taskResult {
-            let! envelope = ctx.TryBindJsonAsync<GQLRequestEnvelope>(GQLRequestContent.expectedJSON)
-            // One binding for both outcomes, since each binding of a Result allocates a task
-            let! ast =
-                match envelope.Request with
-                // The envelope carries no request when it asks for a persisted query
-                | ValueNone -> rejectPersistedQuery ()
-                | ValueSome gqlRequest -> Parser.parseOrIResult gqlRequest.Query
-            let gqlRequest = envelope.Request.Value
+            // The options cannot have this converter, as they are made before the limits are set
+            let converter = GQLRequestEnvelopeConverter options.CurrentValue.RequestLimits
+            let! envelope = ctx.TryBindJsonAsync (GQLRequestContent.expectedJSON, JsonTypeInfo.ofConverter converter)
+            // One binding for all outcomes, since each binding of a Result allocates a task
+            let! struct (gqlRequest, ast) =
+                match envelope with
+                | Request gqlRequest ->
+                    Parser.parseOrIResult gqlRequest.Query
+                    |> Result.map (fun ast -> struct (gqlRequest, ast))
+                | PersistedQuery -> rejectPersistedQuery ()
+                | Oversized oversized -> rejectOversized oversized
             // No operation can have an empty name, and clients send one for no name
             let operationName =
                 gqlRequest.OperationName
@@ -430,6 +429,8 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
                 Ast = ast
                 OperationName = gqlRequest.OperationName
                 Variables = gqlRequest.Variables
+                // The specification makes null the same as no extensions at all
+                Extensions = gqlRequest.Extensions |> Skippable.filter (not << isNull)
             }
             if ast.IsEmpty && operationName.IsNone then
                 logger.LogTrace ("Request is not GET, but 'query' field is an empty string. Must be an introspection query")

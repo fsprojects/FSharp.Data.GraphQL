@@ -120,18 +120,20 @@ let forwardOnlyBodyStream (body : string) : Stream = new ForwardOnlyRequestBody 
 /// <summary>
 /// Builds a handler of the given type wired through the real registration of the services, the same path a hosted app uses.
 /// </summary>
+/// <param name="configureOptions">Changes the options that the registration creates.</param>
 /// <param name="configureRequest">Fills in the <see cref="HttpContext"/> that the handler serves.</param>
 /// <returns>
 /// The handler as the base type, to prove that <see cref="GraphQLRequestHandler{T}.HandleAsync"/> dispatches virtually, and as
 /// its own type, to assert on what it recorded; the <see cref="HttpContext"/>, to write the result into its response; and the
 /// scope of the services to dispose once the test is done with the handler.
 /// </returns>
-let createHandlerFor<'Handler when 'Handler :> GraphQLRequestHandler<Root> and 'Handler : not struct>
+let createHandlerWithOptions<'Handler when 'Handler :> GraphQLRequestHandler<Root> and 'Handler : not struct>
+    (configureOptions : GraphQLOptions<Root> -> GraphQLOptions<Root>)
     (configureRequest : HttpContext -> unit)
     : struct (GraphQLRequestHandler<Root> * 'Handler * HttpContext * IDisposable) =
     let services = ServiceCollection ()
     services.AddLogging () |> ignore
-    services.AddGraphQL<Root, 'Handler>(TestSchema.executor, (fun _ -> { RequestId = "test" }))
+    services.AddGraphQL<Root, 'Handler>(TestSchema.executor, (fun _ -> { RequestId = "test" }), configure = configureOptions)
     |> ignore
     let scope = services.BuildServiceProvider().CreateScope()
     let serviceProvider = scope.ServiceProvider
@@ -146,6 +148,12 @@ let createHandlerFor<'Handler when 'Handler :> GraphQLRequestHandler<Root> and '
 
     let handler = serviceProvider.GetRequiredService<GraphQLRequestHandler<Root>>()
     struct (handler, (handler :?> 'Handler), (ctx :> HttpContext), (scope :> IDisposable))
+
+/// <summary>Builds a handler as <see cref="createHandlerWithOptions"/> does, with the options that the registration creates.</summary>
+let createHandlerFor<'Handler when 'Handler :> GraphQLRequestHandler<Root> and 'Handler : not struct>
+    (configureRequest : HttpContext -> unit)
+    : struct (GraphQLRequestHandler<Root> * 'Handler * HttpContext * IDisposable) =
+    createHandlerWithOptions<'Handler> id configureRequest
 
 /// <summary>Builds a handler as <see cref="createHandlerFor"/> does, for a request with the given method and JSON body.</summary>
 let createHandler<'Handler when 'Handler :> GraphQLRequestHandler<Root> and 'Handler : not struct>

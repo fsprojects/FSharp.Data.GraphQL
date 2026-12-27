@@ -54,7 +54,7 @@ type internal GraphQLWebSocketConnection<'Root>
 
     let inbox = Channel.CreateUnbounded<ConnectionEvent>(channelOptions ())
     let outbound = Channel.CreateUnbounded<OutboundMessage>(channelOptions ())
-    let reader = WebSocketMessageReader (socket, options.SerializerOptions, options.ReadBufferSize, logger)
+    let reader = WebSocketMessageReader (socket, options.SerializerOptions, options.RequestLimits, options.ReadBufferSize, logger)
     let sender = WebSocketMessageSender (socket, options.SerializerOptions, gracefulCloseTimeout, logger)
 
     // Owned by the control loop alone: the running workers by generation, and the id each client-visible
@@ -95,11 +95,26 @@ type internal GraphQLWebSocketConnection<'Root>
             Worker = worker.RunAsync cancellation.Token
         }
 
+    /// Closes the connection of a client that starts an operation with the id of one that still runs
+    let closeOnUsedId (id : SubscriptionId) =
+        logger.LogWarning ("Subscriber for Id = '{id}' already exists", id)
+        closeWith CustomWebSocketStatus.SubscriberAlreadyExists $"Subscriber for Id = '{id}' already exists"
+
+    /// Answers a request over a limit with the error of its operation, so that the others go on; returns whether the connection
+    /// keeps running
+    let rejectSubscribe (id : SubscriptionId) (error : GQLProblemDetails) =
+        if active.ContainsKey id then
+            closeOnUsedId id
+            false
+        else
+            logger.LogWarning ("The operation with Id = '{id}' is rejected: {reason}", id, error.Message)
+            send (ServerError (id, [ error ]))
+            true
+
     let subscribe (id : SubscriptionId) (query : GQLRequestContent) : Task<bool> = task {
         logger.LogTrace ($"{nameof Subscribe}. Id = '{{messageId}}'", id)
         if active.ContainsKey id then
-            logger.LogWarning ("Subscriber for Id = '{id}' already exists", id)
-            closeWith CustomWebSocketStatus.SubscriberAlreadyExists $"Subscriber for Id = '{id}' already exists"
+            closeOnUsedId id
             return false
         else
             try
@@ -156,6 +171,7 @@ type internal GraphQLWebSocketConnection<'Root>
             nameof ClientPong |> logMessageReceived payload
             return true
         | Subscribe (id, query) -> return! subscribe id query
+        | RejectedSubscribe (id, error) -> return rejectSubscribe id error
         | ClientComplete id ->
             logger.LogTrace ($"{nameof ClientComplete}. Id = '{{messageId}}'", id)
             match active.TryGetValue id with
