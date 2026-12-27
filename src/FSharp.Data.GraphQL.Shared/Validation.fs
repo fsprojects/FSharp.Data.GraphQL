@@ -6,7 +6,9 @@ namespace FSharp.Data.GraphQL.Validation
 open System
 open System.Collections.Frozen
 open System.Collections.Generic
+open System.Collections.Immutable
 open System.Linq
+open System.Runtime.InteropServices
 open System.Text.Json.Serialization
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Ast
@@ -493,6 +495,22 @@ module Ast =
         FragmentName : string voption
     }
 
+    /// Combines the hash codes of the parts of a key. The netstandard2.0 build has no System.HashCode, so it hashes a tuple
+    /// of the parts there.
+    [<AbstractClass; Sealed>]
+    type private Hash =
+#if NETSTANDARD2_0
+        static member Combine (first : int, second : int) = (struct (first, second)).GetHashCode ()
+        static member Combine (first : int, second : int, third : int) = (struct (first, second, third)).GetHashCode ()
+        static member Combine (first : int, second : int, third : int, fourth : bool, fifth : int) =
+            (struct (first, second, third, fourth, fifth)).GetHashCode ()
+#else
+        static member Combine (first : int, second : int) = HashCode.Combine (first, second)
+        static member Combine (first : int, second : int, third : int) = HashCode.Combine (first, second, third)
+        static member Combine (first : int, second : int, third : int, fourth : bool, fifth : int) =
+            HashCode.Combine (first, second, third, fourth, fifth)
+#endif
+
     /// <summary>
     /// Compares fields of the document along with the types that they are selected on. Selections with the same identity
     /// pass or fail a check alike, however many fragment spreads bring the field into them.
@@ -511,17 +529,14 @@ module Ast =
     /// </remarks>
     let private selectedFieldComparer =
         HashIdentity.FromFunctions<SelectedField>
-            // The netstandard2.0 build has no System.HashCode, so the hash is that of a tuple of the parts
             (fun selected ->
-                let parts =
-                    struct (
-                        LanguagePrimitives.PhysicalHash selected.Field,
-                        StringComparer.Ordinal.GetHashCode selected.TypeName,
-                        StringComparer.Ordinal.GetHashCode selected.ParentTypeName,
-                        selected.InFragment,
-                        LanguagePrimitives.PhysicalHash (ValueOption.toObj selected.FragmentName)
-                    )
-                parts.GetHashCode ()
+                Hash.Combine (
+                    LanguagePrimitives.PhysicalHash selected.Field,
+                    StringComparer.Ordinal.GetHashCode selected.TypeName,
+                    StringComparer.Ordinal.GetHashCode selected.ParentTypeName,
+                    selected.InFragment,
+                    LanguagePrimitives.PhysicalHash (ValueOption.toObj selected.FragmentName)
+                )
             )
             (fun selected other ->
                 LanguagePrimitives.PhysicalEquality selected.Field other.Field
@@ -2159,8 +2174,7 @@ module Ast =
                 obj.ReferenceEquals (xValue, yValue) && xType = yType
             member _.GetHashCode key =
                 let struct (value, typeRef) = key
-                // The netstandard2.0 build has no System.HashCode
-                (LanguagePrimitives.PhysicalHash value * 397) ^^^ typeRef.GetHashCode ()
+                Hash.Combine (LanguagePrimitives.PhysicalHash value, typeRef.GetHashCode ())
         }
 
     /// The variables of a value that uses none, shared by all such values: a set is not changed after its value is walked
@@ -2209,27 +2223,23 @@ module Ast =
     }
 
     /// Everything that is wrong with a value coerced to a type, in the order in which its errors are reported. A struct, so
-    /// the references to its collections cost no allocation of their own for a value that has something to report.
+    /// the references to its collections cost no allocation of their own for a value that has something to report. The
+    /// collections are read-only, as the diagnostics of a value are shared by all the operations that use it.
     [<Struct>]
     type private ValueDiagnostics = {
         /// All the diagnostics in order
-        Events : ResizeArray<Diagnostic>
+        Events : IReadOnlyList<Diagnostic>
         /// The positions of the events that are errors, that is, all but the uses of variables
-        Reasons : ResizeArray<int>
+        Reasons : IReadOnlyList<int>
         /// The positions of the uses of each variable in the events, so that the uses of the variables that cause errors
         /// are found without going through the others
-        Uses : Dictionary<string, ResizeArray<int>>
-    } with
+        Uses : IReadOnlyDictionary<string, IReadOnlyList<int>>
+    }
 
-        static member Create () = {
-            // Not sized: how many errors and uses of variables a value has is known only by walking it
-            Events = ResizeArray ()
-            Reasons = ResizeArray ()
-            Uses = Dictionary<string, ResizeArray<int>> (StringComparer.Ordinal)
-        }
-
-    /// The diagnostics of every value that has none, which nobody adds to
-    let private noDiagnostics = ValueDiagnostics.Create ()
+    // The collections of every value that has nothing to report, which nobody adds to
+    let private noEvents = ResizeArray<Diagnostic> ()
+    let private noReasons = ResizeArray<int> ()
+    let private noUses = Dictionary<string, IReadOnlyList<int>> (StringComparer.Ordinal)
 
     /// What makes the use of a variable an error in the operation that defines it
     type private VariableErrors =
@@ -2245,40 +2255,46 @@ module Ast =
         /// <param name="limit">The number of errors beyond which no more are reported, so the rest of the value is not walked.</param>
         (limit : int) =
 
-        // Most values are right, so the collections are created for the first diagnostic only
-        let mutable diagnostics = noDiagnostics
+        // Most values are right, so the collections are created for the first diagnostic only. Not sized: how many errors
+        // and uses of variables a value has is known only by walking it
+        let mutable events = noEvents
+        let mutable reasons = noReasons
+        let mutable uses = noUses
 
         // Adds the diagnostic and returns its position
         let add (diagnostic : Diagnostic) =
-            if diagnostics.Events.Count = 0 then
-                diagnostics <- ValueDiagnostics.Create ()
-            diagnostics.Events.Add diagnostic
-            diagnostics.Events.Count - 1
+            if events.Count = 0 then
+                events <- ResizeArray ()
+                reasons <- ResizeArray ()
+                uses <- Dictionary (StringComparer.Ordinal)
+            events.Add diagnostic
+            events.Count - 1
 
         /// Whether more errors are found than are reported
-        member _.IsFull = diagnostics.Reasons.Count > limit
+        member _.IsFull = reasons.Count > limit
 
         /// The number of errors found, the uses of variables not included
-        member _.ReasonCount = diagnostics.Reasons.Count
+        member _.ReasonCount = reasons.Count
 
         /// Adds what is wrong with the part of the value that has the name
         member _.AddReason (kind : DiagnosticKind, name : string | null, typeName : string, fieldName : string) =
             let position = add { Kind = kind; Name = name; TypeName = typeName; FieldName = fieldName }
-            diagnostics.Reasons.Add position
+            reasons.Add position
 
         /// Adds the use of a variable in the part of the value that has the name
         member _.AddUse (variableName : string, name : string | null) =
             let position = add { Kind = DiagnosticKind.VariableUse; Name = name; TypeName = ""; FieldName = variableName }
-            match diagnostics.Uses.TryGetValue variableName with
-            | true, positions -> positions.Add position
+            match uses.TryGetValue variableName with
+            // The builder alone adds to the positions, which are given out read-only
+            | true, positions -> (positions :?> ResizeArray<int>).Add position
             | false, _ ->
                 // A variable is seldom used more than once in a value
                 let positions = ResizeArray<int> (1)
                 positions.Add position
-                diagnostics.Uses.Add (variableName, positions)
+                uses.Add (variableName, positions)
 
         /// The diagnostics collected
-        member _.Diagnostics = diagnostics
+        member _.Diagnostics = { Events = events; Reasons = reasons; Uses = uses }
 
     /// <summary>
     /// A list or an object that a walk of a value found no errors in, as a value of a type, under the name of the argument
@@ -2303,21 +2319,41 @@ module Ast =
     /// Compares the lists and objects that a walk found no errors in
     let private coercedValueComparer =
         HashIdentity.FromFunctions<CoercedValue>
-            // The netstandard2.0 build has no System.HashCode, so the hash is that of a tuple of the parts
             (fun coerced ->
                 let name =
                     match coerced.ArgumentName with
                     | null -> 0
                     | name -> StringComparer.Ordinal.GetHashCode name
-                let parts =
-                    struct (LanguagePrimitives.PhysicalHash coerced.Held, LanguagePrimitives.PhysicalHash coerced.Type, name)
-                parts.GetHashCode ()
+                Hash.Combine (LanguagePrimitives.PhysicalHash coerced.Held, LanguagePrimitives.PhysicalHash coerced.Type, name)
             )
             (fun coerced other ->
                 LanguagePrimitives.PhysicalEquality coerced.Held other.Held
                 && LanguagePrimitives.PhysicalEquality coerced.Type other.Type
                 && String.Equals (coerced.ArgumentName, other.ArgumentName, StringComparison.Ordinal)
             )
+
+    /// The type inside a non-null type
+    [<return: Struct>]
+    let private (|NonNullOf|_|) (typeRef : IntrospectionTypeRef) (_ : InputValue) =
+        if typeRef.Kind = TypeKind.NON_NULL then ValueSome typeRef.OfType.Value else ValueNone
+
+    /// The items of a list and the type of each, for a list type
+    [<return: Struct>]
+    let private (|ItemsOf|_|) (typeRef : IntrospectionTypeRef) (value : InputValue) =
+        match value with
+        | ListValue items when typeRef.Kind = TypeKind.LIST -> ValueSome (struct (items, typeRef.OfType.Value))
+        | _ -> ValueNone
+
+    /// The item type of a list type, for a single value, which stands for a list of one item, as execution takes it: 1 is
+    /// [1] for [Int] and [[1]] for [[Int]], see https://spec.graphql.org/September2025/#sec-List.Input-Coercion
+    [<return: Struct>]
+    let private (|SingleItemOf|_|) (typeRef : IntrospectionTypeRef) (_ : InputValue) =
+        if typeRef.Kind = TypeKind.LIST then ValueSome typeRef.OfType.Value else ValueNone
+
+    /// The kinds of literals of a type that defines the form of its values itself
+    [<return: Struct>]
+    let private (|LiteralOf|_|) (schemaInfo : SchemaInfo) (typeRef : IntrospectionTypeRef) (_ : InputValue) =
+        schemaInfo.TryGetAcceptedLiterals typeRef
 
     /// <summary>
     /// The state of the input value rule for one document: the values already found coercible, what is wrong with the
@@ -2359,7 +2395,7 @@ module Ast =
 
         let literalDiagnostics = Dictionary<struct (InputValue * IntrospectionTypeRef), ValueDiagnostics> (valueTypeComparer)
 
-        let inputFields = Dictionary<string, struct (Dictionary<string, IntrospectionInputVal> * string[])> (StringComparer.Ordinal)
+        let inputFields = Dictionary<string, struct (Dictionary<string, IntrospectionInputVal> * ImmutableArray<string>)> (StringComparer.Ordinal)
 
         // The input fields of a type by name, and the names of those that must be given in the order of the schema, found
         // once for every type: finding them for every object value would take time proportional to the fields of the type
@@ -2379,7 +2415,8 @@ module Ast =
                         if field.Type.Kind = TypeKind.NON_NULL && field.DefaultValue.IsNone then
                             field.Name
                 |]
-                let found = struct (byName, required)
+                // Wraps the new array instead of copying it: nothing else refers to it
+                let found = struct (byName, ImmutableCollectionsMarshal.AsImmutableArray required)
                 inputFields.Add (inputType.Name, found)
                 found
 
@@ -2460,40 +2497,34 @@ module Ast =
         and isValueCoercible (typeRef : IntrospectionTypeRef) (value : InputValue) =
             match value with
             | NullValue -> typeRef.Kind <> TypeKind.NON_NULL
-            | _ when typeRef.Kind = TypeKind.NON_NULL -> isCoercible typeRef.OfType.Value value
+            | NonNullOf typeRef innerType -> isCoercible innerType value
             | VariableName variableName ->
                 // Every operation goes through the variables listed: the diagnostic of each use is left to walk
                 addUsed variableName
                 true
-            | ListValue values when typeRef.Kind = TypeKind.LIST -> values |> List.forall (isCoercible typeRef.OfType.Value)
-            // A single value stands for a list of one item, as execution takes it: 1 is [1] for [Int] and [[1]] for [[Int]],
-            // see https://spec.graphql.org/September2025/#sec-List.Input-Coercion
-            | _ when typeRef.Kind = TypeKind.LIST -> isCoercible typeRef.OfType.Value value
-            | _ ->
-                match schemaInfo.TryGetAcceptedLiterals typeRef with
-                | ValueSome acceptedLiterals ->
-                    let accepted =
-                        acceptedLiterals.HasFlag value.LiteralKind
-                        && isInRangeOfScalar typeRef value
-                    if accepted && (value.IsListValue || value.IsObjectValue) then
-                        forEachVariable typeRef (fun variableName _ -> addUsed variableName) null value
-                    accepted
-                | ValueNone ->
-                    match value with
-                    | EnumValue enumName when typeRef.Kind = TypeKind.ENUM -> isEnumValue typeRef enumName
-                    | ObjectValue props when typeRef.Kind = TypeKind.INPUT_OBJECT ->
-                        match schemaInfo.TryGetTypeByRef typeRef with
-                        | ValueSome inputType ->
-                            let struct (fieldsByName, requiredFields) = getInputFields inputType
-                            requiredFields |> Array.forall props.ContainsKey
-                            && props
-                               |> Map.forall (fun fieldName fieldValue ->
-                                   match fieldsByName.TryGetValue fieldName with
-                                   | true, field -> isCoercible field.Type fieldValue
-                                   | false, _ -> false
-                               )
-                        | ValueNone -> false
-                    | _ -> false
+            | ItemsOf typeRef (struct (items, itemType)) -> items |> List.forall (isCoercible itemType)
+            | SingleItemOf typeRef itemType -> isCoercible itemType value
+            | LiteralOf schemaInfo typeRef acceptedLiterals ->
+                let accepted =
+                    acceptedLiterals.HasFlag value.LiteralKind
+                    && isInRangeOfScalar typeRef value
+                if accepted && (value.IsListValue || value.IsObjectValue) then
+                    forEachVariable typeRef (fun variableName _ -> addUsed variableName) null value
+                accepted
+            | EnumValue enumName when typeRef.Kind = TypeKind.ENUM -> isEnumValue typeRef enumName
+            | ObjectValue props when typeRef.Kind = TypeKind.INPUT_OBJECT ->
+                match schemaInfo.TryGetTypeByRef typeRef with
+                | ValueSome inputType ->
+                    let struct (fieldsByName, requiredFields) = getInputFields inputType
+                    requiredFields.All (fun field -> props.ContainsKey field)
+                    && props
+                       |> Map.forall (fun fieldName fieldValue ->
+                           match fieldsByName.TryGetValue fieldName with
+                           | true, field -> isCoercible field.Type fieldValue
+                           | false, _ -> false
+                       )
+                | ValueNone -> false
+            | _ -> false
 
         // Finds in order what is wrong with the value, as the errors of the value are reported, and the variables used in it:
         // the rest of the value is not walked once more errors are found than are reported
@@ -2553,46 +2584,40 @@ module Ast =
             match value with
             | NullValue when typeRef.Kind = TypeKind.NON_NULL -> builder.AddReason (DiagnosticKind.NullForNonNull, name, "", "")
             | NullValue -> ()
-            | _ when typeRef.Kind = TypeKind.NON_NULL -> walk inDefaultValue typeRef.OfType.Value name value builder
+            | NonNullOf typeRef innerType -> walk inDefaultValue innerType name value builder
             // A default value must be a constant, so a variable in it is reported by validateVariableDefaultsAreConstant
             // instead of followed: following it could loop forever, as in query ($a: Int = $a)
             | VariableName _ when inDefaultValue -> ()
             | VariableName variableName -> builder.AddUse (variableName, name)
-            | ListValue values when typeRef.Kind = TypeKind.LIST ->
-                walkItems inDefaultValue typeRef.OfType.Value name values builder
-            // A single value stands for a list of one item, as in isValueCoercible
-            | _ when typeRef.Kind = TypeKind.LIST -> walk inDefaultValue typeRef.OfType.Value name value builder
-            | _ ->
-                match schemaInfo.TryGetAcceptedLiterals typeRef with
-                | ValueSome acceptedLiterals ->
-                    if not (acceptedLiterals.HasFlag value.LiteralKind && isInRangeOfScalar typeRef value) then
-                        notCoercible ()
-                    elif not inDefaultValue && (value.IsListValue || value.IsObjectValue) then
-                        forEachVariable typeRef (fun variableName useName -> builder.AddUse (variableName, useName)) name value
-                | ValueNone ->
-                    match value with
-                    | EnumValue enumName when typeRef.Kind = TypeKind.ENUM ->
-                        if not (isEnumValue typeRef enumName) then
-                            notCoercible ()
-                    | ObjectValue props when typeRef.Kind = TypeKind.INPUT_OBJECT ->
-                        match schemaInfo.TryGetTypeByRef typeRef with
-                        | ValueSome inputType ->
-                            let struct (fieldsByName, requiredFields) = getInputFields inputType
-                            // The fields that are missing, in the order of the schema, come before the fields given
-                            let mutable index = 0
-                            while not builder.IsFull && index < requiredFields.Length do
-                                let field = requiredFields[index]
-                                if not (props.ContainsKey field) then
-                                    builder.AddReason (DiagnosticKind.MissingField, name, typeRef.Name.Value, field)
-                                index <- index + 1
-                            use fields = (props :> seq<KeyValuePair<string, InputValue>>).GetEnumerator ()
-                            while not builder.IsFull && fields.MoveNext () do
-                                let (KeyValue (fieldName, fieldValue)) = fields.Current
-                                match fieldsByName.TryGetValue fieldName with
-                                | true, field -> walk inDefaultValue field.Type fieldName fieldValue builder
-                                | false, _ -> builder.AddReason (DiagnosticKind.UnknownField, name, "", fieldName)
-                        | ValueNone -> notCoercible ()
-                    | _ -> notCoercible ()
+            | ItemsOf typeRef (struct (items, itemType)) -> walkItems inDefaultValue itemType name items builder
+            | SingleItemOf typeRef itemType -> walk inDefaultValue itemType name value builder
+            | LiteralOf schemaInfo typeRef acceptedLiterals ->
+                if not (acceptedLiterals.HasFlag value.LiteralKind && isInRangeOfScalar typeRef value) then
+                    notCoercible ()
+                elif not inDefaultValue && (value.IsListValue || value.IsObjectValue) then
+                    forEachVariable typeRef (fun variableName useName -> builder.AddUse (variableName, useName)) name value
+            | EnumValue enumName when typeRef.Kind = TypeKind.ENUM ->
+                if not (isEnumValue typeRef enumName) then
+                    notCoercible ()
+            | ObjectValue props when typeRef.Kind = TypeKind.INPUT_OBJECT ->
+                match schemaInfo.TryGetTypeByRef typeRef with
+                | ValueSome inputType ->
+                    let struct (fieldsByName, requiredFields) = getInputFields inputType
+                    // The fields that are missing, in the order of the schema, come before the fields given
+                    let mutable index = 0
+                    while not builder.IsFull && index < requiredFields.Length do
+                        let field = requiredFields[index]
+                        if not (props.ContainsKey field) then
+                            builder.AddReason (DiagnosticKind.MissingField, name, typeRef.Name.Value, field)
+                        index <- index + 1
+                    use fields = (props :> seq<KeyValuePair<string, InputValue>>).GetEnumerator ()
+                    while not builder.IsFull && fields.MoveNext () do
+                        let (KeyValue (fieldName, fieldValue)) = fields.Current
+                        match fieldsByName.TryGetValue fieldName with
+                        | true, field -> walk inDefaultValue field.Type fieldName fieldValue builder
+                        | false, _ -> builder.AddReason (DiagnosticKind.UnknownField, name, "", fieldName)
+                | ValueNone -> notCoercible ()
+            | _ -> notCoercible ()
 
         let findDiagnostics (limit : int) (inDefaultValue : bool) (typeRef : IntrospectionTypeRef) (value : InputValue) =
             let builder = DiagnosticsBuilder limit
@@ -2692,7 +2717,7 @@ module Ast =
         /// <param name="variableErrors">
         /// What makes each use an error, for the uses of a variable, or nothing for the errors of the value.
         /// </param>
-        (positions : ResizeArray<int>, variableErrors : VariableErrors voption) =
+        (positions : IReadOnlyList<int>, variableErrors : VariableErrors voption) =
 
         let mutable index = 0
 
@@ -2739,7 +2764,7 @@ module Ast =
             if diagnostics.Reasons.Count > 0 then
                 pending.Add (ErrorPositions (diagnostics.Reasons, ValueNone)) |> ignore
 
-            let consider (usePositions : ResizeArray<int>) (variableErrors : VariableErrors) =
+            let consider (usePositions : IReadOnlyList<int>) (variableErrors : VariableErrors) =
                 pending.Add (ErrorPositions (usePositions, ValueSome variableErrors))
                 |> ignore
             // The smaller of the invalid variables of the operation and those of the value is walked, as in usesNoneOf
@@ -3703,11 +3728,10 @@ module Ast =
     /// Compares the exact lists of the fragments that operations spread themselves, by the names in their order
     let private spreadListComparer =
         HashIdentity.FromFunctions<ResizeArray<string>>
-            // The netstandard2.0 build has no System.HashCode, so the hash is made of the hashes of the names
             (fun list ->
                 let mutable hash = list.Count
                 for name in list do
-                    hash <- hash * 31 + StringComparer.Ordinal.GetHashCode name
+                    hash <- Hash.Combine (hash, StringComparer.Ordinal.GetHashCode name)
                 hash
             )
             areSameSpreadList
