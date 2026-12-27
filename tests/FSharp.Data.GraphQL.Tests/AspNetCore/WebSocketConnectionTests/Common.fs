@@ -357,7 +357,7 @@ let withPingHandler (handler : PingHandler) (options : GraphQLOptions<Root>) = {
 
 /// A ping whose pong, of about the given size, carries its number
 let numberedPing (number : int) (size : int) =
-    JsonSerializer.Serialize struct {| ``type`` = "ping"; payload = struct {| number = number; pad = String ('x', size) |} |}
+    $$$"""{"type":"ping","payload":{"number":{{{number}}},"pad":"{{{String ('x', size)}}}"}}"""
 
 let numberOf (pong : ReceivedMessage) = (wantValueSome pong.Payload).GetProperty("number").GetInt32 ()
 
