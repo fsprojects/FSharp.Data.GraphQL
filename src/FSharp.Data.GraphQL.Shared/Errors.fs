@@ -164,11 +164,11 @@ type GQLProblemDetails = {
         | :? IReadOnlyDictionary<string, obj> as extensions -> extensions
         | _ -> ReadOnlyDictionary<string, obj> mutableExtensions
 
-    static member internal CreateWithKind (message, kind : ErrorKind, ?path, ?locations) = {
+    static member internal CreateWithKind (message, kind : ErrorKind, [<Struct>] ?path, [<Struct>] ?locations) = {
         Message = message
         Exception = ValueNone
-        Path = path |> Skippable.ofOption
-        Locations = locations |> Skippable.ofOption
+        Path = path |> Skippable.ofValueOption
+        Locations = locations |> Skippable.ofValueOption
         Extensions = Dictionary<string, obj> 1 |> GQLProblemDetails.SetErrorKind kind |> Include
     }
 

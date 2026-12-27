@@ -19,12 +19,12 @@ type StringLocation =
     /// The method tries to identify if a file exists with the value. If it does not exist, the string is provided as a value.
     /// </param>
     /// <param name="folderPath">An optional folder path. Provide it when the value parameter is a file without its path.</param>
-    static member Create(value : string, ?folderPath : string) =
+    static member Create(value : string, [<Struct>] ?folderPath : string) =
         try
             let file =
                 match folderPath with
-                | Some folderPath -> System.IO.Path.Combine(folderPath, value)
-                | None -> value
+                | ValueSome folderPath -> System.IO.Path.Combine(folderPath, value)
+                | ValueNone -> value
             if System.IO.File.Exists(file)
             then File file
             else String value
@@ -44,7 +44,7 @@ type IntrospectionLocation =
     /// The method tries to identify if a file exists with the value. If it does not exist, the introspection schema is provided as a value.
     /// </param>
     /// <param name="folderPath">An optional folder path. Provide it when the value parameter is a file without its path.</param>
-    static member Create(value : string, ?folderPath : string) =
+    static member Create(value : string, [<Struct>] ?folderPath : string) =
         let tryUri address =
             match Uri.TryCreate(address, UriKind.Absolute) with
             | (true, _) -> Uri value
@@ -52,8 +52,8 @@ type IntrospectionLocation =
         try
             let file =
                 match folderPath with
-                | Some folderPath -> System.IO.Path.Combine(folderPath, value)
-                | None -> value
+                | ValueSome folderPath -> System.IO.Path.Combine(folderPath, value)
+                | ValueNone -> value
             if System.IO.File.Exists(file)
             then IntrospectionFile file
             else tryUri value
