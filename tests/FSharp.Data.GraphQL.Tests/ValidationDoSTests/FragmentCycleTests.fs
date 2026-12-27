@@ -214,10 +214,10 @@ let ``Recursive fragments nested in fields fail`` () =
     let errors = runIsolated (fun () -> validate document |> errorMessages)
     errors |> contains (cyclicReferenceMessage "f") |> ignore
 
+/// The subscription root field rule and the unused variable rule follow every spread, those of fragments that form a
+/// cycle included, so they must not nest a call for every fragment of the cycle
 [<Fact>]
 let ``Rules that follow fragment spreads do not overflow the stack on a long fragment cycle`` () =
-    // The subscription root field rule and the unused variable rule follow every spread, those of fragments that form a
-    // cycle included, so they must not nest a call for every fragment of the cycle
     let length = 24_000
     let document = StringBuilder (length * 64)
     document.AppendLine "subscription S($v: Int) { ...F0 }"
@@ -231,9 +231,12 @@ let ``Rules that follow fragment spreads do not overflow the stack on a long fra
                 $"...F%i{next}"
         document.AppendLine $"fragment F%i{i} on Subscription {{ %s{selections} }}"
         |> ignore
+
     let context = AstValidationTests.getContext (document.ToString ())
+
     let struct (rootFields, variables) =
         runIsolated (fun () -> struct (validateSubscriptionSingleRootField context, validateAllVariablesUsed context))
+
     rootFields |> equals Success
     variables |> equals Success
 
@@ -242,6 +245,7 @@ let ``Subscription root field rule counts the fields of fragments that form a cy
     let actual =
         AstValidationTests.getContext "subscription S { ...F } fragment F on Subscription { a: ping b: ping ...F }"
         |> validateSubscriptionSingleRootField
+
     actual
     |> errorMessages
     |> equals [| "Subscription operations should have only one root field. Operation 'S' has 2 fields (b, a)." |]

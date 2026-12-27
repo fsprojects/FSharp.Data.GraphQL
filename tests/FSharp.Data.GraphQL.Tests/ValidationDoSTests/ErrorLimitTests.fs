@@ -20,6 +20,7 @@ let private unknownFieldMessage index = $"Field 'zz%i{index}' is not defined in 
 [<Fact>]
 let ``Validation errors are capped`` () =
     let errors = validate (unknownFieldsQuery 500) |> errorMessages
+
     errors
     |> Array.length
     |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
@@ -56,12 +57,14 @@ let ``Validation reports as many errors as its limit, followed by the error that
 let ``Collecting validation errors stops once the limit is exceeded`` () =
     let called = ref 0
     use _ = ErrorLimit.within 3
+
     let result =
         seq { 1..1_000 }
         |> ValidationResult.collect (fun i ->
             called.Value <- called.Value + 1
             AstError.AsResult $"error %i{i}"
         )
+
     result
     |> errorMessages
     |> equals [| "error 1"; "error 2"; "error 3"; "error 4" |]
@@ -72,6 +75,7 @@ let ``Collecting validation errors stops once the limit is exceeded`` () =
 let ``Collecting stops in the nested collections too once one has found more errors than the limit`` () =
     let childrenCalled = ref 0
     use _ = ErrorLimit.within 3
+
     let result =
         seq { 1..10 }
         |> ValidationResult.collect (fun parent ->
@@ -87,6 +91,7 @@ let ``Collecting stops in the nested collections too once one has found more err
                 )
             ValidationResult.(@@) own children
         )
+
     result
     |> errorMessages
     |> equals [| for i in 1..4 -> $"parent 1, error %i{i}" |]
@@ -97,6 +102,7 @@ let ``Collecting stops in the nested collections too once one has found more err
 let ``Collecting stops once the errors of separate collections together are more than the limit`` () =
     let childrenCalled = ref 0
     use _ = ErrorLimit.within 3
+
     // The errors of a selection followed by the validation of its children, neither with more errors than the limit
     let own =
         seq { 1..3 }
@@ -107,6 +113,7 @@ let ``Collecting stops once the errors of separate collections together are more
             childrenCalled.Value <- childrenCalled.Value + 1
             AstError.AsResult $"child error %i{i}"
         )
+
     ValidationResult.(@@) own children
     |> errorMessages
     |> equals [| "parent error 1"; "parent error 2"; "parent error 3"; "child error 1" |]
@@ -115,6 +122,7 @@ let ``Collecting stops once the errors of separate collections together are more
 [<Fact>]
 let ``Collecting counts an error once, however many collections it goes through`` () =
     use _ = ErrorLimit.within 3
+
     let result =
         seq { 1..10 }
         |> ValidationResult.collect (fun outer ->
@@ -124,6 +132,7 @@ let ``Collecting counts an error once, however many collections it goes through`
                 |> ValidationResult.collect (fun i -> AstError.AsResult $"error %i{i}")
             )
         )
+
     result
     |> errorMessages
     |> equals [| "error 1"; "error 2"; "error 3"; "error 4" |]
@@ -136,9 +145,12 @@ let ``Exhausting the error limit ends with its scope`` () =
         |> ValidationResult.collect (fun i -> AstError.AsResult $"error %i{i}")
         |> ignore
         (ErrorLimit.scope ()).IsExhausted |> equals true
+
     use _ = ErrorLimit.within 3
     (ErrorLimit.scope ()).IsExhausted |> equals false
+
     exhaust ()
+
     (ErrorLimit.scope ()).IsExhausted |> equals false
     ErrorLimit.current () |> equals 3
 
@@ -152,8 +164,11 @@ let ``Error limit is restored when its scope ends`` () =
         use _ = ErrorLimit.within 3
         inner ()
         ErrorLimit.current () |> equals 3
+
     ErrorLimit.current () |> equals Int32.MaxValue
+
     outer ()
+
     ErrorLimit.current () |> equals Int32.MaxValue
 
 [<Fact>]
@@ -162,6 +177,7 @@ let ``Validation of many unknown arguments selected by many fragment spreads doe
     let arguments = String.Join (", ", Seq.init 1_000 (fun i -> $"x%i{i}: 1"))
     let spreads = String.Join (" ", Seq.replicate 2_000 "...F")
     let document = Parser.parse $"{{ %s{spreads} }} fragment F on Query {{ a(%s{arguments}) }}"
+
     let struct (errors, allocated) =
         runIsolated (fun () ->
             allocatedBy (fun () ->
@@ -169,6 +185,7 @@ let ``Validation of many unknown arguments selected by many fragment spreads doe
                 |> errorMessages
             )
         )
+
     errors
     |> Array.length
     |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
@@ -182,6 +199,7 @@ let ``Validation of duplicate arguments selected by many fragment spreads stays 
     let arguments = String.Join (", ", Seq.replicate 5_000 "x: [1]")
     let spreads = String.Join (" ", Seq.replicate 1_000 "...F")
     let document = Parser.parse $"{{ %s{spreads} }} fragment F on Query {{ list(%s{arguments}) }}"
+
     let struct (errors, allocated) =
         runIsolated (fun () ->
             allocatedBy (fun () ->
@@ -189,19 +207,22 @@ let ``Validation of duplicate arguments selected by many fragment spreads stays 
                 |> errorMessages
             )
         )
+
     errors
     |> Array.length
     |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
     Assert.InRange (allocated, 0L, allocationBudget)
 
+/// The field has ten thousand arguments, one of them twice. Counting them again for each of the spreads takes gigabytes
 [<Fact>]
 let ``Argument uniqueness rule counts the arguments of a failing field once however many spreads select it`` () =
-    // The field has ten thousand arguments, one of them twice. Counting them again for each of the spreads takes gigabytes
     let arguments = String.Join (", ", Seq.init 10_000 (fun i -> $"x%i{i}: 1"))
     let spreadCount = 2_000
     let spreads = String.Join (" ", Seq.replicate spreadCount "...F")
     let context = getContext $"{{ %s{spreads} }} fragment F on Query {{ a(%s{arguments}, x0: 1) }}"
+
     let struct (result, allocated) = runIsolated (fun () -> allocatedBy (fun () -> validateArgumentUniqueness context))
+
     result
     |> errorMessages
     |> equals (
@@ -209,15 +230,16 @@ let ``Argument uniqueness rule counts the arguments of a failing field once howe
     )
     Assert.InRange (allocated, 0L, allocationBudget)
 
+/// Every level is wrong. If each of them could report as many errors as the limit for the levels under it, the errors
+/// would be as many as the levels
 [<Fact>]
 let ``Errors of fields nested in each other count against one error limit`` () =
-    // Every level is wrong. If each of them could report as many errors as the limit for the levels under it, the errors
-    // would be as many as the levels
     let depth = 50
     let opening = String.replicate depth "field(no: 1) { "
     let closing = String.replicate depth " }"
     let context = getContext $"{{ %s{opening}a%s{closing} }}"
     use _ = ErrorLimit.within 5
+
     validateArgumentNames context
     |> errorMessages
     |> Array.length
@@ -226,11 +248,13 @@ let ``Errors of fields nested in each other count against one error limit`` () =
 [<Fact>]
 let ``Validation reporting fifty thousand errors completes quickly`` () =
     let document = Parser.parse (unknownFieldsQuery 50_000)
+
     let errors =
         runIsolated (fun () ->
             validateDocumentWithLimits Int32.MaxValue 128 Int32.MaxValue introspectionSchema document
             |> errorMessages
         )
+
     errors |> Array.length |> equals 50_000
 
 [<Fact>]
@@ -244,7 +268,9 @@ let ``Validation of a field with too many errors does not validate its many chil
     let document =
         Parser.parse
             $"{{ field(%s{unknownArguments}) {{ %s{spreads} }} }} fragment F on Query {{ list(%s{knownArguments}) }}"
+
     let errors = runIsolated (fun () -> validateDocument introspectionSchema document |> errorMessages)
+
     errors
     |> Array.length
     |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
@@ -259,6 +285,7 @@ let ``Validation of a field with too many errors does not validate its many chil
 let ``Collectors called by a collector share what is left of the error limit`` () =
     use _ = ErrorLimit.within 3
     let called = ref 0
+
     let result =
         [| 2; 10; 10 |]
         |> ValidationResult.collect (fun count ->
@@ -268,6 +295,7 @@ let ``Collectors called by a collector share what is left of the error limit`` (
                 AstError.AsResult $"error %i{i}"
             )
         )
+
     result
     |> errorMessages
     |> equals [| "error 1"; "error 2"; "error 1"; "error 2" |]
@@ -286,7 +314,9 @@ let ``Validation stops once the errors of a field and of its children together a
     let document =
         Parser.parse
             $"{{ field(%s{unknownArguments}) {{ a(u: 1) %s{spreads} }} }} fragment F on Query {{ list(%s{knownArguments}) }}"
+
     let errors = runIsolated (fun () -> validateDocument introspectionSchema document |> errorMessages)
+
     errors
     |> Array.length
     |> equals (DocumentLimitsDefaults.MaxValidationErrors + 1)
@@ -298,6 +328,7 @@ let ``Validation stops once the errors of a field and of its children together a
 let ``Executor keeps the constructor without a limit of the errors`` () =
     // Code that was compiled before the limit was added calls it
     let parameters = [| typeof<ISchema<obj>>; typeof<IExecutorMiddleware seq>; typeof<IValidationResultCache voption> |]
+
     typeof<Executor<obj>>.GetConstructor parameters
     |> Assert.NotNull
 
@@ -343,12 +374,14 @@ let ``Executors with different limits that share a validation cache report their
     let executorSharingCache maxValidationErrors =
         Executor (schema, Seq.empty, validationCache = ValueSome cache, maxValidationErrors = ValueSome maxValidationErrors)
     let query = unknownFieldsQuery 10
+
     // The second one would get the five errors that the first one cached, if the results were not kept per limit
     rejectionMessages (executorSharingCache 5) query
     |> equals [|
         yield! Seq.init 5 unknownFieldMessage
         yield ErrorLimit.AbortedMessage
     |]
+
     rejectionMessages (executorSharingCache 10) query
     |> equals (Array.init 10 unknownFieldMessage)
 
@@ -358,5 +391,6 @@ let ``Executors with different limits that share a validation cache report their
 [<InlineData(Int32.MinValue)>]
 let ``Configuring the executor with a number of errors that is not positive is rejected`` (maxValidationErrors : int) =
     let error = throws<ArgumentOutOfRangeException> (fun () -> executorWithin maxValidationErrors |> ignore)
+
     Assert.Equal ("maxValidationErrors", error.ParamName)
     Assert.Equal (box maxValidationErrors, error.ActualValue)

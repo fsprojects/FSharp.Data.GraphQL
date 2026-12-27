@@ -70,6 +70,7 @@ let ``Validation checks a field that a document built in code reuses on another 
             let selections = [ Field me; yield! me.SelectionSet; spread ]
             { Definitions = [ OperationDefinition { operation with SelectionSet = selections }; fragment ] }
         | _ -> failwith "Unexpected document"
+
     validateDocument introspectionSchema document
     |> errorMessages
     |> equals [| "Field 'id' is not defined in schema type 'Query'." |]
@@ -84,7 +85,9 @@ let ``Validation names each of the fragments that share a field of a document bu
         | [ operation; FragmentDefinition ({ SelectionSet = [ typeName ] } as first); FragmentDefinition second ] ->
             { Definitions = [ operation; FragmentDefinition first; FragmentDefinition { second with SelectionSet = [ typeName ] } ] }
         | _ -> failwith "Unexpected document"
+
     let messages = validateDocument introspectionSchema document |> errorMessages
+
     let onScalar name =
         $"Fragment '%s{name}' has type kind SCALAR, but fragments can only be defined in UNION, OBJECT or INTERFACE types."
     Assert.Contains (onScalar "F", messages)
@@ -97,6 +100,7 @@ let ``Validation checks a failing field once however many spreads select it`` ()
     // As many spreads as the errors that validation reports, so with the error of the definition the limit is exceeded
     let spreads = String.Join (" ", Seq.replicate DocumentLimitsDefaults.MaxValidationErrors "...F")
     let document = Parser.parse $"{{ %s{spreads} }} fragment F on Query {{ list(%s{arguments}, unknown: 1) }}"
+
     let struct (errors, allocated) =
         runIsolated (fun () ->
             allocatedBy (fun () ->
@@ -104,6 +108,7 @@ let ``Validation checks a failing field once however many spreads select it`` ()
                 |> errorsWithPaths
             )
         )
+
     // The definition of the fragment is validated first, then each of the spreads gets the same error under its own path
     let unknownArgument = "Field 'list' of type 'Query' does not have an input named 'unknown' in its definition."
     errors
@@ -122,6 +127,7 @@ let ``Validation does not go through the name of a fragment for each of the fiel
     // The fields are inlined for the definition of the fragment, for that of `B` and for the operation
     let document =
         Parser.parse $"{{ ...B }} fragment B on Query {{ ...%s{name} }} fragment %s{name} on Query {{ %s{fields} }}"
+
     runIsolated (fun () -> validateDocument introspectionSchema document)
     |> equals Success
 
@@ -137,27 +143,31 @@ let ``Field merging compares the same pair of fields once however many spreads l
         |> ignore
     document.Append $" fragment F%i{depth} on Query {{ a }}" |> ignore
     let document = Parser.parse (document.ToString ())
+
     let struct (result, allocated) =
         runIsolated (fun () -> allocatedBy (fun () -> validateDocument introspectionSchema document))
+
     result |> equals Success
     Assert.InRange (allocated, 0L, allocationBudget)
 
+/// Listing the thousand object types that a selection on the interface can be of, again for each of the fragments in
+/// it, takes gigabytes
 [<Fact>]
 let ``Fragment type condition rule lists the object types of an interface once`` () =
-    // Listing the thousand object types that a selection on the interface can be of, again for each of the fragments in
-    // it, takes gigabytes
     let field : FieldDef<obj> = Define.Field ("value", IntType, (fun _ _ -> 0))
     let fragments = String.Join (" ", Seq.replicate 10_000 "... on T0 { id }")
     let context = getItemsContext (Seq.replicate 1_000 field) $"fragment F on Item {{ %s{fragments} }}"
+
     let struct (result, allocated) =
         runIsolated (fun () -> allocatedBy (fun () -> validateFragmentSpreadIsPossible context))
+
     result |> equals Success
     Assert.InRange (allocated, 0L, allocationBudget)
 
+/// The interfaces have twenty thousand object types each and share the last one only, so comparing them goes through all of
+/// them: doing it again for each of the fragments takes hundreds of millions of lookups
 [<Fact>]
 let ``Fragment type condition rule compares the object types of two interfaces once`` () =
-    // The interfaces have twenty thousand object types each and share the last one only, so comparing them goes through all of
-    // them: doing it again for each of the fragments takes hundreds of millions of lookups
     let interfaceType (name : string) =
         let objectType (objectName : string) =
             Introspection.IntrospectionTypeRef.Named (Introspection.IntrospectionType.Object (objectName, ValueNone, [||], [||]))
@@ -167,6 +177,7 @@ let ``Fragment type condition rule compares the object types of two interfaces o
             objectType "Both"
         |]
         Introspection.IntrospectionType.Interface (name, ValueNone, [||], possibleTypes)
+
     let schemaInfo = {
         SchemaTypes = Map [ for name in [| "First"; "Second" |] -> name, interfaceType name ]
         QueryType = ValueNone
@@ -175,14 +186,17 @@ let ``Fragment type condition rule compares the object types of two interfaces o
         Directives = [||]
         TypeMap = ValueNone
     }
+
     let fragments = String.Join (" ", Seq.replicate 20_000 "... on Second { __typename }")
     let context = getValidationContext schemaInfo (Parser.parse $"fragment F on First {{ %s{fragments} }}")
+
     let actual = runOnSmallStack quickTimeout (fun () -> validateFragmentSpreadIsPossible context)
+
     actual |> equals Success
 
+/// Searching all fragment definitions for every spread is quadratic in the number of fragments
 [<Fact>]
 let ``Fragment spread rules look the fragments up by name`` () =
-    // Searching all fragment definitions for every spread is quadratic in the number of fragments
     let document = StringBuilder (40_000 * 48)
     document.Append "{" |> ignore
     for i in 0..39_999 do
@@ -191,9 +205,12 @@ let ``Fragment spread rules look the fragments up by name`` () =
     for i in 0..39_999 do
         document.AppendLine $"fragment F%i{i} on Query {{ a }}"
         |> ignore
+
     let context = getContext (document.ToString ())
+
     let struct (spreadTargets, labels) =
         runIsolated (fun () -> struct (validateFragmentSpreadTargetDefined context, validateDeferStreamDirectiveLabels context))
+
     spreadTargets |> equals Success
     labels |> equals Success
 
