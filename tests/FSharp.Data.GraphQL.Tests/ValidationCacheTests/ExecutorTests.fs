@@ -86,7 +86,7 @@ let ``Executor caches validation results in a keyed memory cache of the service 
     let services = ServiceCollection ()
     services.AddKeyedSingleton<IMemoryCache> (
         serviceKey,
-        fun _ _ -> new MemoryCache (MemoryCacheOptions ()) :> IMemoryCache
+        fun _ _ -> new MemoryCache (MemoryCacheOptions (SizeLimit = MemoryValidationResultCache.DefaultSizeLimit)) :> IMemoryCache
     )
     |> ignore
     use provider = services.BuildServiceProvider ()

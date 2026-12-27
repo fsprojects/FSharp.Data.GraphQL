@@ -111,6 +111,29 @@ let ``Validation that outlasts the sliding expiration is shared and its result i
 }
 
 [<Fact>]
+let ``Concurrent requests share one validation whose result cannot be cached`` () : Task = task {
+    let callers = 8
+    let key = keyOf "{ f(x: 1) }"
+    // No room for the document, so its result is never cached
+    use memoryCache = new MemoryCache (MemoryCacheOptions (SizeLimit = key.DocumentSize - 1L, CompactionPercentage = 0.0))
+    let memoryValidationCache = MemoryValidationResultCache (memoryCache)
+    let cache = memoryValidationCache :> IValidationResultCache
+
+    // The validation finishes once every caller waits for it
+    use validation = new PausedValidation ()
+    let waitForJoins = countFlightJoins memoryValidationCache
+    let requests = Array.init callers (fun _ -> startRequest cache validation.Run key)
+    validation.WaitForStart ()
+    waitForJoins callers
+    validation.Release ()
+    let! results = Task.WhenAll requests
+
+    Assert.All (results, fun result -> Assert.True (result.IsSuccess, $"Expected every request to get the shared result, but got %A{result}"))
+    Assert.Equal (1, validation.Runs)
+    Assert.Equal (0, memoryCache.Count)
+}
+
+[<Fact>]
 let ``Flight ends with its validation, whichever request runs it`` () : Task = task {
     let memoryValidationCache = MemoryValidationResultCache ()
     let cache = memoryValidationCache :> IValidationResultCache
