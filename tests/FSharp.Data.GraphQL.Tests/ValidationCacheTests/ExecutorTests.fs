@@ -3,6 +3,8 @@ module FSharp.Data.GraphQL.Tests.ValidationCacheTests.ExecutorTests
 
 open System.Collections
 open System.Collections.Generic
+open Microsoft.Extensions.Caching.Memory
+open Microsoft.Extensions.DependencyInjection
 open Xunit
 
 open FSharp.Data.GraphQL
@@ -77,6 +79,25 @@ let ``Same document is validated separately against each schema sharing the cach
     |> ensureAccepted "the document with an Int argument against the Int schema"
     booleanExecutor.CreateExecutionPlan document
     |> ensureRejected "the document with an Int argument against the Boolean schema"
+
+[<Fact>]
+let ``Executor caches validation results in a keyed memory cache of the service provider`` () =
+    let serviceKey = "GraphQL validation results"
+    let services = ServiceCollection ()
+    services.AddKeyedSingleton<IMemoryCache> (
+        serviceKey,
+        fun _ _ -> new MemoryCache (MemoryCacheOptions ()) :> IMemoryCache
+    )
+    |> ignore
+    use provider = services.BuildServiceProvider ()
+    let memoryCache = provider.GetRequiredKeyedService<IMemoryCache> serviceKey
+    let validationCache = MemoryValidationResultCache (memoryCache) :> IValidationResultCache
+    let executor = Executor (intArgumentSchema, [], ValueSome validationCache)
+
+    executor.CreateExecutionPlan "{ f(x: 1) }"
+    |> ensureAccepted "the document"
+
+    Assert.Equal (1, (memoryCache :?> MemoryCache).Count)
 
 /// A schema whose introspected representation and types are those of the schemas currently set, as a custom schema can change
 /// them

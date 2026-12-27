@@ -1,10 +1,12 @@
 namespace FSharp.Data.GraphQL.Validation
 
 open System
+open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Runtime.CompilerServices
 open System.Security.Cryptography
 open System.Threading
+open Microsoft.Extensions.Caching.Memory
 
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Ast
@@ -240,6 +242,9 @@ module private SchemaNumbering =
 /// A key keeps its document alive for as long as a cache holds the key. It does not keep its schema alive, which an
 /// application may replace while the cache still holds the key.
 /// </para>
+/// <para>
+/// It is a class, because an <see cref="IMemoryCache"/> takes its keys as objects and would box a struct at every use.
+/// </para>
 /// </remarks>
 [<Sealed>]
 type ValidationResultKey =
@@ -354,10 +359,101 @@ type IValidationResultCache =
     /// <param name="key">The document, the schema and the number of reported errors to get the validation result for.</param>
     abstract GetOrAdd : producer : ValidationResultProducer -> key : ValidationResultKey -> ValidationResult<GQLProblemDetails>
 
-/// An in-memory cache for the results of schema/document validations, with a lifetime of 30 seconds.
-type MemoryValidationResultCache () =
-    let expirationPolicy = CacheExpirationPolicy.SlidingExpiration (TimeSpan.FromSeconds 30.0)
-    let internalCache = MemoryCache<ValidationResultKey, ValidationResult<GQLProblemDetails>> (expirationPolicy)
+/// <summary>
+/// A cache of validation results held in an <see cref="IMemoryCache"/>.
+/// </summary>
+/// <remarks>
+/// <para>
+/// An entry expires once it was not used for the sliding expiration, counted from when its validation finished.
+/// Concurrent requests for a key that is not cached share a single validation, whether its result ends up cached or not;
+/// a validation that throws is run again by the next request.
+/// </para>
+/// <para>
+/// An <see cref="IMemoryCache"/> passed in is used as it is configured. It must have no
+/// <see cref="MemoryCacheOptions.SizeLimit"/>: a memory cache with one takes only the entries that declare their size, which
+/// these entries do not.
+/// </para>
+/// </remarks>
+type MemoryValidationResultCache
+    /// <summary>Creates a cache that holds its entries in the given memory cache.</summary>
+    /// <param name="cache">The memory cache to hold the validation results in, which must have no size limit.</param>
+    /// <param name="slidingExpiration">How long an entry stays cached after it was last used.</param>
+    (cache : IMemoryCache, slidingExpiration : TimeSpan) =
+
+    do
+        match cache with
+        | null -> nullArg (nameof cache)
+        | _ -> ()
+        if slidingExpiration <= TimeSpan.Zero then
+            raise (ArgumentOutOfRangeException (nameof slidingExpiration, slidingExpiration, "The sliding expiration must be positive."))
+
+    // The validations running now. A memory cache does not run the factory of a key once for concurrent requests, so the
+    // requests for a key share its validation here, and only a finished result is put into the memory cache: a
+    // validation in flight can neither expire nor be evicted, however long it takes and however full the cache is
+    let flights = ConcurrentDictionary<ValidationResultKey, Lazy<ValidationResult<GQLProblemDetails>>> ()
+
+    // Lets tests know that a request holds the validation it is about to run or to wait for
+    let mutable flightJoined : unit -> unit = ignore
+
+    let tryGet (key : ValidationResultKey) =
+        match cache.TryGetValue key with
+        | true, (:? ValidationResult<GQLProblemDetails> as result) -> ValueSome result
+        | _ -> ValueNone
+
+    let store (key : ValidationResultKey) (result : ValidationResult<GQLProblemDetails>) =
+        // The entry is added when it is disposed
+        use entry = cache.CreateEntry key
+        entry.SlidingExpiration <- Nullable slidingExpiration
+        entry.Value <- result
+
+    let validate (producer : ValidationResultProducer) (key : ValidationResultKey) =
+        let flight =
+            Lazy<ValidationResult<GQLProblemDetails>> (
+                (fun () ->
+                    try
+                        // A flight that finished after this request looked the key up, and before it started its own,
+                        // has stored the result already
+                        match tryGet key with
+                        | ValueSome result -> result
+                        | ValueNone ->
+                            let result = producer ()
+                            store key result
+                            result
+                    finally
+                        // The evaluation ends its flight, whichever request runs it, after the result is stored, so
+                        // that a request finding no flight finds the result instead. The flight of a validation that
+                        // threw ends too: the requests sharing it get its exception, and the next one validates again.
+                        // No flight can have replaced this one, as only this removes it
+                        flights.TryRemove key |> ignore
+                ),
+                LazyThreadSafetyMode.ExecutionAndPublication
+            )
+        let shared = flights.GetOrAdd (key, flight)
+        flightJoined ()
+        shared.Value
+
+    /// The sliding expiration of a cache created without one: 30 seconds.
+    static member DefaultSlidingExpiration = TimeSpan.FromSeconds 30.0
+
+    /// Called by each request once it holds the validation it is about to run or to wait for
+    member internal _.FlightJoined
+        with set (value : unit -> unit) = flightJoined <- value
+
+    /// <summary>
+    /// Creates a cache that owns its memory cache, with the <see cref="MemoryValidationResultCache.DefaultSlidingExpiration"/>.
+    /// </summary>
+    new () = MemoryValidationResultCache (new MemoryCache (MemoryCacheOptions ()), MemoryValidationResultCache.DefaultSlidingExpiration)
+
+    /// <summary>
+    /// Creates a cache that holds its entries in the given memory cache, with the
+    /// <see cref="MemoryValidationResultCache.DefaultSlidingExpiration"/>.
+    /// </summary>
+    /// <param name="cache">The memory cache to hold the validation results in, which must have no size limit.</param>
+    new (cache : IMemoryCache) = MemoryValidationResultCache (cache, MemoryValidationResultCache.DefaultSlidingExpiration)
+
     interface IValidationResultCache with
         /// <inheritdoc />
-        member _.GetOrAdd producer key = internalCache.GetOrAddResult key producer
+        member _.GetOrAdd producer key =
+            match tryGet key with
+            | ValueSome result -> result
+            | ValueNone -> validate producer key
