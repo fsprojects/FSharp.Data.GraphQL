@@ -5,7 +5,6 @@ open System.Collections.Generic
 open System.Collections.ObjectModel
 open System.Linq
 open System.Runtime
-open System.Runtime.InteropServices
 open System.Text.Json.Serialization
 
 type internal FieldPath = obj list
@@ -172,75 +171,53 @@ type GQLProblemDetails = {
         Extensions = Dictionary<string, obj> 1 |> GQLProblemDetails.SetErrorKind kind |> Include
     }
 
-    static member Create (message, extensions : IReadOnlyDictionary<string, obj>) = {
-        Message = message
-        Exception = ValueNone
-        Path = Skip
-        Locations = Skip
-        Extensions = Include extensions
-    }
+    /// <summary>Creates an error that no exception caused.</summary>
+    /// <param name="message">The message of the error.</param>
+    /// <param name="path">The path of the field that the error is about.</param>
+    /// <param name="locations">The places in the query that the error is about.</param>
+    /// <param name="extensions">The additional members of the error.</param>
+    static member Create
+        (
+            message : string,
+            [<Struct>] ?path : FieldPath,
+            [<Struct>] ?locations : GQLProblemLocation list,
+            [<Struct>] ?extensions : IReadOnlyDictionary<string, obj>
+        ) =
+        {
+            Message = message
+            Exception = ValueNone
+            Path = path |> Skippable.ofValueOption
+            Locations = locations |> Skippable.ofValueOption
+            Extensions = extensions |> Skippable.ofValueOption
+        }
 
-    static member Create (message, [<Optional>] extensions) = {
-        Message = message
-        Exception = ValueNone
-        Path = Skip
-        Locations = Skip
-        Extensions = extensions
-    }
-
-    static member Create (message : string, ex : Exception, [<Optional>] path : FieldPath Skippable, [<Optional>] extensions : IReadOnlyDictionary<string, obj> Skippable) = {
-        Message = message
-        Exception = ValueSome ex
-        Path = path
-        Locations = Skip
-        Extensions = extensions
-    }
-
-    static member Create (message : string, ex : Exception, path : FieldPath, [<Optional>] extensions : IReadOnlyDictionary<string, obj> Skippable) = {
-        Message = message
-        Exception = ValueSome ex
-        Path = Include path
-        Locations = Skip
-        Extensions = extensions
-    }
-
-    static member Create (message, path, extensions : IReadOnlyDictionary<string, obj>) = {
-        Message = message
-        Exception = ValueNone
-        Path = Include path
-        Locations = Skip
-        Extensions = Include extensions
-    }
-
-    static member Create (message, path, [<Optional>] extensions) = {
-        Message = message
-        Exception = ValueNone
-        Path = Include path
-        Locations = Skip
-        Extensions = extensions
-    }
-
-    static member Create (message, locations, extensions : IReadOnlyDictionary<string, obj>) = {
-        Message = message
-        Exception = ValueNone
-        Path = Skip
-        Locations = Include locations
-        Extensions = Include extensions
-    }
-
-    static member Create (message, locations, extensions) = {
-        Message = message
-        Exception = ValueNone
-        Path = Skip
-        Locations = Include locations
-        Extensions = extensions
-    }
+    /// <summary>Creates an error that an exception caused.</summary>
+    /// <param name="message">The message of the error, which a client gets instead of that of the exception.</param>
+    /// <param name="ex">The exception that caused the error. It is not serialized.</param>
+    /// <param name="path">The path of the field that the error is about.</param>
+    /// <param name="locations">The places in the query that the error is about.</param>
+    /// <param name="extensions">The additional members of the error.</param>
+    static member Create
+        (
+            message : string,
+            ex : Exception,
+            [<Struct>] ?path : FieldPath,
+            [<Struct>] ?locations : GQLProblemLocation list,
+            [<Struct>] ?extensions : IReadOnlyDictionary<string, obj>
+        ) =
+        {
+            Message = message
+            Exception = ValueSome ex
+            Path = path |> Skippable.ofValueOption
+            Locations = locations |> Skippable.ofValueOption
+            Extensions = extensions |> Skippable.ofValueOption
+        }
 
     static member OfError (error : IGQLError) =
         let extensions =
             match error with
-            | :? IGQLErrorExtensions as ext -> ext.Extensions |> Skippable.ofValueOption
-            | _ -> Skip
+            | :? IGQLErrorExtensions as ext -> ext.Extensions
+            | _ -> ValueNone
 
         let message =
             match error with
@@ -249,15 +226,15 @@ type GQLProblemDetails = {
 
         match IGQLError.tryGetException error with
         | ValueSome ex ->
-            GQLProblemDetails.Create(error.Message, ex, extensions = extensions)
+            GQLProblemDetails.Create (error.Message, ex, ?extensions = extensions)
         | ValueNone ->
-            GQLProblemDetails.Create (message, extensions)
+            GQLProblemDetails.Create (message, ?extensions = extensions)
 
     static member OfFieldError (path : FieldPath) (error : IGQLError) =
         let extensions =
             match error with
-            | :? IGQLErrorExtensions as ext -> ext.Extensions |> Skippable.ofValueOption
-            | _ -> Skip
+            | :? IGQLErrorExtensions as ext -> ext.Extensions
+            | _ -> ValueNone
 
         let message =
             match error with
@@ -266,9 +243,9 @@ type GQLProblemDetails = {
 
         match IGQLError.tryGetException error with
         | ValueSome ex ->
-            GQLProblemDetails.Create(error.Message, ex, path, extensions)
+            GQLProblemDetails.Create (error.Message, ex, path, ?extensions = extensions)
         | ValueNone ->
-            GQLProblemDetails.Create (message, path, extensions)
+            GQLProblemDetails.Create (message, path, ?extensions = extensions)
 
     static member internal OfFieldExecutionError (path : FieldPath) (error : IGQLError) =
         let extensions =
@@ -277,7 +254,6 @@ type GQLProblemDetails = {
             | _ -> ValueNone
             |> ValueOption.defaultWith (fun () -> Dictionary<string, obj> 1)
             |> GQLProblemDetails.SetErrorKind Execution
-            |> Include
 
         let message =
             match error with
@@ -286,9 +262,9 @@ type GQLProblemDetails = {
 
         match IGQLError.tryGetException error with
         | ValueSome ex ->
-            GQLProblemDetails.Create(error.Message, ex, path, extensions)
+            GQLProblemDetails.Create (error.Message, ex, path, extensions = extensions)
         | ValueNone ->
-            GQLProblemDetails.Create (message, path, extensions)
+            GQLProblemDetails.Create (message, path, extensions = extensions)
 
     override this.GetHashCode () =
         let extensionsHashCode =
