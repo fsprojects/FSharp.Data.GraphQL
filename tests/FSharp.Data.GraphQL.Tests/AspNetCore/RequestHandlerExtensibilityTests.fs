@@ -3,6 +3,7 @@ module FSharp.Data.GraphQL.Tests.AspNetCore.RequestHandlerExtensibilityTests
 open System
 open System.Collections.Generic
 open System.IO
+open System.Net.Mime
 open System.Text
 open System.Text.Json
 open System.Text.Json.Serialization
@@ -16,6 +17,7 @@ open Xunit
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Server.AspNetCore
 open FSharp.Data.GraphQL.Shared
+open FSharp.Data.GraphQL.Tests.ParserTests.SyntaxErrorTests
 
 /// A handler that records every call to the overridable execution steps, then defers to the base
 /// implementation. Asserting on the recorded calls proves `HandleAsync` reaches these members through
@@ -241,6 +243,36 @@ let ``POST introspection query is executed with its variables`` (typeName : stri
     let data = response.Data |> Skippable.toValueOption |> ValueOption.flatten |> wantValueSome
     let introspectedType = Assert.IsAssignableFrom<IDictionary<string, obj>> data["__type"]
     Assert.Equal (typeName, Assert.IsType<string> introspectedType["name"])
+}
+
+[<Theory>]
+[<ClassData(typeof<SyntaxErrorCases>)>]
+let ``POST request with a syntax error is answered with status 400 and a request error`` (query : string, line : int, column : int) : Task = task {
+    let handler, recorder, scope = createHandler<RecordingHandler> HttpMethods.Post (ValueSome (requestBody query))
+    use _ = scope
+
+    let! outcome = handler.HandleAsync ()
+
+    Assert.Empty recorder.IntrospectionCalls
+    Assert.Empty recorder.OperationCalls
+
+    // The result is written as the server does it, to check what the client gets
+    let services = (scope :?> IServiceScope).ServiceProvider
+    use body = new MemoryStream ()
+    let ctx = DefaultHttpContext (RequestServices = services)
+    ctx.Response.Body <- body
+    match outcome with
+    | Ok result -> fail $"Expected HandleAsync to reject the request, but it succeeded: %A{result}"
+    | Error result -> do! result.ExecuteAsync ctx
+
+    Assert.Equal (StatusCodes.Status400BadRequest, ctx.Response.StatusCode)
+    Assert.StartsWith (MediaTypeNames.Application.Json, ctx.Response.ContentType, StringComparison.Ordinal)
+    use response = JsonDocument.Parse (body.ToArray ())
+    let hasData, _ = response.RootElement.TryGetProperty "data"
+    Assert.False (hasData, "A request error must have no data")
+    Assert.Equal (DocumentIds.NoDocument, response.RootElement.GetProperty("documentId").GetInt32 ())
+    Assert.Single (response.RootElement.GetProperty("errors").EnumerateArray ())
+    |> assertSyntaxErrorJson query line column
 }
 
 [<Fact>]

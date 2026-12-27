@@ -19,6 +19,7 @@ open FSharp.Data.GraphQL.Parser
 open FSharp.Data.GraphQL.Execution
 open FSharp.Data.GraphQL.Validation
 open FSharp.Data.GraphQL.Validation.ValidationResult
+open FSharp.Data.GraphQL.Tests.ParserTests.SyntaxErrorTests
 open ErrorHelpers
 
 type TestSubject = {
@@ -376,6 +377,34 @@ let ``Execution handles basic tasks: rejects a request for an operation that the
     let result = sync <| Executor(schema).AsyncExecute(parse query, getMockInputContext, { A = "b" }, operationName = operationName)
     ensureRequestError result <| fun errors ->
         errors |> List.map _.Message |> equals [ expectedMessage ]
+
+[<Theory>]
+[<ClassData(typeof<SyntaxErrorCases>)>]
+let ``Execution handles basic tasks: rejects a query string with a syntax error`` (query : string, line : int, column : int) =
+    let schema =
+        Schema(Define.Object<InlineTest>(
+                "Type", [
+                    Define.Field("a", StringType, fun _ x -> x.A)
+                ]))
+    let result = sync <| Executor(schema).AsyncExecute(query, getMockInputContext, { A = "b" })
+    // There is no document to identify
+    result.DocumentId |> equals 0
+    ensureRequestError result <| fun errors ->
+        errors |> equals [ syntaxErrorOf query line column ]
+
+[<Theory>]
+[<ClassData(typeof<SyntaxErrorCases>)>]
+let ``Execution handles basic tasks: makes no plan of a query string with a syntax error`` (query : string, line : int, column : int) =
+    let schema =
+        Schema(Define.Object<InlineTest>(
+                "Type", [
+                    Define.Field("a", StringType, fun _ x -> x.A)
+                ]))
+    match Executor(schema).CreateExecutionPlan(query) with
+    | Ok plan -> fail $"Expected a syntax error, but got a plan: %A{plan}"
+    | Error (documentId, errors) ->
+        documentId |> equals 0
+        errors |> equals [ syntaxErrorOf query line column ]
 
 [<Fact>]
 let ``Execution handles basic tasks: list of scalars`` () =

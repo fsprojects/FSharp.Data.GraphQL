@@ -15,6 +15,7 @@ open Xunit
 
 open FSharp.Data.GraphQL.Server.AspNetCore
 open FSharp.Data.GraphQL.Shared.WebSockets
+open FSharp.Data.GraphQL.Tests.ParserTests.SyntaxErrorTests
 
 // Drives GraphQLWebSocketConnection over a fake socket: the protocol handshake, close codes, queries, request
 // errors, subscriptions, client-side completion and incremental delivery, without a hosted server.
@@ -274,6 +275,28 @@ let ``A request error is sent as an error message`` () : Task = task {
     payload.ValueKind |> equals JsonValueKind.Array
     Assert.Contains ("nope", payload[0].GetProperty("message").GetString ())
     do! closeFromClient session
+}
+
+[<Theory>]
+[<ClassData(typeof<SyntaxErrorCases>)>]
+let ``A syntax error is sent as an error message with its place`` (query : string, line : int, column : int) : Task = task {
+    let session = start ()
+    use _ = session.Scope
+    do! initialize session
+
+    query |> subscribe session "1"
+    let! messages = receiveUntilTerminal session "1"
+
+    let error = List.exactlyOne messages
+    typeOf error |> equals "error"
+    Assert.Single ((payloadOf error).EnumerateArray ())
+    |> assertSyntaxErrorJson query line column
+
+    do! closeFromClient session
+
+    // The error is the last message of the operation: the protocol allows no complete after it
+    let hasMore, message = session.Socket.Sent.TryRead ()
+    Assert.False (hasMore, $"Expected no message after the error, but got: %s{message}")
 }
 
 [<Fact>]

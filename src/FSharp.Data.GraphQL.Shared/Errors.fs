@@ -57,6 +57,8 @@ module CustomErrorFields =
     let FieldType = "fieldType"
 
 type ErrorKind =
+    /// GraphQL document parsing, including the limits of the parser
+    | Syntax
     /// GraphQL request validation and planning
     | Validation
     /// Input variables or inline values coercion
@@ -162,11 +164,11 @@ type GQLProblemDetails = {
         | :? IReadOnlyDictionary<string, obj> as extensions -> extensions
         | _ -> ReadOnlyDictionary<string, obj> mutableExtensions
 
-    static member internal CreateWithKind (message, kind : ErrorKind, ?path) = {
+    static member internal CreateWithKind (message, kind : ErrorKind, ?path, ?locations) = {
         Message = message
         Exception = ValueNone
         Path = path |> Skippable.ofOption
-        Locations = Skip
+        Locations = locations |> Skippable.ofOption
         Extensions = Dictionary<string, obj> 1 |> GQLProblemDetails.SetErrorKind kind |> Include
     }
 

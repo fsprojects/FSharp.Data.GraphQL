@@ -10,6 +10,13 @@ open FSharp.Data.GraphQL.Types
 /// Represents a GraphQL response object keyed by field name.
 type Output = IDictionary<string, obj>
 
+[<RequireQualifiedAccess>]
+module internal DocumentIds =
+
+    /// The document id of a request whose document could not be parsed, so there is no document to identify
+    [<Literal>]
+    let NoDocument = 0
+
 /// Represents the serialized shape of a GraphQL response document.
 type GQLResponse = {
     /// Gets the identifier of the executed document inside the request batch.

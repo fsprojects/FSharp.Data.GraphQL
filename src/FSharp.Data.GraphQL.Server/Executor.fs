@@ -238,6 +238,11 @@ type Executor<'Root>
         }
         |> Result.mapError (fun errs -> struct (documentId, errs))
 
+    let parseAndCreateExecutionPlan (query : string, operationName : string voption, meta : Metadata) =
+        match tryParseOrRequestError query with
+        | Ok ast -> createExecutionPlan (ast, operationName, meta)
+        | Error error -> Error (struct (DocumentIds.NoDocument, [ error ]))
+
     /// <summary>
     /// Creates an executor that reports <see cref="DocumentLimitsDefaults.MaxValidationErrors"/> validation errors of a
     /// document.
@@ -295,6 +300,10 @@ type Executor<'Root>
     /// 'data' (GraphQL response matching the structure provided in GraphQL query string), and
     /// 'errors' (optional, contains a list of errors that occurred while executing a GraphQL operation).
     /// </summary>
+    /// <remarks>
+    /// A query string that is not valid GraphQL or is nested too deeply gives a request error with the place of the mistake,
+    /// and 0 for 'documentId', as there is no document to identify.
+    /// </remarks>
     /// <param name="queryOrMutation">GraphQL query string.</param>
     /// <param name="getInputContext">Gets input context for the operation.</param>
     /// <param name="data">Optional object provided as a root to all top level field resolvers</param>
@@ -303,8 +312,7 @@ type Executor<'Root>
     /// <param name="meta">A plain dictionary of metadata that can be used through execution customizations.</param>
     member _.AsyncExecute(queryOrMutation: string, getInputContext : InputExecutionContextProvider, [<Struct>] ?data: 'Root, [<Struct>] ?variables: ImmutableDictionary<string, JsonElement>, [<Struct>] ?operationName: string, [<Struct>] ?meta : Metadata): Async<GQLExecutionResult> =
         let meta = defaultValueArg meta Metadata.Empty
-        let ast = parse queryOrMutation
-        match createExecutionPlan (ast, operationName, meta) with
+        match parseAndCreateExecutionPlan (queryOrMutation, operationName, meta) with
         | Ok executionPlan -> execute (executionPlan, data, variables, getInputContext)
         | Error (documentId, errors) -> async.Return <| GQLExecutionResult.Invalid(documentId, errors, meta)
 
@@ -319,14 +327,19 @@ type Executor<'Root>
         let meta = defaultValueArg meta Metadata.Empty
         createExecutionPlan (ast, operationName, meta)
 
+    /// <summary>
     /// Creates an execution plan for provided GraphQL query string without
     /// executing it. This is useful in cases when you have the same query executed
     /// multiple times with different parameters. In that case, query can be used
     /// to construct execution plan, which then is cached (using DocumentId as a key) and reused when needed.
+    /// </summary>
+    /// <remarks>
+    /// A query string that is not valid GraphQL or is nested too deeply gives an error with the place of the mistake, and 0
+    /// for the document id, as there is no document to identify.
+    /// </remarks>
     /// <param name="queryOrMutation">The GraphQL query string.</param>
     /// <param name="operationName">The name of the operation that should be executed on the parsed document.</param>
     /// <param name="meta">A plain dictionary of metadata that can be used through execution plan customizations.</param>
     member _.CreateExecutionPlan(queryOrMutation: string, [<Struct>] ?operationName: string, [<Struct>] ?meta : Metadata) =
         let meta = defaultValueArg meta Metadata.Empty
-        let ast = parse queryOrMutation
-        createExecutionPlan (ast, operationName, meta)
+        parseAndCreateExecutionPlan (queryOrMutation, operationName, meta)
