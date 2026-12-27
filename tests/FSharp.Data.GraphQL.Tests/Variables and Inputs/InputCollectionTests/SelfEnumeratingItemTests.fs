@@ -5,6 +5,7 @@ open System.Diagnostics
 open System.IO
 open System.Threading
 open System.Threading.Tasks
+open Microsoft.AspNetCore.Http
 open Xunit
 
 /// Starting `dotnet fsi` takes seconds, and a script that hangs must not hold up the run
@@ -20,10 +21,13 @@ let private scriptTimeout = TimeSpan.FromMinutes 3.0
 let private runScriptAsync (scriptName : string) : Task<struct {| ExitCode : int; Output : string; Errors : string |}> = task {
     let scriptPath =
         Path.Combine (AppContext.BaseDirectory, "Variables and Inputs", "InputCollectionTests", scriptName)
+    // The build does not copy to the output of the tests an assembly whose version in the shared framework of ASP.NET Core
+    // is not older, such as those of the validation cache, and the script does not run with that framework
+    let aspNetCoreDirectory = nonNull (Path.GetDirectoryName (typeof<HttpContext>.Assembly.Location))
     let startInfo =
         ProcessStartInfo (
             "dotnet",
-            [| "fsi"; "--noninteractive"; $"--lib:%s{AppContext.BaseDirectory}"; scriptPath |],
+            [| "fsi"; "--noninteractive"; $"--lib:%s{AppContext.BaseDirectory}"; $"--lib:%s{aspNetCoreDirectory}"; scriptPath |],
             UseShellExecute = false,
             RedirectStandardOutput = true,
             RedirectStandardError = true,

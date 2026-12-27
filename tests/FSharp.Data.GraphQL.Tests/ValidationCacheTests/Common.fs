@@ -2,6 +2,8 @@
 [<AutoOpen>]
 module internal FSharp.Data.GraphQL.Tests.ValidationCacheTests.Common
 
+open System
+
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Parser
 open FSharp.Data.GraphQL.Types
@@ -18,3 +20,5 @@ let introspected (schema : ISchema) = schema.Introspected
 
 let keyOf (query : string) = ValidationResultKey (introspected intArgumentSchema, parse query)
 
+/// How long a test waits for another thread before it fails
+let timeout = TimeSpan.FromSeconds 10.0
