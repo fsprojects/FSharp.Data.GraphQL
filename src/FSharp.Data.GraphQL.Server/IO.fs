@@ -10,18 +10,9 @@ open FSharp.Data.GraphQL.Types
 /// Represents a GraphQL response object keyed by field name.
 type Output = IDictionary<string, obj>
 
-[<RequireQualifiedAccess>]
-module internal DocumentIds =
-
-    /// The document id of a request whose document could not be parsed, so there is no document to identify
-    [<Literal>]
-    let NoDocument = 0
-
-/// Represents the serialized shape of a GraphQL response document.
+/// Represents the serialized shape of a GraphQL response document. The GraphQL specification allows no members in it
+/// other than data, errors and extensions.
 type GQLResponse = {
-    /// Gets the hash code of the executed document, which different documents can share, so it does not identify one.
-    /// It is 0 when the document could not be parsed.
-    DocumentId : int
     /// Gets the response data.
     Data : Skippable<Output voption>
     /// Gets the response errors.
@@ -31,33 +22,27 @@ type GQLResponse = {
     /// <summary>
     /// Creates a response for a successfully executed operation.
     /// </summary>
-    /// <param name="documentId">The hash code of the executed document.</param>
     /// <param name="data">The response data.</param>
     /// <param name="errors">The response errors.</param>
-    static member Direct (documentId, data : Output | null, errors) = {
-        DocumentId = documentId
+    static member Direct (data : Output | null, errors) = {
         Data = Include (data |> ValueOption.ofObj)
         Errors = Skippable.ofList errors
     }
 
-    /// <summary>
-    /// Creates a response placeholder for a streaming GraphQL operation.
-    /// </summary>
-    /// <param name="documentId">The hash code of the executed document.</param>
-    static member Stream (documentId) = { DocumentId = documentId; Data = Include ValueNone; Errors = Skip }
+    /// Gets the response placeholder for a streaming GraphQL operation.
+    static member Stream = { Data = Include ValueNone; Errors = Skip }
 
     /// <summary>
     /// Creates a response for a request rejected before execution.
     /// </summary>
-    /// <param name="documentId">The hash code of the rejected document.</param>
     /// <param name="errors">The request errors.</param>
-    static member RequestError (documentId, errors) = { DocumentId = documentId; Data = Skip; Errors = Include errors }
+    static member RequestError (errors) = { Data = Skip; Errors = Include errors }
 
 /// Represents the executor output together with request metadata.
 type GQLExecutionResult = {
     /// Gets the hash code of the executed document, which different documents can share, so it does not identify one.
-    /// It is 0 when the document could not be parsed.
-    DocumentId : int
+    /// It is skipped when there is no document, such as when the query string could not be parsed.
+    DocumentId : Skippable<int>
     /// Gets the execution content.
     Content : GQLResponseContent
     /// Gets the execution metadata.
@@ -102,7 +87,7 @@ type GQLExecutionResult = {
     /// <summary>
     /// Creates an execution result for a request rejected before execution.
     /// </summary>
-    /// <param name="documentId">The hash code of the rejected document.</param>
+    /// <param name="documentId">The hash code of the rejected document, if there is one.</param>
     /// <param name="errors">The request errors.</param>
     /// <param name="meta">The execution metadata.</param>
     static member RequestError (documentId, errors, meta) = { DocumentId = documentId; Content = RequestError errors; Metadata = meta }
@@ -117,7 +102,7 @@ type GQLExecutionResult = {
     /// <summary>
     /// Creates a request-error execution result from problem details.
     /// </summary>
-    /// <param name="documentId">The hash code of the rejected document.</param>
+    /// <param name="documentId">The hash code of the rejected document, if there is one.</param>
     /// <param name="errors">The request errors.</param>
     /// <param name="meta">The execution metadata.</param>
     static member Error (documentId, errors, meta) = GQLExecutionResult.RequestError (documentId, errors, meta)
@@ -125,7 +110,7 @@ type GQLExecutionResult = {
     /// <summary>
     /// Creates a request-error execution result from a single problem detail.
     /// </summary>
-    /// <param name="documentId">The hash code of the rejected document.</param>
+    /// <param name="documentId">The hash code of the rejected document, if there is one.</param>
     /// <param name="error">The request error.</param>
     /// <param name="meta">The execution metadata.</param>
     static member Error (documentId, error, meta) = GQLExecutionResult.RequestError (documentId, [ error ], meta)
@@ -133,7 +118,7 @@ type GQLExecutionResult = {
     /// <summary>
     /// Creates a request-error execution result from a single GraphQL error.
     /// </summary>
-    /// <param name="documentId">The hash code of the rejected document.</param>
+    /// <param name="documentId">The hash code of the rejected document, if there is one.</param>
     /// <param name="error">The GraphQL error.</param>
     /// <param name="meta">The execution metadata.</param>
     static member Error (documentId, error, meta) =
@@ -142,7 +127,7 @@ type GQLExecutionResult = {
     /// <summary>
     /// Creates a request-error execution result from GraphQL errors.
     /// </summary>
-    /// <param name="documentId">The hash code of the rejected document.</param>
+    /// <param name="documentId">The hash code of the rejected document, if there is one.</param>
     /// <param name="errors">The GraphQL errors.</param>
     /// <param name="meta">The execution metadata.</param>
     static member Error (documentId, errors, meta) =
@@ -151,7 +136,7 @@ type GQLExecutionResult = {
     /// <summary>
     /// Creates a request-error execution result from an error message.
     /// </summary>
-    /// <param name="documentId">The hash code of the rejected document.</param>
+    /// <param name="documentId">The hash code of the rejected document, if there is one.</param>
     /// <param name="msg">The error message.</param>
     /// <param name="meta">The execution metadata.</param>
     static member Error (documentId, msg, meta) =
@@ -160,16 +145,16 @@ type GQLExecutionResult = {
     /// <summary>
     /// Creates a request-error execution result from an exception.
     /// </summary>
-    /// <param name="documentId">The hash code of the rejected document.</param>
+    /// <param name="documentId">The hash code of the rejected document, if there is one.</param>
     /// <param name="ex">The exception that caused the failure.</param>
     /// <param name="meta">The execution metadata.</param>
-    static member ErrorFromException (documentId : int, ex : Exception, meta : Metadata) =
+    static member ErrorFromException (documentId : Skippable<int>, ex : Exception, meta : Metadata) =
         GQLExecutionResult.RequestError (documentId, [ GQLProblemDetails.Create (ex.Message, ex) ], meta)
 
     /// <summary>
     /// Creates an invalid-request execution result.
     /// </summary>
-    /// <param name="documentId">The hash code of the rejected document.</param>
+    /// <param name="documentId">The hash code of the rejected document, if there is one.</param>
     /// <param name="errors">The validation or request errors.</param>
     /// <param name="meta">The execution metadata.</param>
     static member Invalid (documentId, errors, meta) = GQLExecutionResult.RequestError (documentId, errors, meta)
@@ -177,7 +162,7 @@ type GQLExecutionResult = {
     /// <summary>
     /// Creates an asynchronous request-error execution result from an error message.
     /// </summary>
-    /// <param name="documentId">The hash code of the rejected document.</param>
+    /// <param name="documentId">The hash code of the rejected document, if there is one.</param>
     /// <param name="msg">The error message.</param>
     /// <param name="meta">The execution metadata.</param>
     static member ErrorAsync (documentId, msg : string, meta) = AsyncVal.wrap (GQLExecutionResult.Error (documentId, msg, meta))
@@ -185,7 +170,7 @@ type GQLExecutionResult = {
     /// <summary>
     /// Creates an asynchronous request-error execution result from a single GraphQL error.
     /// </summary>
-    /// <param name="documentId">The hash code of the rejected document.</param>
+    /// <param name="documentId">The hash code of the rejected document, if there is one.</param>
     /// <param name="error">The GraphQL error.</param>
     /// <param name="meta">The execution metadata.</param>
     static member ErrorAsync (documentId, error : IGQLError, meta) = AsyncVal.wrap (GQLExecutionResult.Error (documentId, error, meta))

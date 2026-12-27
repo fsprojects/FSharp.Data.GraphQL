@@ -1,7 +1,6 @@
 module FSharp.Data.GraphQL.Tests.Literals
 
 let [<Literal>] IntrospectionSchemaJson = """{
-    "documentId": 869718943,
     "data": {
       "__schema": {
         "queryType": {

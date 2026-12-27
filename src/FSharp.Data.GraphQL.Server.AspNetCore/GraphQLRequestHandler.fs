@@ -239,16 +239,19 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
             let jsonSerializerOptions = options.Get(GraphQLOptions.IndentedOptionsName).SerializerOptions
             JsonSerializer.Serialize (value, jsonSerializerOptions)
 
+        // The logs get the number itself, or null when there is no document, and not the text of the union case
+        let loggedId = documentId |> Skippable.toValueOption |> ValueOption.toNullable
+
         match content with
         | Direct (data, errs) ->
-            logger.LogDebug ("Produced direct GraphQL response with documentId = '{documentId}' and metadata:\n{metadata}", documentId, metadata)
+            logger.LogDebug ("Produced direct GraphQL response with documentId = '{documentId}' and metadata:\n{metadata}", loggedId, metadata)
 
             if logger.IsEnabled LogLevel.Trace then
                 logger.LogTrace ("GraphQL response data:\n{data}", serializeIndented (data |> ValueOption.toObj))
 
-            GQLResponse.Direct (documentId, data |> ValueOption.toObj, errs)
+            GQLResponse.Direct (data |> ValueOption.toObj, errs)
         | Deferred (data, errs, deferred) ->
-            logger.LogDebug ("Produced deferred GraphQL response with documentId = '{documentId}' and metadata:\n{metadata}", documentId, metadata)
+            logger.LogDebug ("Produced deferred GraphQL response with documentId = '{documentId}' and metadata:\n{metadata}", loggedId, metadata)
 
             if logger.IsEnabled LogLevel.Debug then
                 deferred
@@ -286,10 +289,10 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
                     | DeferredFragmentCompleted (path, fragmentId) ->
                         logger.LogDebug ("Completed GraphQL deferred fragment #{fragmentId} at path: {path}", fragmentId, formatPath path))
 
-            GQLResponse.Direct (documentId, data, errs)
+            GQLResponse.Direct (data, errs)
 
         | Stream stream ->
-            logger.LogDebug ("Produced stream GraphQL response with documentId = '{documentId}' and metadata:\n{metadata}", documentId, metadata)
+            logger.LogDebug ("Produced stream GraphQL response with documentId = '{documentId}' and metadata:\n{metadata}", loggedId, metadata)
 
             if logger.IsEnabled LogLevel.Debug then
                 stream
@@ -314,16 +317,16 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
                                 serializeIndented data
                             ))
 
-            GQLResponse.Stream documentId
+            GQLResponse.Stream
 
         | RequestError errs ->
             logger.LogWarning (
                 "Produced request error GraphQL response with documentId = '{documentId}' and metadata:\n{metadata}",
-                documentId,
+                loggedId,
                 metadata
             )
 
-            GQLResponse.RequestError (documentId, errs)
+            GQLResponse.RequestError errs
 
     /// Checks if the request contains a body. Reading the first byte is where the server first rejects a body
     /// over its size limit, so that rejection is answered here with the status code the server gives.
@@ -556,8 +559,7 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
                     CsrfPrevention.blockedRequestMessage headerNames,
                     extensions = CsrfPrevention.blockedRequestExtensions
                 )
-            // No document has been read, so there is no document id to report
-            Error (TypedResults.BadRequest (GQLResponse.RequestError (0, [ error ])) :> IResult)
+            Error (TypedResults.BadRequest (GQLResponse.RequestError [ error ]) :> IResult)
         | _ -> Ok ()
 
     /// Handle the request and return the result: the GraphQL response, or a problem details result

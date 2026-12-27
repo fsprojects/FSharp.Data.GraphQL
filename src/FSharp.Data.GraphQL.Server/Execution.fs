@@ -7,6 +7,7 @@ open System.Collections.Generic
 open System.Collections.Immutable
 open System.Diagnostics
 open System.Text.Json
+open System.Text.Json.Serialization
 open System.Threading
 open FSharp.Control.Reactive
 open FsToolkit.ErrorHandling
@@ -1032,7 +1033,7 @@ let private executeQueryOrMutation
         | _ -> deferred
 
     asyncVal {
-        let documentId = ctx.ExecutionPlan.DocumentId
+        let documentId = Include ctx.ExecutionPlan.DocumentId
         let rootFields, deferredFragments =
             resultSet
             |> Array.partition (fun (_, info) ->
@@ -1320,6 +1321,7 @@ let internal coerceVariables
 /// </param>
 /// <param name="ctx">The execution context that the middlewares passed on.</param>
 let internal executeOperation (appliedFields : ExecutionInfo list) (ctx : ExecutionContext) : AsyncVal<GQLExecutionResult> =
+    let documentId = Include ctx.ExecutionPlan.DocumentId
     // A middleware may have put fields with conditions of their own into the plan
     let selected =
         if obj.ReferenceEquals (ctx.ExecutionPlan.Fields, appliedFields) then
@@ -1327,7 +1329,7 @@ let internal executeOperation (appliedFields : ExecutionInfo list) (ctx : Execut
         else
             Planning.applyVariables DocumentLimitsDefaults.MaxPlannedFields ctx.Variables ctx.ExecutionPlan.Fields
     match selected with
-    | Error errs -> asyncVal { return GQLExecutionResult.Error (ctx.ExecutionPlan.DocumentId, errs, ctx.Metadata) }
+    | Error errs -> asyncVal { return GQLExecutionResult.Error (documentId, errs, ctx.Metadata) }
     | Ok fields ->
 
     let resultSet =
@@ -1344,7 +1346,7 @@ let internal executeOperation (appliedFields : ExecutionInfo list) (ctx : Execut
         match ctx.Schema.Subscription with
         | ValueSome s ->
             match executeSubscription resultSet ctx.GetInputContext ctx s ctx.RootValue with
-            | Ok data -> AsyncVal.wrap (GQLExecutionResult.Stream (ctx.ExecutionPlan.DocumentId, data, ctx.Metadata))
-            | Error errs -> asyncVal { return GQLExecutionResult.Error (ctx.ExecutionPlan.DocumentId, errs, ctx.Metadata) }
+            | Ok data -> AsyncVal.wrap (GQLExecutionResult.Stream (documentId, data, ctx.Metadata))
+            | Error errs -> asyncVal { return GQLExecutionResult.Error (documentId, errs, ctx.Metadata) }
 
         | ValueNone -> raise (InvalidOperationException ("Attempted to make a subscription but no subscription schema was present!"))

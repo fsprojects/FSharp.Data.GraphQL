@@ -70,7 +70,7 @@ let data = result.Data
 // to the Error property.
 let errors = result.Errors
 
-// Custom fields are returned here (for example, documentId on our sample Giraffe Server.)
+// The members of the response other than data and errors are returned here (for example, extensions.)
 let customData = result.CustomData
 
 // Query result objects have pretty-printing and structural equality.
