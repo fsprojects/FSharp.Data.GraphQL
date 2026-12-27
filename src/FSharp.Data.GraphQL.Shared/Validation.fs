@@ -2234,8 +2234,8 @@ module Ast =
     /// What makes the use of a variable an error in the operation that defines it
     type private VariableErrors =
         /// The default value of the variable can not be coerced to the type of the variable, so each use is an error for
-        /// everything that is wrong with it
-        | InvalidDefaultValue of ValueDiagnostics
+        /// everything that is wrong with it, which is found for the first use
+        | InvalidDefaultValue of Lazy<ValueDiagnostics>
         /// The type of the variable is not an input type that the schema defines, so each use is an error
         | UnknownType
 
@@ -2361,7 +2361,7 @@ module Ast =
 
         let inputFields = Dictionary<string, struct (Dictionary<string, IntrospectionInputVal> * string[])> (StringComparer.Ordinal)
 
-        // The input fields of a type by name, and the names of those that must be given in the order of the names, found
+        // The input fields of a type by name, and the names of those that must be given in the order of the schema, found
         // once for every type: finding them for every object value would take time proportional to the fields of the type
         // for each value
         let getInputFields (inputType : IntrospectionType) =
@@ -2374,12 +2374,11 @@ module Ast =
                     // The last field of a name wins, which is how the fields of a type were found when each value built a map
                     byName[field.Name] <- field
                 let required = [|
-                    for KeyValue (name, field) in byName do
+                    for field in fields do
                         // A field that is not null may still be left out if it has a default value
                         if field.Type.Kind = TypeKind.NON_NULL && field.DefaultValue.IsNone then
-                            name
+                            field.Name
                 |]
-                Array.Sort (required, StringComparer.Ordinal)
                 let found = struct (byName, required)
                 inputFields.Add (inputType.Name, found)
                 found
@@ -2579,7 +2578,7 @@ module Ast =
                         match schemaInfo.TryGetTypeByRef typeRef with
                         | ValueSome inputType ->
                             let struct (fieldsByName, requiredFields) = getInputFields inputType
-                            // The fields that are missing come before the fields given, each in the order of the names
+                            // The fields that are missing, in the order of the schema, come before the fields given
                             let mutable index = 0
                             while not builder.IsFull && index < requiredFields.Length do
                                 let field = requiredFields[index]
@@ -2595,8 +2594,8 @@ module Ast =
                         | ValueNone -> notCoercible ()
                     | _ -> notCoercible ()
 
-        let findDiagnostics (inDefaultValue : bool) (typeRef : IntrospectionTypeRef) (value : InputValue) =
-            let builder = DiagnosticsBuilder (ErrorLimit.current ())
+        let findDiagnostics (limit : int) (inDefaultValue : bool) (typeRef : IntrospectionTypeRef) (value : InputValue) =
+            let builder = DiagnosticsBuilder limit
             startWalk ()
             walk inDefaultValue typeRef null value builder
             builder.Diagnostics
@@ -2627,7 +2626,7 @@ module Ast =
             match literalDiagnostics.TryGetValue key with
             | true, found -> found
             | false, _ ->
-                let found = findDiagnostics false typeRef value
+                let found = findDiagnostics (ErrorLimit.current ()) false typeRef value
                 literalDiagnostics.Add (key, found)
                 found
 
@@ -2641,9 +2640,12 @@ module Ast =
                 | Some variableType ->
                     // A default value must be a constant: the variables in it are reported by
                     // validateVariableDefaultsAreConstant and never followed, so only the rest of the value is checked
-                    let diagnostics = findDiagnostics true variableType defaultValue
-                    if diagnostics.Reasons.Count > 0 then
-                        ValueSome (InvalidDefaultValue diagnostics)
+                    // The first error tells a wrong default value from a right one. The others are found when a value first uses
+                    // the variable: an operation can define many variables with wrong default values and use none of them
+                    let firstError = findDiagnostics 0 true variableType defaultValue
+                    if firstError.Reasons.Count > 0 then
+                        let limit = ErrorLimit.current ()
+                        ValueSome (InvalidDefaultValue (lazy (findDiagnostics limit true variableType defaultValue)))
                     else
                         ValueNone
                 | None -> ValueSome UnknownType
@@ -2769,7 +2771,7 @@ module Ast =
                             match diagnostic.Name with
                             | null -> argumentName
                             | useName -> useName
-                        for reason in defaults.Events do
+                        for reason in defaults.Value.Events do
                             yield report (describe useName reason)
                     | ValueSome UnknownType
                     | ValueNone -> yield report (describe argumentName diagnostic)

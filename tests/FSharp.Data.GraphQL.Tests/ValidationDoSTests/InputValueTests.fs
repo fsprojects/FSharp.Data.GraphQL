@@ -773,3 +773,45 @@ let ``Input value rule finds one error more only after a field that uses up the 
 let ``Input value rule takes the default value of the first definition of a variable`` () =
     validateInputValues (getContext "query Q($v: Int, $v: Int = \"s\") { values(v: $v) }")
     |> equals Success
+
+/// A document built in code can hold one default value in many variables, so all its errors for each of them take far more
+/// memory than the document. The first error tells that a default value is wrong, and only the variable that is used needs
+/// the others
+[<Fact>]
+let ``Input value rule finds all the errors of a default value only for a variable that is used`` () =
+    let limit = DocumentLimitsDefaults.MaxValidationErrors
+    let items = String.Join (", ", Seq.replicate (limit + 1) "\"x\"")
+    let document = Parser.parse $"query($v0: [Int!] = [%s{items}]) {{ list(x: $v0) }}"
+    let definitions =
+        document.Definitions
+        |> List.map (
+            function
+            | OperationDefinition ({ VariableDefinitions = [ variable ] } as operation) ->
+                let variables = List.init 20_000 (fun i -> { variable with VariableName = $"v%i{i}" })
+                OperationDefinition { operation with VariableDefinitions = variables }
+            | definition -> definition
+        )
+
+    let context = getValidationContext schemaInfo { document with Definitions = definitions }
+
+    let struct (result, allocated) =
+        runIsolated (fun () ->
+            use _ = ErrorLimit.within limit
+            allocatedBy (fun () -> validateInputValues context)
+        )
+
+    result
+    |> errorMessages
+    |> equals (Array.replicate (limit + 1) (canNotCoerceMessage "x"))
+    Assert.InRange (allocated, 0L, allocationBudget)
+
+[<Fact>]
+let ``Input value rule reports the missing fields of an input object in the order of the schema`` () =
+    let inputType = Define.InputObject<obj> ("Range", [ Define.Input ("start", IntType); Define.Input ("end", IntType) ])
+    let queryType =
+        Define.Object<obj>("Query", [ Define.Field ("one", StringType, [ Define.Input ("arg", inputType) ], (fun _ _ -> "")) ])
+
+    getContextIn (Schema queryType) "{ one(arg: {}) }"
+    |> validateInputValues
+    |> errorMessages
+    |> equals [| missingFieldMessage "arg" "Range" "start"; missingFieldMessage "arg" "Range" "end" |]
