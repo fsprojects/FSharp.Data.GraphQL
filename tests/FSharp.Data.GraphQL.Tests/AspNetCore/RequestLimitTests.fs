@@ -256,7 +256,7 @@ let ``Request without extensions or with null ones has none`` () : Task = task {
     let noExtensions : ImmutableDictionary<string, JsonElement> Skippable = Skip
 
     let! struct (_, operations) = requestWith [| struct (RequestMembers.Variables, variables) |] |> send id false
-    Assert.Equal (noExtensions, (Assert.Single operations).Extensions)
+    operations |> Assert.Single |> _.Extensions |> equals noExtensions
 
     let! struct (_, operations) =
         requestWith [|
@@ -264,7 +264,7 @@ let ``Request without extensions or with null ones has none`` () : Task = task {
             struct (RequestMembers.Extensions, "null")
         |]
         |> send id false
-    Assert.Equal (noExtensions, (Assert.Single operations).Extensions)
+    operations |> Assert.Single |> _.Extensions |> equals noExtensions
 }
 
 // GraphQL over HTTP takes a request whose extensions are not a map for a malformed one, like one with such variables

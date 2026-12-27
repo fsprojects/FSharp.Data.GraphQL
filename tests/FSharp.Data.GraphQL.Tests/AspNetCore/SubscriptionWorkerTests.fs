@@ -57,9 +57,9 @@ let private runToEnd (harness : Harness<'T>) : Task = task {
 
 let private kindOf message =
     match message with
-    | Send (Next _) -> "next"
-    | Send (Complete _) -> "complete"
-    | Send (ServerError _) -> "error"
+    | Send (Next _) -> MessageTypes.Next
+    | Send (Complete _) -> MessageTypes.Complete
+    | Send (ServerError _) -> MessageTypes.Error
     | Send other -> $"%A{other}"
     | Close _ -> "close"
 
@@ -82,7 +82,7 @@ let ``A pending announced before the initial payload is emitted in the initial p
     let harness = Harness (source, deferredPayloads ())
     do! runToEnd harness
     let messages = harness.SentMessages ()
-    messages |> List.map kindOf |> equals [ "next"; "next"; "next"; "complete" ]
+    messages |> List.map kindOf |> equals [ MessageTypes.Next; MessageTypes.Next; MessageTypes.Next; MessageTypes.Complete ]
     match nextPayloads messages with
     | [ initial; completed; final ] ->
         initial.HasNext |> equals (Include true)
@@ -98,7 +98,7 @@ let ``A source completing before any event still sends the initial payload first
     let harness = Harness (Observable.Empty<GQLDeferredResponseContent> (), deferredPayloads ())
     do! runToEnd harness
     let messages = harness.SentMessages ()
-    messages |> List.map kindOf |> equals [ "next"; "next"; "complete" ]
+    messages |> List.map kindOf |> equals [ MessageTypes.Next; MessageTypes.Next; MessageTypes.Complete ]
     match nextPayloads messages with
     | [ initial; final ] ->
         initial.HasNext |> equals (Include true)
@@ -113,7 +113,7 @@ let ``A source failing before any event still sends the initial payload first, t
     let harness = Harness (Observable.Throw<GQLDeferredResponseContent> (InvalidOperationException "sensitive backend failure"), deferredPayloads ())
     do! runToEnd harness
     let messages = harness.SentMessages ()
-    messages |> List.map kindOf |> equals [ "next"; "error" ]
+    messages |> List.map kindOf |> equals [ MessageTypes.Next; MessageTypes.Error ]
     match messages with
     | [ Send (Next (_, initial)); Send (ServerError (id, errors)) ] ->
         initial.HasNext |> equals (Include true)
@@ -134,7 +134,7 @@ let ``A subscription stream sends next per item and complete when the source com
     let harness = Harness (source, streamPayloads ())
     do! runToEnd harness
     let messages = harness.SentMessages ()
-    messages |> List.map kindOf |> equals [ "next"; "next"; "complete" ]
+    messages |> List.map kindOf |> equals [ MessageTypes.Next; MessageTypes.Next; MessageTypes.Complete ]
     nextPayloads messages
     |> List.map _.Data
     |> equals [
@@ -175,7 +175,7 @@ let ``Cancelling the worker disposes the source, sends nothing further, and post
     Assert.False (subject.HasObservers, "The source must be unsubscribed when the worker is cancelled")
     // An item published after the cancellation reaches nobody
     subject.OnNext (SubscriptionResult (NameValueLookup.ofList [ "value", upcast 2 ]))
-    harness.SentMessages () |> List.map kindOf |> equals [ "next" ]
+    harness.SentMessages () |> List.map kindOf |> equals [ MessageTypes.Next ]
     harness.InboxEvents () |> equals [ SubscriptionEnded (subscriptionId, generation) ]
 }
 

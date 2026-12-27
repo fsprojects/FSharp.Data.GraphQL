@@ -28,18 +28,18 @@ module internal ServerMessageSerialization =
     let serializeServerMessage (jsonSerializerOptions : JsonSerializerOptions) (serverMessage : ServerMessage) =
         let raw =
             match serverMessage with
-            | ConnectionAck -> { Id = ValueNone; Type = "connection_ack"; Payload = ValueNone }
-            | ServerPing -> { Id = ValueNone; Type = "ping"; Payload = ValueNone }
-            | ServerPong p -> { Id = ValueNone; Type = "pong"; Payload = p |> ValueOption.map CustomResponse }
+            | ConnectionAck -> { Id = ValueNone; Type = MessageTypes.ConnectionAck; Payload = ValueNone }
+            | ServerPing -> { Id = ValueNone; Type = MessageTypes.Ping; Payload = ValueNone }
+            | ServerPong p -> { Id = ValueNone; Type = MessageTypes.Pong; Payload = p |> ValueOption.map CustomResponse }
             | Next (id, payload) -> {
                 Id = ValueSome id
-                Type = "next"
+                Type = MessageTypes.Next
                 Payload = ValueSome <| ExecutionResult payload
               }
-            | Complete id -> { Id = ValueSome id; Type = "complete"; Payload = ValueNone }
+            | Complete id -> { Id = ValueSome id; Type = MessageTypes.Complete; Payload = ValueNone }
             | ServerError (id, errMessages) -> {
                 Id = ValueSome id
-                Type = "error"
+                Type = MessageTypes.Error
                 Payload = ValueSome <| ErrorMessages errMessages
               }
         JsonSerializer.Serialize (raw, jsonSerializerOptions)

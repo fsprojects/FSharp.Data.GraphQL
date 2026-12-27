@@ -140,7 +140,7 @@ open FSharp.Data.GraphQL
 let private serializePayload (payload : SubscriptionExecutionResult) =
     let message : RawServerMessage = {
         Id = ValueSome "1"
-        Type = "next"
+        Type = MessageTypes.Next
         Payload = ValueSome (ExecutionResult payload)
     }
     JsonSerializer.Serialize (message, serializerOptions)
@@ -322,7 +322,7 @@ let ``Serializes an error message with its problem details as the payload`` () =
     // WritePropertyName ("payload"), which Utf8JsonWriter rejects, so every "error" message failed to serialize
     let message : RawServerMessage = {
         Id = ValueSome "1"
-        Type = "error"
+        Type = MessageTypes.Error
         Payload = ValueSome (ErrorMessages [ GQLProblemDetails.Create "Boom" ])
     }
     let json = JsonSerializer.Serialize (message, serializerOptions)
@@ -340,7 +340,7 @@ let ``Serializes a pong message with its payload`` () =
     use responseDocument = JsonDocument.Parse "\"pong!\""
     let message : RawServerMessage = {
         Id = ValueNone
-        Type = "pong"
+        Type = MessageTypes.Pong
         Payload = ValueSome (CustomResponse responseDocument)
     }
     let json = JsonSerializer.Serialize (message, serializerOptions)
