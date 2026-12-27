@@ -1778,14 +1778,22 @@ module Ast =
                 fieldSignatures.Add (field, signature)
                 signature
 
-    /// The field that conflicts, when it selects the field of this name, and so differs in its arguments only, such as
-    /// `x: name(a: 1)` beside `x: name(a: 2)`
-    [<return: Struct>]
-    let private (|OfFieldNamed|_|) (name : string) (conflicting : IndexedField) =
-        if String.Equals (conflicting.Field.Field.Name, name, StringComparison.Ordinal) then
-            ValueSome conflicting.Field
-        else
-            ValueNone
+    /// How a field conflicts with an earlier one, if it does
+    [<Struct; RequireQualifiedAccess; NoEquality; NoComparison>]
+    type private Conflict =
+        | Nothing
+        /// Both select the same field and differ in its arguments only, such as `x: name(a: 1)` beside `x: name(a: 2)`
+        | InArguments of sameName : SelectionInfo
+        /// The earlier one selects another field
+        | InField of otherName : SelectionInfo
+
+    /// The conflict of the field of this name with the one found for it. A pattern of more than one case can't return a
+    /// struct, so the kinds of conflict are the cases of a struct behind a pattern of one case, which allocates nothing
+    let private (|Classified|) struct (name : string, conflicting : IndexedField voption) =
+        match conflicting with
+        | ValueNone -> Conflict.Nothing
+        | ValueSome { Field = other } when String.Equals (other.Field.Name, name, StringComparison.Ordinal) -> Conflict.InArguments other
+        | ValueSome { Field = other } -> Conflict.InField other
 
     /// <summary>
     /// Reports the fields, all with one response name, that can be of the same object as an earlier one but select another
@@ -1821,14 +1829,14 @@ module Ast =
                     let objectTypes = path.ToImmutableArray ()
                     let conflicting = earlier.FindConflict (objectTypes, signature)
                     earlier.Add (field, objectTypes, signature)
-                    match conflicting with
-                    | ValueNone -> Success
-                    | ValueSome (OfFieldNamed field.Field.Name other) ->
+                    match struct (field.Field.Name, conflicting) with
+                    | Classified Conflict.Nothing -> Success
+                    | Classified (Conflict.InArguments other) ->
                         state.Report (
                             $"Field name or alias '%s{other.AliasOrName}' refers to field '%s{other.Field.Name}' two times, but each reference has different argument sets.",
                             other.Path
                         )
-                    | ValueSome { Field = other } ->
+                    | Classified (Conflict.InField other) ->
                         state.Report (
                             $"Field name or alias '%s{other.AliasOrName}' is referring to fields '%s{other.Field.Name}' and '%s{field.Field.Name}', but they are different fields in the scope of the parent type.",
                             other.Path
