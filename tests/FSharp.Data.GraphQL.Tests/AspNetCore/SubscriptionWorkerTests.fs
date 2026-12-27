@@ -265,45 +265,97 @@ let ``A subscription ends with an error after the events that wait once more of 
     Assert.Equal<ConnectionEvent> ([| SubscriptionEnded (subscriptionId, generation) |], harness.InboxEvents ())
 }
 
+/// A source that takes until it is released to unsubscribe
+type private SlowlyStoppingSource<'T> (source : IObservable<'T>) =
+    let released = new ManualResetEventSlim ()
+    let mutable isStopping = false
+
+    /// Whether the source is being unsubscribed, or has been
+    member _.IsStopping = Volatile.Read &isStopping
+
+    /// Lets the source stop
+    member _.Release () = released.Set ()
+
+    interface IObservable<'T> with
+        member _.Subscribe observer =
+            let subscription = source.Subscribe observer
+            Disposable.Create (fun () ->
+                Volatile.Write (&isStopping, true)
+                released.Wait ()
+                subscription.Dispose ()
+            )
+
+    interface IDisposable with
+        /// Releases the thread that waits when a test fails
+        member _.Dispose () = released.Set ()
+
+/// Publishes one event more than may wait for a client that does not read, to a worker of which one event may wait
+let private publishTooManyEvents
+    (subject : Subject<GQLSubscriptionResponseContent>)
+    (source : SlowlyStoppingSource<GQLSubscriptionResponseContent>)
+    (harness : Harness<GQLSubscriptionResponseContent>)
+    : Task =
+    task {
+        waitFor (fun () -> subject.HasObservers) 100 "The worker did not subscribe to the source in time"
+        // The worker waits for room with the first event, and the second one waits behind it
+        subject.OnNext (SubscriptionResult (resultOf 1))
+        waitFor (fun () -> harness.WaitsForRoom) 100 "The worker did not take the first event in time"
+        subject.OnNext (SubscriptionResult (resultOf 2))
+        // The third one is too many. The publisher can go on with its other subscribers at once, although the source has not stopped yet
+        let publish = Task.Run (fun () -> subject.OnNext (SubscriptionResult (resultOf 3)))
+        do! waitForTask timeout "The publisher waited for the source to be unsubscribed" publish
+        waitFor (fun () -> source.IsStopping) 100 "The source must be unsubscribed once more events wait than may"
+    }
+
+/// Fails when the worker ends although its source has not stopped yet. A worker that does not wait for the source ends long before this returns
+let private assertWaitsForSource (run : Task) : Task = task {
+    let! _ = Task.WhenAny (run, Task.Delay 250)
+    Assert.False (run.IsCompleted, "The subscription must not end before its source has stopped")
+}
+
 [<Fact>]
-let ``The publisher does not wait for the source to be unsubscribed once more events wait than may`` () : Task = task {
-    // Start a worker for a client that does not read yet. Its source takes until the gate is opened to unsubscribe
-    use gate = new ManualResetEventSlim ()
-    use _ = Disposable.Create (fun () -> gate.Set ())
+let ``A subscription with too many waiting events ends once its source has stopped, which the publisher does not wait for`` () : Task = task {
+    // Start a worker for a client that does not read yet, and publish too many events
     use subject = new Subject<GQLSubscriptionResponseContent> ()
-    let source =
-        { new IObservable<GQLSubscriptionResponseContent> with
-            member _.Subscribe observer =
-                let subscription = subject.Subscribe observer
-                Disposable.Create (fun () ->
-                    gate.Wait ()
-                    subscription.Dispose ()
-                )
-        }
+    use source = new SlowlyStoppingSource<GQLSubscriptionResponseContent> (subject)
     let room = TaskCompletionSource TaskCreationOptions.RunContinuationsAsynchronously
     let harness = Harness (source, streamPayloads (), maxWaitingEvents = 1, room = room.Task)
     let run = harness.Run ()
-    waitFor (fun () -> subject.HasObservers) 100 "The worker did not subscribe to the source in time"
-
-    // Fill the queue: the worker waits for room with the first event, and one more may wait behind it
-    subject.OnNext (SubscriptionResult (resultOf 1))
-    waitFor (fun () -> harness.WaitsForRoom) 100 "The worker did not take the first event in time"
-    subject.OnNext (SubscriptionResult (resultOf 2))
-
-    // One event more ends the subscription, and the publisher can go on with its other subscribers at once
-    let publish = Task.Run (fun () -> subject.OnNext (SubscriptionResult (resultOf 3)))
-    do! waitForTask timeout "The publisher waited for the source to be unsubscribed" publish
+    do! publishTooManyEvents subject source harness
 
     // The client reads again, but the subscription does not end before its source has stopped
     room.SetResult ()
-    do! harness.WaitForMessage ()
+    do! assertWaitsForSource run
     Assert.Empty (harness.InboxEvents ())
 
     // The source stops, and then the client gets the error
-    gate.Set ()
+    source.Release ()
     do! run.WaitAsync timeout
     Assert.False (subject.HasObservers, "The source must be unsubscribed when the subscription ends")
     Assert.Equal<string> ([| "next"; "next"; "error" |], harness.SentMessages () |> Seq.map kindOf)
+    Assert.Equal<ConnectionEvent> ([| SubscriptionEnded (subscriptionId, generation) |], harness.InboxEvents ())
+}
+
+[<Fact>]
+let ``A subscription with too many waiting events that is cancelled ends once its source has stopped`` () : Task = task {
+    // Start a worker for a client that does not read, and publish too many events
+    use subject = new Subject<GQLSubscriptionResponseContent> ()
+    use source = new SlowlyStoppingSource<GQLSubscriptionResponseContent> (subject)
+    let room = TaskCompletionSource ()
+    let harness = Harness (source, streamPayloads (), maxWaitingEvents = 1, room = room.Task)
+    let run = harness.Run ()
+    do! publishTooManyEvents subject source harness
+
+    // The client completes the subscription, but it does not end before its source has stopped
+    harness.Cancel ()
+    do! assertWaitsForSource run
+    Assert.Empty (harness.InboxEvents ())
+
+    // The source stops, and the subscription ends without a message
+    source.Release ()
+    do! run.WaitAsync timeout
+    Assert.False (subject.HasObservers, "The source must be unsubscribed when the subscription ends")
+    Assert.Empty (harness.SentMessages ())
     Assert.Equal<ConnectionEvent> ([| SubscriptionEnded (subscriptionId, generation) |], harness.InboxEvents ())
 }
 

@@ -150,25 +150,28 @@ type internal SubscriptionWorker<'T>
                 logger.LogError (ex, "Error on subscription with Id = '{id}'", id)
                 return ServerError (id, problemDetailsOfObservableError ex)
         }
+        // Returns once the source has stopped, also when another thread has begun to unsubscribe it after an overflow
+        let stopSource () : Task = task {
+            unsubscribe ()
+            if overflow.Task.IsCompleted then
+                do! unsubscribeOnOverflow
+        }
         let mutable queueLastMessage = ignore
         try
             try
                 let! lastMessage = deliver ()
                 // Nothing reads the events of the source any more, and the last message may wait long for room. The source of
                 // a subscription that a translation has failed for would go on producing them all that time
-                unsubscribe ()
-                // After an overflow another thread may still be at it, and the end is reported only once the source has stopped
-                if overflow.Task.IsCompleted then
-                    do! unsubscribeOnOverflow
+                do! stopSource ()
                 let! queueMessage = prepareMessage cancellationToken lastMessage
                 queueLastMessage <- queueMessage
             with
             | :? OperationCanceledException when cancellationToken.IsCancellationRequested -> ()
             | ex -> logger.LogError (ex, "Ending subscription with Id = '{id}' failed", id)
+            // Before the end is reported, so the id is freed only once the source has stopped. A cancelled worker has not stopped it yet
+            do! stopSource ()
         finally
-            // Unsubscribed before the end is reported, so the id is freed only once the source has stopped, and reported before
-            // the last message is queued, so the client can use the id again as soon as it receives that message
-            unsubscribe ()
+            // Reported before the last message is queued, so the client can use the id again as soon as it receives that message
             inbox.TryWrite (SubscriptionEnded (id, generation))
             |> ignore
             queueLastMessage ()
