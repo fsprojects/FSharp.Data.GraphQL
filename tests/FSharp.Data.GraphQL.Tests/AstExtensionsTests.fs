@@ -56,6 +56,16 @@ let ``Can print a query with characters to escape in a string argument`` () =
 }"""
 
 [<Fact>]
+let ``Can print a block string as a string of one line with the same value`` () =
+    let document = parse "query q {\n  hero(name: \"\"\"\n    first \"quoted\"\n      second \\ line\n  \"\"\")\n}"
+
+    let query = document.ToQueryString ()
+
+    normalize query
+    |> equals "query q {\n  hero(name: \"first \\\"quoted\\\"\\n  second \\\\ line\")\n}"
+    parse query |> equals document
+
+[<Fact>]
 let ``Can parse a query with an object input in the internal method`` () =
     printAndAssert
         """mutation q($id: String!, $name: String!) {

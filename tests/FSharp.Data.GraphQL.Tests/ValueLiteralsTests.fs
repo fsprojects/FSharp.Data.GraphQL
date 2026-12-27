@@ -6,6 +6,7 @@ open Xunit
 
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Server.Middleware
+open FSharp.Data.GraphQL.Tests.ParserTests.Common
 open FSharp.Data.GraphQL.Types
 
 [<RequireQualifiedAccess>]
@@ -140,9 +141,7 @@ let ``Strings must be escaped and parse back to the same text`` () =
     literal
     |> equals "\"\\\"quoted\\\" \\\\ / \\b \\f \\n \\r \\t \\u0001 \\u007F \\u2028\\uFFFF é 😀\""
     $"{{ field(argument: %s{literal}) }}"
-    |> ParserTests.test (
-        ParserTests.doc1 (ParserTests.queryWithSelection (ParserTests.fieldWithNameAndArgs "field" [ ParserTests.argString "argument" text ]))
-    )
+    |> test (doc1 (queryWithSelection (fieldWithNameAndArgs "field" [ argString "argument" text ])))
 
 [<Fact>]
 let ``Floats that are not numbers must have no literal`` () =

@@ -78,8 +78,9 @@ and AstFieldInfo =
         | FragmentField info -> info.Fields
 
 /// Appends a GraphQL string value holding the text. Like graphql-js, it escapes the quote, the backslash and
-/// the control characters; it escapes the line and paragraph separators and the noncharacter U+FFFF too, because the
-/// parser of this library does not accept them unescaped in a string.
+/// the control characters, so the text of a block string becomes a string of one line. It escapes the noncharacter U+FFFF
+/// too, which the parser of this library takes for the end of the document, and the line and paragraph separators, which
+/// the parser of its older versions does not accept in a string.
 let internal appendStringValue (builder : StringBuilder) (text : string) =
     builder.Append ('"') |> ignore
     for character in text do
