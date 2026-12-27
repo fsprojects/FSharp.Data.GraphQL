@@ -134,12 +134,15 @@ function Heroes() {
 const deathStar = { id: '3' }
 
 function Moon() {
-  const { data, error } = useQuery(PLANET, { variables: deathStar })
-  const [setMoon] = useMutation(SET_MOON)
+  const planet = useQuery(PLANET, { variables: deathStar })
+  // The page shows the error below. Without a handler the browser would report it as an unhandled one too.
+  const [setMoon, mutation] = useMutation(SET_MOON, { onError() {} })
   // Apollo Client puts every update into its cache, so the check box follows the changes made in other windows
-  const { data: update } = useSubscription(WATCH_MOON, { variables: deathStar })
-  if (error) return <p role="alert">{error.message}</p>
+  const subscription = useSubscription(WATCH_MOON, { variables: deathStar })
 
+  const error = planet.error ?? mutation.error ?? subscription.error
+  const { name, isMoon } = planet.data?.planet ?? {}
+  const update = subscription.data?.watchMoon
   return (
     <section>
       <h2>That's no moon</h2>
@@ -147,12 +150,13 @@ function Moon() {
       <label>
         <input
           type="checkbox"
-          checked={data?.planet.isMoon ?? false}
+          checked={isMoon ?? false}
           onChange={({ target }) => setMoon({ variables: { ...deathStar, isMoon: target.checked } })}
         />
-        {data?.planet.name} is a moon
+        {name} is a moon
       </label>
-      <p>The last update from the subscription: {update ? JSON.stringify(update.watchMoon.isMoon) : 'none yet'}</p>
+      <p>The last update from the subscription: {update ? JSON.stringify(update.isMoon) : 'none yet'}</p>
+      {error && <p role="alert">{error.message}</p>}
     </section>
   )
 }

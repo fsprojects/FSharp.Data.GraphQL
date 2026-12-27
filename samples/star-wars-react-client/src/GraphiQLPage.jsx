@@ -33,9 +33,18 @@ function sendOverSocket({ query, operationName, variables }) {
   }
 }
 
+/** A query with a syntax error goes over HTTP too, so that the page shows what the API says about it. */
+function needsSocket(query) {
+  try {
+    return hasSeveralResults(parse(query))
+  } catch {
+    return false
+  }
+}
+
 const transport = {
   ...http,
-  send: (request) => (hasSeveralResults(parse(request.query)) ? sendOverSocket(request) : http.send(request)),
+  send: (request) => (needsSocket(request.query) ? sendOverSocket(request) : http.send(request)),
 }
 
 export default function GraphiQLPage() {
