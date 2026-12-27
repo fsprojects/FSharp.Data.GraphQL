@@ -1035,7 +1035,12 @@ and ExecutionContext = {
     Schema : ISchema
     /// Boxed value of the top level type, root query/mutation.
     RootValue : obj
-    /// Execution plan describing, what fields are going to be resolved.
+    /// <summary>
+    /// Execution plan describing, what fields are going to be resolved. The variables of the request are applied to it: it
+    /// holds neither the selections that <c>@skip</c> or <c>@include</c> excludes nor the deferred fragments that the variables
+    /// disable, whose fields stand among those of their object. The conditions that a middleware puts into the plan are applied
+    /// before the plan is executed.
+    /// </summary>
     ExecutionPlan : ExecutionPlan
     ///Get input execution context
     GetInputContext : InputExecutionContextProvider
