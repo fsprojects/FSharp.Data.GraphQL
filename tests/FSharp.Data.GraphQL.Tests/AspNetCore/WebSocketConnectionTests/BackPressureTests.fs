@@ -1,8 +1,8 @@
 module FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketConnectionTests.BackPressureTests
 
 open System
+open System.Diagnostics
 open System.Net.WebSockets
-open System.Text.Json
 open System.Threading.Tasks
 open Xunit
 
@@ -19,6 +19,7 @@ let ``The reader stops reading from the socket while the inbox is full`` () : Ta
     let session = startConnectionForStalledClient (TimeSpan.FromMilliseconds 50.0) (withPingHandler handler)
     use _ = session.Scope
     do! initialize session
+
     let sent = capacity * 4
     for _ in 1..sent do
         session.Socket.EnqueueText """{"type":"ping"}"""
@@ -27,16 +28,19 @@ let ``The reader stops reading from the socket while the inbox is full`` () : Ta
     do!
         (fun () -> session.Socket.DeliveredMessages >= readerWaiting)
         |> waitUntil (fun () -> $"The server read only %d{session.Socket.DeliveredMessages} messages, fewer than the %d{readerWaiting} it can hold")
+
     // Whatever more the reader would read, it reads in this time: every message the client sent is already in the socket
     do! Task.Delay 200
     let read = session.Socket.DeliveredMessages
     // The server stops reading while its control loop is busy, however many messages the client has sent
     Assert.Equal (readerWaiting, read)
+
     // Once the control loop catches up, every message is read and answered: none was dropped
     gate.SetResult ()
     for _ in 1..sent do
-        use! pong = receive session
-        typeOf pong |> equals "pong"
+        let! pong = receive session
+        pong.Type |> equals "pong"
+
     do! closeFromClient session
 }
 
@@ -47,6 +51,7 @@ let ``The connection ends when its control loop stops while the reader waits for
     let session = startConnection (withPingHandler handler)
     use _ = session.Scope
     do! initialize session
+
     session.Socket.EnqueueText """{"type":"ping"}"""
     // Ends the control loop with 4429 once it gets to it, while the reader waits for room behind it
     session.Socket.EnqueueText """{"type":"connection_init"}"""
@@ -56,6 +61,7 @@ let ``The connection ends when its control loop stops while the reader waits for
     do!
         (fun () -> session.Socket.DeliveredMessages >= readerWaiting)
         |> waitUntil (fun () -> $"The server read only %d{session.Socket.DeliveredMessages} messages, fewer than the %d{readerWaiting} it can hold")
+
     gate.SetResult ()
     do! waitForTask timeout "The connection did not end after its control loop stopped while the reader was waiting for room in the inbox" session.Run
     do! session.Run
@@ -98,11 +104,13 @@ let ``The ids of subscriptions that ended while the inbox was full are free agai
     let session = startConnectionWith GatedTestSchema.executor (withPingHandler handler)
     use _ = session.Scope
     do! initialize session
+
     for i in 1..count do
         subscribe session $"s{i}" "{ fast ... @defer { slow } }"
     for _ in 1..count do
-        use! initial = receive session
-        typeOf initial |> equals "next"
+        let! initial = receive session
+        initial.Type |> equals "next"
+
     // Blocks the control loop and fills its inbox
     for _ in 1 .. capacity + 2 do
         session.Socket.EnqueueText """{"type":"ping"}"""
@@ -110,23 +118,27 @@ let ``The ids of subscriptions that ended while the inbox was full are free agai
     do!
         (fun () -> session.Socket.DeliveredMessages >= readerWaiting)
         |> waitUntil (fun () -> $"The server read only %d{session.Socket.DeliveredMessages} messages, fewer than the %d{readerWaiting} it can hold")
+
     // Every subscription ends while the control loop is blocked and its inbox is full
     slow.SetResult "slow"
     let mutable completed = 0
     while completed < count do
-        use! message = receive session
-        if typeOf message = "complete" then
+        let! message = receive session
+        if message.Type = "complete" then
             completed <- completed + 1
+
     gate.SetResult ()
     for _ in 1 .. capacity + 2 do
-        use! pong = receive session
-        typeOf pong |> equals "pong"
+        let! pong = receive session
+        pong.Type |> equals "pong"
+
     // Every id the server completed can be used again
     for i in 1..count do
         subscribe session $"s{i}" "{ fast }"
     for i in 1..count do
         let! messages = receiveUntilTerminal session $"s{i}"
-        messages |> List.map typeOf |> equals [ "next"; "complete" ]
+        messages |> List.map _.Type |> equals [ "next"; "complete" ]
+
     do! closeFromClient session
     session.Socket.ServerCloseStatus |> equals (ValueSome WebSocketCloseStatus.NormalClosure)
 }
@@ -154,7 +166,7 @@ let private fillQueues (session : Session) : Task = task {
 let private receiveNumberedPongs (session : Session) : Task = task {
     let answered = ResizeArray<int> ()
     for _ in 1..pingsFillingQueues do
-        use! pong = receive session
+        let! pong = receive session
         answered.Add (numberOf pong)
     Assert.Equal<int> ([| 1..pingsFillingQueues |], answered)
 }
@@ -175,6 +187,7 @@ let ``The server handles no more messages while its client does not read, and an
 
     session.Socket.ResumeSends ()
     do! receiveNumberedPongs session
+
     do! closeFromClient session
     Assert.Equal (ValueSome WebSocketCloseStatus.NormalClosure, session.Socket.ServerCloseStatus)
 }
@@ -210,6 +223,7 @@ let ``A client that reads slowly gets everything, however long it takes, althoug
 
     session.Socket.ResumeSends ()
     do! receiveNumberedPongs session
+
     do! closeFromClient session
     Assert.Equal (ValueSome WebSocketCloseStatus.NormalClosure, session.Socket.ServerCloseStatus)
 }
@@ -241,7 +255,7 @@ let ``A client that takes one large message slowly is not given up on, as long a
     // The client takes a part of the pong, one of the 64 KiB it may send at once, in a tenth of the time it is given to take anything. It takes
     // the whole pong for much longer than that time
     let largePong = receive session
-    let started = Diagnostics.Stopwatch.StartNew ()
+    let started = Stopwatch.StartNew ()
     while not largePong.IsCompleted do
         if started.Elapsed > timeout then
             fail "The client did not get the large pong in time"
@@ -252,13 +266,14 @@ let ``A client that takes one large message slowly is not given up on, as long a
         started.Elapsed > stalledClientTimeout,
         $"Expected the client to take the pong for longer than the %O{stalledClientTimeout} it is given to take anything, but it took %O{started.Elapsed}"
     )
-    use! pong = largePong
+    let! pong = largePong
     Assert.Equal (1, numberOf pong)
 
     session.Socket.ResumeSends ()
     for number in 2 .. 1 + waitingPings do
-        use! pong = receive session
+        let! pong = receive session
         Assert.Equal (number, numberOf pong)
+
     do! closeFromClient session
     Assert.Equal (ValueSome WebSocketCloseStatus.NormalClosure, session.Socket.ServerCloseStatus)
 }
@@ -287,7 +302,7 @@ let ``A client that stops taking a message is given up on in the time after the 
     // The client takes one part of the pong some time into the wait, and nothing after it
     do! Task.Delay (stalledClientTimeout / 4.0)
     session.Socket.ResumeOneSend ()
-    let sinceLastPart = Diagnostics.Stopwatch.StartNew ()
+    let sinceLastPart = Stopwatch.StartNew ()
 
     do! session.Run.WaitAsync timeout
     Assert.Equal (WebSocketState.Aborted, session.Socket.State)
@@ -330,12 +345,12 @@ let ``A result over the limit of what may wait reaches a client that reads, toge
 
     // Then it reads everything
     session.Socket.ResumeSends ()
-    use! pong = receive session
-    use! next = receive session
-    use! complete = receive session
-    use! secondPong = receive session
-    Assert.Equal<string> ([| "pong"; "next"; "complete"; "pong" |], [| pong; next; complete; secondPong |] |> Seq.map typeOf)
-    let data = (payloadOf next).GetProperty "data"
+    let! pong = receive session
+    let! next = receive session
+    let! complete = receive session
+    let! secondPong = receive session
+    Assert.Equal<string> ([| "pong"; "next"; "complete"; "pong" |], [| pong; next; complete; secondPong |] |> Seq.map _.Type)
+    let data = (wantValueSome next.Payload).GetProperty "data"
     Assert.Equal (LargeResultSchema.Large.Length, data.GetProperty("large").GetString().Length)
 
     do! closeFromClient session
@@ -358,13 +373,14 @@ let ``A streamed result over the limit of what may wait reaches a client that re
     let! messages = receiveUntilTerminal session "parts"
     let streamed =
         messages
-        |> Seq.filter (fun message -> typeOf message = "next")
-        |> Seq.map payloadOf
+        |> Seq.filter (fun message -> message.Type = "next")
+        |> Seq.map (fun message -> wantValueSome message.Payload)
         |> Seq.filter (hasProperty "incremental")
         |> Seq.collect (fun payload -> payload.GetProperty("incremental").EnumerateArray ())
         |> Seq.collect (fun entry -> entry.GetProperty("items").EnumerateArray ())
         |> Seq.map (fun item -> item.GetString().Length)
     Assert.Equal<int> (LargeResultSchema.Parts |> Seq.map _.Length, streamed)
-    Assert.Equal ("complete", messages |> List.last |> typeOf)
+    Assert.Equal ("complete", messages |> List.last |> _.Type)
+
     do! closeFromClient session
 }

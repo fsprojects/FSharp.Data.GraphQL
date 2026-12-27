@@ -1,7 +1,9 @@
 namespace FSharp.Data.GraphQL.Server.AspNetCore
 
 open System
+open System.Collections.Immutable
 open System.Net.WebSockets
+open System.Runtime.InteropServices
 open System.Text.Json
 
 open FSharp.Data.GraphQL.Shared.WebSockets
@@ -9,7 +11,7 @@ open FSharp.Data.GraphQL.Shared.WebSockets
 /// A message for the sender loop of a connection, the only writer of its socket.
 type internal OutboundMessage =
     /// The JSON of a protocol message to send, and the room it takes in the queue, disposed once the message is sent or dropped.
-    | Send of json : byte array * room : IDisposable
+    | Send of json : ImmutableArray<byte> * room : IDisposable
     /// Close the socket with the given status; every message queued before it is sent first, every one after it is dropped.
     | Close of status : WebSocketCloseStatus * description : string
 
@@ -19,7 +21,7 @@ type internal ConnectionEvent =
     /// The client sent a message, as its JSON: the control loop deserializes it into a <see cref="ClientMessage"/>, so that
     /// a message waiting for it holds no more memory than its bytes.
     /// </summary>
-    | MessageReceived of json : byte array
+    | MessageReceived of json : ImmutableArray<byte>
     /// The client sent something that is not a valid protocol message.
     | ProtocolFailure of code : int * explanation : string
     /// A subscription worker ended, whether by completing, failing, or being cancelled.
@@ -29,7 +31,7 @@ type internal ConnectionEvent =
 module internal ServerMessageSerialization =
 
     /// The JSON of a server message in the graphql-transport-ws wire format, as the UTF-8 bytes that are sent.
-    let serializeServerMessage (jsonSerializerOptions : JsonSerializerOptions) (serverMessage : ServerMessage) : byte array =
+    let serializeServerMessage (jsonSerializerOptions : JsonSerializerOptions) (serverMessage : ServerMessage) : ImmutableArray<byte> =
         let raw =
             match serverMessage with
             | ConnectionAck -> { Id = ValueNone; Type = MessageTypes.ConnectionAck; Payload = ValueNone }
@@ -46,7 +48,8 @@ module internal ServerMessageSerialization =
                 Type = MessageTypes.Error
                 Payload = ValueSome <| ErrorMessages errMessages
               }
-        JsonSerializer.SerializeToUtf8Bytes (raw, jsonSerializerOptions)
+        // Wraps the new array instead of copying it: nothing else refers to it
+        ImmutableCollectionsMarshal.AsImmutableArray (JsonSerializer.SerializeToUtf8Bytes (raw, jsonSerializerOptions))
 
 /// Patterns over a received client message, as the reader produces it.
 module internal ClientMessagePatterns =

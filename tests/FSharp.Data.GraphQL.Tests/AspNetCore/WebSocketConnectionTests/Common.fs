@@ -1,10 +1,12 @@
 module internal FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketConnectionTests.Common
 
 open System
+open System.Diagnostics
 open System.IO
 open System.Net.WebSockets
 open System.Text
 open System.Text.Json
+open System.Text.Json.Serialization
 open System.Threading
 open System.Threading.Channels
 open System.Threading.Tasks
@@ -25,9 +27,8 @@ open FSharp.Data.GraphQL.Tests.AspNetCore
 let timeout = TimeSpan.FromSeconds 10.0
 
 /// <summary>
-/// A socket whose client side is scripted by the test: text frames and a close frame are queued for the server to
-/// receive, every message the server sends is recorded once all its fragments have arrived, and a server-initiated
-/// close is answered by the client the way a managed socket would, by completing the pending receive with a close frame.
+/// A socket whose client side is scripted by the test: it sends what the test queues, records what the server sends, and can stop
+/// reading or read slowly.
 /// </summary>
 type FakeWebSocket () =
     inherit WebSocket ()
@@ -51,42 +52,67 @@ type FakeWebSocket () =
     // How many bytes of a send the client takes each time the gate is opened
     let mutable bytesPerRelease = Int32.MaxValue
 
+    /// Sends a text message to the server, as one frame
     member _.EnqueueText (json : string) = incoming.Writer.TryWrite (ValueSome (Encoding.UTF8.GetBytes json)) |> ignore
+
+    /// Sends a close frame to the server
+    member _.EnqueueClose () = incoming.Writer.TryWrite ValueNone |> ignore
+
     /// Makes every later send wait, as for a client that does not read, until the client reads again or the send is cancelled
     member _.BlockSends () = sendGate <- ValueSome (TaskCompletionSource TaskCreationOptions.RunContinuationsAsynchronously)
+
     /// Makes a send wait for as many releases as it has chunks of the given size, as for a client that takes only so many bytes at a time
     member _.TakeBytesPerRelease (bytes : int) = bytesPerRelease <- bytes
+
     /// Lets the waiting send and every later one through, as for a client that reads again
     member _.ResumeSends () =
         let gate = sendGate
         sendGate <- ValueNone
         gate |> ValueOption.iter _.SetResult()
+
     /// Lets the waiting send through, and makes the later ones wait, as for a client that reads slowly
     member this.ResumeOneSend () =
         let gate = sendGate
         this.BlockSends ()
         gate |> ValueOption.iter _.SetResult()
+
     /// Whether a send waits for the client to read
     member _.HasWaitingSend = Volatile.Read &waitingSends > 0
-    member _.EnqueueClose () = incoming.Writer.TryWrite ValueNone |> ignore
+
+    /// The JSON of the messages the server has sent, each recorded as a whole once its last fragment has arrived
     member _.Sent = sent.Reader
+
     /// How many frames of messages the client has taken, one for every send of the server
     member _.SentFrames = Volatile.Read &sentFrames
+
+    /// The status the server closed the socket with, or nothing while it has not
     member _.ServerCloseStatus : WebSocketCloseStatus voption = serverCloseStatus
+
     /// How many bytes of text frames the server has received so far
     member _.DeliveredBytes = Interlocked.Read &deliveredBytes
+
     /// How many whole text messages the server has received so far
     member _.DeliveredMessages = Volatile.Read &deliveredMessages
 
+    /// The status the server closed the socket with; a close frame of the client does not change it
     override _.CloseStatus = serverCloseStatus |> ValueOption.toNullable
+
+    /// The reason the server closed the socket with
     override _.CloseStatusDescription = serverCloseReason
+
+    /// The state of the server's end of the socket
     override _.State = state
+
+    /// The subprotocol of the middleware, as if the handshake had agreed on it
     override _.SubProtocol = GraphQLTransportWS.SubProtocol
 
+    /// Drops the connection: the pending receive of the server fails once it has read what the client sent before
     override _.Abort () =
         state <- WebSocketState.Aborted
         incoming.Writer.TryComplete () |> ignore
 
+    /// Records the close of the server and answers it the way a managed socket sees its client do, by completing the pending receive with
+    /// a close frame. Fails for a reason that does not fit into a close frame
     override _.CloseAsync (status, reason, _) =
         // A managed socket sends nothing at all when the reason does not fit into a close frame
         if Encoding.UTF8.GetByteCount (nonNull reason) > 123 then
@@ -101,13 +127,17 @@ type FakeWebSocket () =
             incoming.Writer.TryWrite ValueNone |> ignore
         Task.CompletedTask
 
+    /// Records the close of the server without an answer of the client
     override _.CloseOutputAsync (status, _, _) =
         serverCloseStatus <- ValueSome status
         state <- WebSocketState.CloseSent
         Task.CompletedTask
 
+    /// Frees the fragments of a message that was not sent in full
     override _.Dispose () = fragments.Dispose ()
 
+    /// Gives the server the next frame of the client, or as much of it as fits into the buffer and the rest with the next calls. Waits while
+    /// the client has sent nothing, without regard to the cancellation token, and fails once the socket was aborted
     override _.ReceiveAsync (buffer : ArraySegment<byte>, _ : CancellationToken) : Task<WebSocketReceiveResult> = task {
         let deliver (bytes : ReadOnlyMemory<byte>) =
             let count = min bytes.Length buffer.Count
@@ -130,8 +160,9 @@ type FakeWebSocket () =
             | ValueSome bytes -> return deliver (ReadOnlyMemory bytes)
     }
 
-    // Leaves the socket open when the send is cancelled: a managed socket aborts itself only if its own callback on the token
-    // runs before the send ends, and never when the token was cancelled before the send started
+    /// Takes a fragment of a message from the server, once the client reads. Leaves the socket open when the send is cancelled: a managed
+    /// socket aborts itself only if its own callback on the token runs before the send ends, and never when the token was cancelled before
+    /// the send started
     override _.SendAsync (buffer : ArraySegment<byte>, _ : WebSocketMessageType, isLast : bool, cancellationToken : CancellationToken) : Task = task {
         cancellationToken.ThrowIfCancellationRequested ()
         // Once for the send, and once more for every chunk of it that the client takes after the first
@@ -152,11 +183,27 @@ type FakeWebSocket () =
             fragments.SetLength 0L
     }
 
+/// A connection that runs over a fake socket, with what a test needs to drive it
 type Session = {
+    /// The socket of the connection, through which the test acts as its client
     Socket : FakeWebSocket
+    /// The options the connection runs with
     Options : GraphQLOptions<Root>
+    /// The run of the connection, which ends with it
     Run : Task
+    /// The scope of the services of the connection, disposed by the test
     Scope : IDisposable
+}
+
+/// A message of the server, as its client receives it
+[<Struct>]
+type ReceivedMessage = {
+    /// The id of the subscription the message belongs to; the messages of the connection itself have none
+    Id : string voption
+    /// The type of the message in the protocol, such as "next"
+    Type : string
+    /// The payload, whose form depends on the type
+    Payload : JsonElement voption
 }
 
 /// The services of an application that executes requests with the given executor
@@ -216,15 +263,22 @@ let startConnection (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
 
 let start () = startConnection id
 
-let receive (session : Session) : Task<JsonDocument> = task {
+/// The options of the client. Those of the server do not fit, since they require every field of a record, and a message has no id or no
+/// payload when it does not need one
+let private clientSerializerOptions =
+    let options = JsonSerializerOptions (PropertyNamingPolicy = JsonNamingPolicy.CamelCase)
+    JsonFSharpOptions.Default().WithSkippableOptionFields(SkippableOptionFields.Always).AddToJsonSerializerOptions options
+    options
+
+/// Reads the JSON of a message as the client does
+let deserializeMessage (json : string) = JsonSerializer.Deserialize<ReceivedMessage> (json, clientSerializerOptions)
+
+/// Receives the next message of the server, failing once the timeout has passed
+let receive (session : Session) : Task<ReceivedMessage> = task {
     use cancellation = new CancellationTokenSource (timeout)
     let! json = session.Socket.Sent.ReadAsync cancellation.Token
-    return JsonDocument.Parse json
+    return deserializeMessage json
 }
-
-let typeOf (message : JsonDocument) = message.RootElement.GetProperty("type").GetString ()
-let private idOf (message : JsonDocument) = message.RootElement.GetProperty("id").GetString ()
-let payloadOf (message : JsonDocument) = message.RootElement.GetProperty "payload"
 
 let hasProperty (name : string) (element : JsonElement) =
     let mutable ignored = Unchecked.defaultof<JsonElement>
@@ -239,8 +293,8 @@ let subscribeToOperation (session : Session) (id : string) (operationName : stri
 
 let initialize (session : Session) : Task = task {
     session.Socket.EnqueueText """{"type":"connection_init"}"""
-    use! ack = receive session
-    typeOf ack |> equals "connection_ack"
+    let! ack = receive session
+    ack.Type |> equals "connection_ack"
 }
 
 let closeFromClient (session : Session) : Task = task {
@@ -250,14 +304,14 @@ let closeFromClient (session : Session) : Task = task {
 }
 
 /// Receives the messages of one subscription up to and including its complete or error message
-let receiveUntilTerminal (session : Session) (id : string) : Task<JsonDocument list> = task {
-    let received = ResizeArray<JsonDocument> ()
+let receiveUntilTerminal (session : Session) (id : string) : Task<ReceivedMessage list> = task {
+    let received = ResizeArray<ReceivedMessage> ()
     let mutable terminal = false
     while not terminal do
         let! message = receive session
-        idOf message |> equals id
+        message.Id |> equals (ValueSome id)
         received.Add message
-        match typeOf message with
+        match message.Type with
         | "complete"
         | "error" -> terminal <- true
         | _ -> ()
@@ -272,7 +326,7 @@ let paddedMessage (messageType : string) (size : int) =
 
 /// Polls the condition until it holds, failing with the message once the timeout has passed
 let waitUntil (message : unit -> string) (condition : unit -> bool) : Task = task {
-    let started = Diagnostics.Stopwatch.StartNew ()
+    let started = Stopwatch.StartNew ()
     while not (condition ()) do
         if started.Elapsed > timeout then
             fail (message ())
@@ -304,7 +358,7 @@ let withPingHandler (handler : PingHandler) (options : GraphQLOptions<Root>) = {
 /// A ping whose pong, of about the given size, carries its number
 let numberedPing (number : int) (size : int) = $$$"""{"type":"ping","payload":{"number":{{{number}}},"pad":"{{{String ('x', size)}}}"}}"""
 
-let numberOf (pong : JsonDocument) = (payloadOf pong).GetProperty("number").GetInt32 ()
+let numberOf (pong : ReceivedMessage) = (wantValueSome pong.Payload).GetProperty("number").GetInt32 ()
 
 /// A ping handler that counts the pings it is called for
 let countingPingHandler () =

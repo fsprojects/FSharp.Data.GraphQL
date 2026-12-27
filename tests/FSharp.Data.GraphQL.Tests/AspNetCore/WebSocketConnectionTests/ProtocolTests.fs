@@ -39,6 +39,7 @@ let ``A second connection_init closes the connection with 4429`` () : Task = tas
     let session = start ()
     use _ = session.Scope
     do! initialize session
+
     session.Socket.EnqueueText """{"type":"connection_init"}"""
     do! waitForTask timeout "The connection did not end after the second connection_init" session.Run
     do! session.Run
@@ -50,6 +51,7 @@ let ``Client close ends the connection with a normal closure`` () : Task = task 
     let session = start ()
     use _ = session.Scope
     do! initialize session
+
     do! closeFromClient session
     session.Socket.ServerCloseStatus |> equals (ValueSome WebSocketCloseStatus.NormalClosure)
 }
@@ -59,9 +61,12 @@ let ``Ping is answered with pong`` () : Task = task {
     let session = start ()
     use _ = session.Scope
     do! initialize session
+
     session.Socket.EnqueueText """{"type":"ping"}"""
-    use! pong = receive session
-    typeOf pong |> equals "pong"
+
+    let! pong = receive session
+    pong.Type |> equals "pong"
+
     do! closeFromClient session
 }
 
@@ -70,11 +75,14 @@ let ``A query is answered with next and complete`` () : Task = task {
     let session = start ()
     use _ = session.Scope
     do! initialize session
+
     subscribe session "1" """{ hero(id: "1000") { name } }"""
     let! messages = receiveUntilTerminal session "1"
-    messages |> List.map typeOf |> equals [ "next"; "complete" ]
-    (payloadOf messages.Head).GetProperty("data").GetProperty("hero").GetProperty("name").GetString ()
+
+    messages |> List.map _.Type |> equals [ "next"; "complete" ]
+    (wantValueSome messages.Head.Payload).GetProperty("data").GetProperty("hero").GetProperty("name").GetString ()
     |> equals "Luke Skywalker"
+
     do! closeFromClient session
 }
 
@@ -88,8 +96,8 @@ let ``The operation that the payload names is the one that runs`` () : Task = ta
     |> subscribeToOperation session "1" "B"
     let! messages = receiveUntilTerminal session "1"
 
-    messages |> List.map typeOf |> equals [ "next"; "complete" ]
-    (payloadOf messages.Head).GetProperty("data").GetProperty("b").GetProperty("name").GetString ()
+    messages |> List.map _.Type |> equals [ "next"; "complete" ]
+    (wantValueSome messages.Head.Payload).GetProperty("data").GetProperty("b").GetProperty("name").GetString ()
     |> equals "Darth Vader"
 
     do! closeFromClient session
@@ -106,8 +114,8 @@ let ``A name that no operation has is answered with an error message`` () : Task
     let! messages = receiveUntilTerminal session "1"
 
     let error = List.exactlyOne messages
-    typeOf error |> equals "error"
-    let payload = payloadOf error
+    error.Type |> equals "error"
+    let payload = wantValueSome error.Payload
     payload[0].GetProperty("message").GetString ()
     |> equals "The document has no operation named 'B'."
 
@@ -119,13 +127,16 @@ let ``A request error is sent as an error message`` () : Task = task {
     let session = start ()
     use _ = session.Scope
     do! initialize session
+
     subscribe session "1" """{ hero(id: "1000") { nope } }"""
     let! messages = receiveUntilTerminal session "1"
+
     let error = List.exactlyOne messages
-    typeOf error |> equals "error"
-    let payload = payloadOf error
+    error.Type |> equals "error"
+    let payload = wantValueSome error.Payload
     payload.ValueKind |> equals JsonValueKind.Array
     Assert.Contains ("nope", payload[0].GetProperty("message").GetString ())
+
     do! closeFromClient session
 }
 
@@ -140,8 +151,8 @@ let ``A syntax error is sent as an error message with its place`` (query : strin
     let! messages = receiveUntilTerminal session "1"
 
     let error = List.exactlyOne messages
-    typeOf error |> equals "error"
-    Assert.Single ((payloadOf error).EnumerateArray ())
+    error.Type |> equals "error"
+    Assert.Single ((wantValueSome error.Payload).EnumerateArray ())
     |> assertSyntaxErrorJson query line column
 
     do! closeFromClient session
@@ -156,6 +167,7 @@ let ``A duplicate subscription id closes the connection with 4409`` () : Task = 
     let session = start ()
     use _ = session.Scope
     do! initialize session
+
     subscribe session "1" """subscription { watchMoon(id: "1") { id isMoon } }"""
     subscribe session "1" """subscription { watchMoon(id: "2") { id isMoon } }"""
     do! waitForTask timeout "The connection did not end after the duplicate subscription id" session.Run
@@ -168,11 +180,14 @@ let ``Client complete cancels the subscription and frees its id`` () : Task = ta
     let session = start ()
     use _ = session.Scope
     do! initialize session
+
     subscribe session "1" """subscription { watchMoon(id: "1") { id isMoon } }"""
     session.Socket.EnqueueText """{"id":"1","type":"complete"}"""
     subscribe session "1" """{ hero(id: "1000") { name } }"""
     let! messages = receiveUntilTerminal session "1"
-    messages |> List.map typeOf |> equals [ "next"; "complete" ]
+
+    messages |> List.map _.Type |> equals [ "next"; "complete" ]
+
     do! closeFromClient session
 }
 
@@ -181,10 +196,12 @@ let ``A query with defer delivers the incremental payloads then complete`` () : 
     let session = start ()
     use _ = session.Scope
     do! initialize session
+
     subscribe session "1" """{ hero(id: "1000") { name homePlanet @defer } }"""
     let! messages = receiveUntilTerminal session "1"
-    messages |> List.map typeOf |> equals [ "next"; "next"; "next"; "next"; "complete" ]
-    let payloads = messages |> List.filter (fun message -> typeOf message = "next") |> List.map payloadOf
+
+    messages |> List.map _.Type |> equals [ "next"; "next"; "next"; "next"; "complete" ]
+    let payloads = messages |> List.filter (fun message -> message.Type = "next") |> List.map (fun message -> wantValueSome message.Payload)
     let initial = List.head payloads
     Assert.True (initial.GetProperty("hasNext").GetBoolean (), "The initial payload must have hasNext true")
     initial.GetProperty("data").GetProperty("hero").GetProperty("homePlanet").ValueKind |> equals JsonValueKind.Null
@@ -193,6 +210,7 @@ let ``A query with defer delivers the incremental payloads then complete`` () : 
     Assert.False (hasProperty "data" final, "The final payload must not carry data")
     let delivered = payloads |> List.find (hasProperty "incremental")
     Assert.Contains ("Tatooine", (delivered.GetProperty("incremental")[0]).GetProperty("data").GetRawText ())
+
     do! closeFromClient session
 }
 
@@ -201,7 +219,9 @@ let ``Closing the connection cancels a running subscription`` () : Task = task {
     let session = start ()
     use _ = session.Scope
     do! initialize session
+
     subscribe session "1" """subscription { watchMoon(id: "1") { id isMoon } }"""
+
     do! closeFromClient session
     session.Socket.ServerCloseStatus |> equals (ValueSome WebSocketCloseStatus.NormalClosure)
 }
@@ -211,6 +231,7 @@ let ``A close reason that does not fit into a close frame is cut between two cha
     let session = start ()
     use _ = session.Scope
     do! initialize session
+
     // Of the 123 bytes a reason can have, the start of this one leaves 102 for the id, whose characters take four each
     let emoji = "\U0001F600"
     let longId = String.replicate 100 emoji

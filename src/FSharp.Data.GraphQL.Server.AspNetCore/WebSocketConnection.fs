@@ -144,8 +144,8 @@ type internal GraphQLWebSocketConnection<'Root>
 
     // The client messages, from the reader loop to the control loop. Bounded, so that a client sending faster than the
     // control loop handles its messages cannot make the connection queue them without limit: the reader waits for room.
-    // Completed by the reader once the client can send no more, and after the control loop stops, which fails a write the
-    // reader is waiting on instead of leaving it waiting forever.
+    // It is completed in two cases: by the reader, once the client can send no more, and by the connection, after its control
+    // loop has stopped. The latter fails a write that the reader is waiting on, which would otherwise wait forever.
     let inbox =
         Channel.CreateBounded<ConnectionEvent>(
             BoundedChannelOptions (
@@ -225,7 +225,15 @@ type internal GraphQLWebSocketConnection<'Root>
         let! queueMessage = preparation
         queueMessage ()
     }
+
+    /// <summary>Queues the close of the socket with a close code of the protocol, after everything that is queued already.</summary>
+    /// <param name="code">The close code, one of <see cref="CustomWebSocketStatus"/> or of <see cref="WebSocketCloseStatus"/>.</param>
+    /// <param name="description">The reason the client gets with the code.</param>
     let closeWith (code : int) (description : string) = outbound.Close (enum<WebSocketCloseStatus> code, description)
+
+    /// <summary>
+    /// Queues the close of the socket with <see cref="WebSocketCloseStatus.NormalClosure"/>, after everything that is queued already.
+    /// </summary>
     let closeNormally () = outbound.Close (WebSocketCloseStatus.NormalClosure, "Normal Closure")
 
     let logMessageReceived (optionalPayload : 'Payload voption) (messageName : string) =

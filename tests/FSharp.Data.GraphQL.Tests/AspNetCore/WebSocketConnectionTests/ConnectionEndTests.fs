@@ -40,8 +40,8 @@ let ``A connection that ends while its client still reads sends what waits and c
 
     lifetime.Cancel ()
     session.Socket.ResumeSends ()
-    use! pong = receive session
-    Assert.Equal ("pong", typeOf pong)
+    let! pong = receive session
+    Assert.Equal ("pong", pong.Type)
     do! session.Run.WaitAsync timeout
     Assert.Equal (ValueSome WebSocketCloseStatus.NormalClosure, session.Socket.ServerCloseStatus)
     Assert.Equal (WebSocketState.Closed, session.Socket.State)
@@ -63,8 +63,8 @@ let ``The message handled when the connection ends is still answered before the 
 
     lifetime.Cancel ()
     gate.SetResult ()
-    use! pong = receive session
-    Assert.Equal ("pong", typeOf pong)
+    let! pong = receive session
+    Assert.Equal ("pong", pong.Type)
     do! session.Run.WaitAsync timeout
     Assert.Equal (ValueSome WebSocketCloseStatus.NormalClosure, session.Socket.ServerCloseStatus)
 }

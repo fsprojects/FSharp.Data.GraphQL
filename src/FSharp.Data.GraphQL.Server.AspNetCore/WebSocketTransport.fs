@@ -2,6 +2,7 @@ namespace FSharp.Data.GraphQL.Server.AspNetCore
 
 open System
 open System.Buffers
+open System.Collections.Immutable
 open System.Diagnostics
 open System.Net.WebSockets
 open System.Text
@@ -76,15 +77,15 @@ type internal WebSocketMessageReader
     /// <summary>
     /// Deserializes the JSON of a client message into a protocol message, or the protocol failure the message is rejected with.
     /// </summary>
-    member _.Deserialize (json : byte array) : Result<ClientMessage, ClientMessageProtocolFailure> =
+    member _.Deserialize (json : ImmutableArray<byte>) : Result<ClientMessage, ClientMessageProtocolFailure> =
         try
-            Ok (JsonSerializer.Deserialize (ReadOnlySpan<byte> json, clientMessageTypeInfo))
+            Ok (JsonSerializer.Deserialize (json.AsSpan (), clientMessageTypeInfo))
         with
         | :? InvalidWebsocketMessageException as ex ->
             logger.LogError (ex, "Invalid websocket message")
             Error (InvalidMessage (CustomWebSocketStatus.InvalidMessage, ex.Message.ToString ()))
         | :? JsonException as ex when logger.IsEnabled (LogLevel.Trace) ->
-            logger.LogError (ex, "Cannot deserialize WebSocket message:\n{payload}", Encoding.UTF8.GetString json)
+            logger.LogError (ex, "Cannot deserialize WebSocket message:\n{payload}", Encoding.UTF8.GetString (json.AsSpan ()))
             invalidJsonInClientMessageError
         | :? JsonException as ex ->
             logger.LogError (ex, "Cannot deserialize WebSocket message")
@@ -109,7 +110,7 @@ type internal WebSocketMessageReader
     /// protocol failure of a message over the maximum size. The message is deserialized by <see cref="Deserialize"/> when it is handled,
     /// so that a message waiting to be handled holds no more memory than its bytes.
     /// </summary>
-    member _.ReceiveAsync () : Task<Result<byte array voption, ClientMessageProtocolFailure>> = task {
+    member _.ReceiveAsync () : Task<Result<ImmutableArray<byte> voption, ClientMessageProtocolFailure>> = task {
         let buffer = ArrayPool.Shared.Rent readBufferSize
         try
             use completeMessage = new PooledList<byte> ()
@@ -141,7 +142,7 @@ type internal WebSocketMessageReader
                         |> Encoding.UTF8.GetString
                     logger.LogInformation ("-> Request: {request}", message)
                 if completeMessage.Span.ContainsAnyExcept 0uy then
-                    return Ok (ValueSome (completeMessage.Span.ToArray ()))
+                    return Ok (ValueSome (ImmutableArray.Create<byte> completeMessage.Span))
                 else
                     return Ok ValueNone
         finally
@@ -321,7 +322,7 @@ type internal WebSocketMessageSender
                                 let isLast = sent + count = json.Length
                                 do!
                                     socket.SendAsync (
-                                        ArraySegment<byte> (json, sent, count),
+                                        json.AsMemory().Slice (sent, count),
                                         WebSocketMessageType.Text,
                                         endOfMessage = isLast,
                                         cancellationToken = sendCancellation
