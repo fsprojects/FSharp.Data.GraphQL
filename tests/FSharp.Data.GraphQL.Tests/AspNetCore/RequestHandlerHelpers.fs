@@ -11,6 +11,7 @@ open System.Text.Json.Serialization
 open System.Threading
 open System.Threading.Tasks
 open Microsoft.AspNetCore.Http
+open Microsoft.AspNetCore.Http.Features
 open Microsoft.Extensions.DependencyInjection
 open Xunit
 
@@ -65,6 +66,9 @@ type CountingStream (content : byte array) =
         bytesRead <- bytesRead + int64 read
         read
 
+/// A request body of the text that can be read again
+let bodyStream (body : string) : Stream = new MemoryStream (Encoding.UTF8.GetBytes body)
+
 // Handlers
 
 /// <summary>
@@ -110,6 +114,22 @@ let createHandler<'Handler when 'Handler :> GraphQLRequestHandler<Root> and 'Han
     struct (handler, concreteHandler, scope)
 
 // Responses
+
+/// <summary>
+/// The response of a request without a server. The server runs the callbacks of a completed response, with which ASP.NET Core
+/// deletes the temporary files of the body, and here <see cref="IDisposable.Dispose"/> does.
+/// </summary>
+type CompletingResponseFeature () =
+    inherit HttpResponseFeature ()
+
+    let callbacks = ResizeArray<struct (Func<obj, Task> * obj)> ()
+
+    override _.OnCompleted (callback, state) = callbacks.Add (struct (callback, state))
+
+    interface IDisposable with
+        member _.Dispose () =
+            for struct (callback, state) in Seq.rev callbacks do
+                callback.Invoke(state).GetAwaiter().GetResult()
 
 /// <summary>
 /// Executes the handler's result against its <see cref="HttpContext"/>, as the Giraffe and Oxpecker endpoints do, and returns
