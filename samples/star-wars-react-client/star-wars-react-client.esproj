@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.VisualStudio.JavaScript.Sdk/1.0.7845509">
+  <PropertyGroup>
+    <StartupCommand>npm run dev</StartupCommand>
+    <!-- "npm run dev" and "npm run build" install the npm packages themselves, so nobody needs Node.js to build the F# projects and to run their tests -->
+    <ShouldRunNpmInstall>false</ShouldRunNpmInstall>
+    <!-- Allows the build (or compile) script located on package.json to run on Build -->
+    <ShouldRunBuildScript>false</ShouldRunBuildScript>
+    <!-- Folder where production build objects will be placed -->
+    <BuildOutputFolder>$(MSBuildProjectDirectory)\dist</BuildOutputFolder>
+    <!-- Packages.props adds FSharp.Core to every project, and NuGet cannot restore it for a JavaScript project -->
+    <EnableCentralPackageVersions>false</EnableCentralPackageVersions>
+  </PropertyGroup>
+</Project>

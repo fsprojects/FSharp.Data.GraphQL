@@ -6,6 +6,16 @@
     <RootNamespace>FSharp.Data.GraphQL.Samples.StarWarsApi</RootNamespace>
   </PropertyGroup>
 
+  <PropertyGroup Label="WebClient">
+    <!-- The launch profiles "http" and "https" start the web client together with the API through Microsoft.AspNetCore.SpaProxy -->
+    <SpaRoot>..\star-wars-react-client\</SpaRoot>
+    <SpaProxyLaunchCommand>npm run dev</SpaProxyLaunchCommand>
+    <!-- The API redirects the path of this address to the web client. The path cannot be "/", where the API answers GraphQL requests -->
+    <SpaProxyServerUrl>http://localhost:8090/index.html</SpaProxyServerUrl>
+    <!-- The first start installs the npm packages, which can take longer than the default of 120 seconds -->
+    <SpaProxyTimeoutInSeconds>300</SpaProxyTimeoutInSeconds>
+  </PropertyGroup>
+
   <ItemGroup Label="PackageReferences">
     <PackageReference Include="FSharp.Control.TaskSeq" />
     <PackageReference Include="FsToolkit.ErrorHandling" />
@@ -32,6 +42,11 @@
     <ProjectReference Include="..\..\src\FSharp.Data.GraphQL.Server.Relay\FSharp.Data.GraphQL.Server.Relay.fsproj" />
     <ProjectReference Include="..\..\src\FSharp.Data.GraphQL.Server\FSharp.Data.GraphQL.Server.fsproj" />
     <ProjectReference Include="..\..\src\FSharp.Data.GraphQL.Shared\FSharp.Data.GraphQL.Shared.fsproj" />
+  </ItemGroup>
+
+  <ItemGroup Label="WebClient">
+    <PackageReference Include="Microsoft.AspNetCore.SpaProxy" />
+    <ProjectReference Include="$(SpaRoot)star-wars-react-client.esproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
 
 </Project>

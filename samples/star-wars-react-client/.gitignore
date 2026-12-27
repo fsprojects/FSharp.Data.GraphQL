@@ -1,0 +1,4 @@
+dist
+
+# The .gitignore of the repository leaves out everything in .vscode
+!.vscode/launch.json

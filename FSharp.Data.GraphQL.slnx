@@ -36,6 +36,10 @@
     <Project Path="samples/chat-app/server/chat-app.fsproj" />
     <Project Path="samples/relay-book-store/relay-book-store.fsproj" />
     <Project Path="samples/star-wars-api/star-wars-api.fsproj" />
+    <Project Path="samples/star-wars-react-client/star-wars-react-client.esproj">
+      <Build />
+      <Deploy />
+    </Project>
   </Folder>
   <Folder Name="/samples/client-provider/">
     <File Path="samples/client-provider/field_aliases.fsx" />
@@ -70,35 +74,6 @@
     <File Path="samples/client-provider/file-upload/server/resolvers.mjs" />
     <File Path="samples/client-provider/file-upload/server/server.mjs" />
     <File Path="samples/client-provider/file-upload/server/types.mjs" />
-  </Folder>
-  <Folder Name="/samples/graphiql-client/">
-    <File Path="samples/graphiql-client/.babelrc" />
-    <File Path="samples/graphiql-client/index.html" />
-    <File Path="samples/graphiql-client/index.jsx" />
-    <File Path="samples/graphiql-client/package-lock.json" />
-    <File Path="samples/graphiql-client/package.json" />
-    <File Path="samples/graphiql-client/webpack.config.js" />
-  </Folder>
-  <Folder Name="/samples/relay-modern-starter-kit/">
-    <File Path="samples/relay-modern-starter-kit/.babelrc" />
-    <File Path="samples/relay-modern-starter-kit/index.html" />
-    <File Path="samples/relay-modern-starter-kit/package.json" />
-    <File Path="samples/relay-modern-starter-kit/server.fsx" />
-    <File Path="samples/relay-modern-starter-kit/webpack.config.js" />
-    <File Path="samples/relay-modern-starter-kit/yarn.lock" />
-  </Folder>
-  <Folder Name="/samples/relay-modern-starter-kit/data/">
-    <File Path="samples/relay-modern-starter-kit/data/schema.json" />
-  </Folder>
-  <Folder Name="/samples/relay-modern-starter-kit/scripts/">
-    <File Path="samples/relay-modern-starter-kit/scripts/jsonToGraphql.js" />
-  </Folder>
-  <Folder Name="/samples/relay-modern-starter-kit/src/">
-    <File Path="samples/relay-modern-starter-kit/src/app.jsx" />
-    <File Path="samples/relay-modern-starter-kit/src/relayEnvironment.js" />
-  </Folder>
-  <Folder Name="/samples/relay-modern-starter-kit/src/components/">
-    <File Path="samples/relay-modern-starter-kit/src/components/user.jsx" />
   </Folder>
   <Folder Name="/Solution Items/">
     <File Path=".editorconfig" />

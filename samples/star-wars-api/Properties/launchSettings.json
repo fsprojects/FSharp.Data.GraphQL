@@ -22,14 +22,11 @@
       "commandName": "Project",
       "dotnetRunMessages": true,
       "launchBrowser": true,
-      //#if (EnableOpenAPI)
-      "launchUrl": "",
-      //#else
-      "launchUrl": "nitro",
-      //#endif
+      "launchUrl": "index.html",
       "applicationUrl": "http://localhost:8086",
       "environmentVariables": {
-        "ASPNETCORE_ENVIRONMENT": "Development"
+        "ASPNETCORE_ENVIRONMENT": "Development",
+        "ASPNETCORE_HOSTINGSTARTUPASSEMBLIES": "Microsoft.AspNetCore.SpaProxy"
       }
     },
     //#endif
@@ -38,17 +35,24 @@
       "commandName": "Project",
       "dotnetRunMessages": true,
       "launchBrowser": true,
-      //#if (EnableOpenAPI)
-      "launchUrl": "",
-      //#else
-      "launchUrl": "nitro",
-      //#endif
+      "launchUrl": "index.html",
       "applicationUrl": "https://localhost:8087;http://localhost:8086",
+      "environmentVariables": {
+        "ASPNETCORE_ENVIRONMENT": "Development",
+        "ASPNETCORE_HOSTINGSTARTUPASSEMBLIES": "Microsoft.AspNetCore.SpaProxy"
+      }
+    },
+    //#endif
+    "API only": {
+      "commandName": "Project",
+      "dotnetRunMessages": true,
+      "launchBrowser": true,
+      "launchUrl": "nitro",
+      "applicationUrl": "http://localhost:8086",
       "environmentVariables": {
         "ASPNETCORE_ENVIRONMENT": "Development"
       }
     },
-    //#endif
     "IIS Express": {
       "commandName": "IISExpress",
       "launchBrowser": true,
