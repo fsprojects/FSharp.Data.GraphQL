@@ -474,7 +474,9 @@ and ISchema =
     interface
         inherit seq<NamedDef>
 
-        /// Map of defined types by their names.
+        /// Map of defined types by their names. It must be the same instance until the schema changes, and a new one after that,
+        /// while the scalars and the custom input types of the instances already returned stay as they are: validation results
+        /// are cached for the instance, as they are for the one of the introspection.
         abstract TypeMap : TypeMap
 
         /// A query root object. Defines all top level fields,

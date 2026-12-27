@@ -176,6 +176,26 @@ let ``Schema that changes before the validation does not get its result cached f
     |> ensureAccepted "the document after the argument got the scalar that accepts a Boolean literal"
 
 [<Fact>]
+let ``Result for a schema caught in the middle of a change is not served before or after the change`` () =
+    let intSchema = scalarSchema "Number" InputLiteralKinds.Int
+    let booleanSchema = scalarSchema "Flag" InputLiteralKinds.Boolean
+    let introspected = ref (intSchema :> ISchema)
+    let types = ref (intSchema :> ISchema)
+    let executor = Executor (replaceableSchema intSchema introspected types)
+    let document = parse "{ f(x: true) }"
+
+    // What a request gets that reads the introspection before the change and the types after it: the scalar of the introspection
+    // is not among the types, so any literal is accepted for it
+    types.Value <- booleanSchema
+    executor.CreateExecutionPlan document
+    |> ensureAccepted "a Boolean literal for a scalar that is not among the types"
+
+    // What a request gets that read both before the change
+    types.Value <- intSchema
+    executor.CreateExecutionPlan document
+    |> ensureRejected "a Boolean literal for the scalar that accepts an Int literal only"
+
+[<Fact>]
 let ``Executor validates against the current introspected schema`` () =
     let schema = createSchema (Define.Input ("x", Nullable IntType)) :> ISchema<unit>
     let current = ref (schema :> ISchema)

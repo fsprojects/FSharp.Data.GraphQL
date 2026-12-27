@@ -206,17 +206,16 @@ type Executor<'Root>
                         )]
                 do!
                     // The document itself is the key, not its documentId: that is a hash code, which another document can share.
-                    // The cache identifies the schema by its instance and by that of its introspection, which it can replace
-                    // when it changes, instead of hashing the whole of it, so executors that share a cache never take the results
-                    // of each other's schemas. The result depends on the number of errors that it reports as well, so executors
-                    // with different limits do not get the results of each other either
-                    // What the validation uses of the schema is read here, once: if the schema changed between the key and the
-                    // validation, the result for the new introspection, or for the old one with the new types, would be cached for
-                    // the old introspection. The introspection is read first: if the schema changes right after that, the result is
-                    // cached for the old introspection, which no later request looks up
+                    // The cache identifies the schema by the instances of its introspection and of its types, which it replaces when
+                    // it changes, instead of hashing the whole of it, so executors that share a cache never take the results of each
+                    // other's schemas. The result depends on the number of errors that it reports as well, so executors with
+                    // different limits do not get the results of each other either.
+                    // Both are read here, once, and are all that the validation gets of the schema, so the key always names what
+                    // the document is validated against. If the schema changes between the two reads, the result for the old
+                    // introspection with the new types is cached for just that combination
                     let introspection = schema.Introspected
                     let typeMap = schema.TypeMap
-                    let key = ValidationResultKey (schema, introspection, ast, maxValidationErrors)
+                    let key = ValidationResultKey (introspection, typeMap, ast, maxValidationErrors)
                     let producer =
                         fun () -> Validation.Ast.validateDocumentAgainstSchemaWithMaxErrors maxValidationErrors introspection typeMap ast
                     validationCache.GetOrAdd producer key
