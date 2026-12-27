@@ -8,7 +8,6 @@ open System
 open System.Collections.Generic
 open System.Globalization
 open System.Text
-open System.Text.Json.Serialization
 open FParsec
 open FSharp.Data.GraphQL.Ast
 open FsToolkit.ErrorHandling
@@ -558,10 +557,8 @@ let internal tryFindNestingViolation (maxDepth : int) (query : string) : struct 
     violation
 
 /// The request error of a document that is not valid GraphQL, with the place that the message names
-let private syntaxError (message : string) (line : int) (column : int) = {
-    GQLProblemDetails.CreateWithKind (message, ErrorKind.Syntax) with
-        Locations = Include [ { Line = line; Column = column } ]
-}
+let private syntaxError (message : string) (line : int) (column : int) =
+    GQLProblemDetails.CreateWithKind (message, ErrorKind.Syntax, locations = [ { Line = line; Column = column } ])
 
 /// Formats the nesting violation the way FParsec formats a syntax error
 let private nestingError (struct (line : int, column : int)) =

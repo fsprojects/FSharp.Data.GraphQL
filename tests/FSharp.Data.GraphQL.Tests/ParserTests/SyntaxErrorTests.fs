@@ -3,7 +3,6 @@ module FSharp.Data.GraphQL.Tests.ParserTests.SyntaxErrorTests
 
 open System
 open System.Text.Json
-open System.Text.Json.Serialization
 open Xunit
 
 open FSharp.Data.GraphQL
@@ -22,10 +21,12 @@ type SyntaxErrorCases () as cases =
         cases.Add ("{\n  hero(filter: { id: 1, id: 2 }) { name }\n}", 2, 32)
 
 /// The request error that is expected for a document that the parser rejects at the given place
-let syntaxErrorOf (query : string) (line : int) (column : int) = {
-    GQLProblemDetails.CreateWithKind (tryParse query |> wantError, ErrorKind.Syntax) with
-        Locations = Include [ { Line = line; Column = column } ]
-}
+let syntaxErrorOf (query : string) (line : int) (column : int) =
+    GQLProblemDetails.CreateWithKind (
+        tryParse query |> wantError,
+        ErrorKind.Syntax,
+        locations = [ { Line = line; Column = column } ]
+    )
 
 /// Checks the request error of a document that the parser rejects at the given place as a client gets it
 let assertSyntaxErrorJson (query : string) (line : int) (column : int) (error : JsonElement) =
