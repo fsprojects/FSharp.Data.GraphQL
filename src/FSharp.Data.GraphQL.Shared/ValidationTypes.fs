@@ -97,24 +97,6 @@ module internal ErrorLimit =
             member _.Dispose () = scopes.Value <- previous
         }
 
-    /// <summary>
-    /// Whether a check finds no errors, for a check whose errors are not reported.
-    /// </summary>
-    /// <remarks>
-    /// <para>
-    /// The first error decides, so the check stops there: collecting all the errors of a large value to throw them away builds
-    /// as many errors as the value has parts, however few of them validation reports.
-    /// </para>
-    /// <para>
-    /// The check runs in a scope of its own, so that the errors it finds do not exhaust the limit of the validation: that would
-    /// stop the collections that report the errors of the document, which would then be reported without any.
-    /// </para>
-    /// </remarks>
-    /// <param name="check">The check, which is run once.</param>
-    let inline passes ([<InlineIfLambda>] check : unit -> ValidationResult<'Err>) : bool =
-        use _ = within 0
-        (check ()).IsSuccess
-
 module ValidationResult =
 
     let (@@) (res1 : ValidationResult<'Err>) (res2 : ValidationResult<'Err>) : ValidationResult<'Err> =

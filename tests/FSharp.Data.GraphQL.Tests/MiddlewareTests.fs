@@ -5,6 +5,7 @@ open System.Linq
 open System.Collections.Generic
 open System.Collections.Immutable
 open System.Text.Json
+open System.Threading.Tasks
 open Xunit
 open FSharp
 open FSharp.Data.GraphQL
@@ -1539,3 +1540,26 @@ let private executeLeaves (query : string) (variables : string) : IReadOnlyColle
 [<InlineData("query Leaves($name: String) { tree { leaves(filter: { not: { name: $name } }) { name } } }", "{}")>]
 let ``Object list filter: Must return empty filter when there is nothing to filter by`` (query : string, variables : string) =
     Assert.Single (executeLeaves query variables) |> equals ValueNone
+
+let private buildingType =
+    Define.Object<Building>("Building", [ Define.Field ("id", IntType, (fun _ (building : Building) -> building.Id)) ])
+
+/// A root type with a list field
+let private buildingsQueryType =
+    Define.Object<Root>("Query", [ Define.Field ("buildings", ListOf buildingType, (fun _ _ -> Seq.empty)) ])
+
+/// The type of the filter reads its value itself, but the variables in it are checked as those of any other value, even
+/// when the request provides them
+[<Theory>]
+[<InlineData("""query ($id: Int = "bad") { buildings(filter: { id: $id }) { id } }""")>]
+[<InlineData("""query ($id: Int = "bad") { buildings(filter: { and: [ { id: $id } ] }) { id } }""")>]
+let ``Object list filter: Must check the default of a variable used inside a literal filter`` (query : string) : Task = task {
+    let executor = Executor (Schema buildingsQueryType, [ Define.ObjectListFilterMiddleware<Root, Building>(true) ])
+    let id = ImmutableDictionary<string, JsonElement>.Empty.Add ("id", JsonDocument.Parse("2").RootElement)
+
+    let! result = executor.AsyncExecute (query, getMockInputContext, { clientId = 1 }, id)
+
+    ensureRequestError result <| fun errors ->
+        let error = Assert.Single errors
+        equals "Argument field or value named 'id' can not be coerced. It does not match a valid literal representation for the type." error.Message
+}

@@ -2530,6 +2530,26 @@ query booleanArgQueryWithDefault($booleanArg: Boolean = true) {
     let shouldPass = getContext query2 |> Validation.Ast.validateVariableUsagesAllowed
     shouldPass |> equals Success
 
+/// A default of null leaves the variable null, so it is no more a reason to allow the variable than having no default value
+[<Fact>]
+let ``Validation should not take a default value of null for one that lets a nullable variable go where null is not allowed`` () =
+    let query =
+        """query nullDefault($booleanArg: Boolean = null) {
+  arguments {
+    nonNullBooleanArgField(nonNullBooleanArg: $booleanArg)
+  }
+}"""
+
+    let expectedFailureResult =
+        ValidationError [
+            (GQLProblemDetails.CreateValidationFor [ "nullDefault"; "arguments"; "nonNullBooleanArgField" ])
+                "A variable '$booleanArg' can not be used in its reference. The type of the variable definition is not compatible with the type of its reference."
+        ]
+
+    let shouldFail = getContext query |> Validation.Ast.validateVariableUsagesAllowed
+
+    shouldFail |> equals expectedFailureResult
+
 [<Fact>]
 let ``Validation be able to run all validations in a cyclyc reference document`` () =
     let query1 =
