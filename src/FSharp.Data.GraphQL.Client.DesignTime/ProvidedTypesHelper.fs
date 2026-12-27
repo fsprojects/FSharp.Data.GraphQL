@@ -729,7 +729,7 @@ module internal Provider =
                 match name with
                 | null | "" -> None
                 | _ -> Some name
-            #if IS_DESIGNTIME
+#if IS_DESIGNTIME
             let providerKey =
                 { IntrospectionLocation = introspectionLocation
                   CustomHttpHeadersLocation = httpHeadersLocation
@@ -737,7 +737,7 @@ module internal Provider =
                   ResolutionFolder = resolutionFolder
                   ClientQueryValidation = clientQueryValidation
                   ExplicitOptionalParameters = explicitOptionalParameters }
-            #endif
+#endif
             // A provided type creates its delayed members once, even when that fails. A type whose introspection could not be
             // loaded would have no members for as long as it is cached, so it is not kept, and another project, or this one
             // once it is loaded again, gets a new type. Until then the compiler keeps the type that it has got
@@ -745,9 +745,9 @@ module internal Provider =
                 try
                     createMembers ()
                 with _ ->
-                    #if IS_DESIGNTIME
+#if IS_DESIGNTIME
                     ProviderDesignTimeCache.remove providerKey tdef
-                    #endif
+#endif
                     reraise ()
             let maker =
                 lazy
@@ -809,7 +809,7 @@ module internal Provider =
                                     | String query -> query
                                     | File path -> System.IO.File.ReadAllText(path)
                                 let queryAst = Parser.parse query
-                                #if IS_DESIGNTIME
+#if IS_DESIGNTIME
                                 let throwExceptionIfValidationFailed (validationResult : ValidationResult<GQLProblemDetails>) =
                                     let rec formatValidationExceptionMessage(errors : GQLProblemDetails list) =
                                         match errors with
@@ -830,7 +830,7 @@ module internal Provider =
                                     refMaker.Force
                                     |> QueryValidationDesignTimeCache.getOrAdd key
                                     |> throwExceptionIfValidationFailed
-                                #endif
+#endif
                                 let operationName : OperationName voption =
                                     match args.[2] :?> string with
                                     | null | "" ->
@@ -984,9 +984,9 @@ module internal Provider =
                         members
                     ))
                     tdef
-            #if IS_DESIGNTIME
+#if IS_DESIGNTIME
             ProviderDesignTimeCache.getOrAdd providerKey maker.Force)
-            #else
+#else
             maker.Force())
-            #endif
+#endif
         generator

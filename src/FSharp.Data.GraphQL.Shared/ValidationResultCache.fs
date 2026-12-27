@@ -375,24 +375,24 @@ type IValidationResultCache =
 /// </para>
 /// </remarks>
 type MemoryValidationResultCache
-    /// <summary>Creates a cache that holds its entries in the given memory cache.</summary>
+    /// <summary>
+    /// Creates a cache that holds its entries in the given memory cache.
+    /// </summary>
     /// <param name="cache">The memory cache to hold the validation results in, which must have no size limit.</param>
     /// <param name="slidingExpiration">How long an entry stays cached after it was last used.</param>
     (cache : IMemoryCache, slidingExpiration : TimeSpan) =
 
     do
-        match cache with
-        | null -> nullArg (nameof cache)
-        | _ -> ()
+        nullArgCheck (nameof cache) cache |> ignore
         if slidingExpiration <= TimeSpan.Zero then
             raise (ArgumentOutOfRangeException (nameof slidingExpiration, slidingExpiration, "The sliding expiration must be positive."))
 
-    // The validations running now. A memory cache does not run the factory of a key once for concurrent requests, so the
-    // requests for a key share its validation here, and only a finished result is put into the memory cache: a
-    // validation in flight can neither expire nor be evicted, however long it takes and however full the cache is
+    /// The validations running now. A memory cache does not run the factory of a key once for concurrent requests, so the
+    /// requests for a key share its validation here, and only a finished result is put into the memory cache: a
+    /// validation in flight can neither expire nor be evicted, however long it takes and however full the cache is.
     let flights = ConcurrentDictionary<ValidationResultKey, Lazy<ValidationResult<GQLProblemDetails>>> ()
 
-    // Lets tests know that a request holds the validation it is about to run or to wait for
+    /// Lets tests know that a request holds the validation it is about to run or to wait for.
     let mutable flightJoined : unit -> unit = ignore
 
     let tryGet (key : ValidationResultKey) =
