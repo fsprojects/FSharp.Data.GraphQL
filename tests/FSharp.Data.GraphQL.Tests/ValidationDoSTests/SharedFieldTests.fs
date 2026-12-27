@@ -150,13 +150,14 @@ let ``Field merging compares the same pair of fields once however many spreads l
     result |> equals Success
     Assert.InRange (allocated, 0L, allocationBudget)
 
-/// Listing the thousand object types that a selection on the interface can be of, again for each of the fragments in
-/// it, takes gigabytes
+/// Listing the three thousand object types that a selection on the interface can be of, again for each of the fragments in
+/// it or for each of the types that the fragments are on, takes hundreds of megabytes
 [<Fact>]
 let ``Fragment type condition rule lists the object types of an interface once`` () =
+    let typeCount = 3_000
     let field : FieldDef<obj> = Define.Field ("value", IntType, (fun _ _ -> 0))
-    let fragments = String.Join (" ", Seq.replicate 10_000 "... on T0 { id }")
-    let context = getItemsContext (Seq.replicate 1_000 field) $"fragment F on Item {{ %s{fragments} }}"
+    let fragments = String.Join (" ", Seq.init typeCount (fun i -> $"... on T%i{i} {{ id }}"))
+    let context = getItemsContext (Seq.replicate typeCount field) $"fragment F on Item {{ %s{fragments} }}"
 
     let struct (result, allocated) =
         runIsolated (fun () -> allocatedBy (fun () -> validateFragmentSpreadIsPossible context))

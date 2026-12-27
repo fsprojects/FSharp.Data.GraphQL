@@ -240,10 +240,11 @@ let ``Errors of fields nested in each other count against one error limit`` () =
     let context = getContext $"{{ %s{opening}a%s{closing} }}"
     use _ = ErrorLimit.within 5
 
+    // The outermost fields come first, and one error beyond the limit is enough to know that there are too many
     validateArgumentNames context
-    |> errorMessages
-    |> Array.length
-    |> equals 6
+    |> errorsOf
+    |> Array.map errorPath
+    |> equals (Array.init 6 (fun level -> Array.replicate (level + 1) "field"))
 
 [<Fact>]
 let ``Validation reporting fifty thousand errors completes quickly`` () =
