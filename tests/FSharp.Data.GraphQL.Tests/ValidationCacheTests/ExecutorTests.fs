@@ -130,6 +130,27 @@ let ``Schemas that share their introspection do not share validation results`` (
     |> ensureRejected "the document against the scalar that accepts a String literal only"
 
 [<Fact>]
+let ``Schema that changes before the validation does not get its result cached for the old introspection`` () =
+    let intSchema = createSchema (Define.Input ("x", Nullable IntType)) :> ISchema<unit>
+    let booleanSchema = createSchema (Define.Input ("x", Nullable BooleanType)) :> ISchema
+    let current = ref (intSchema :> ISchema)
+    let cache = MemoryValidationResultCache () :> IValidationResultCache
+    // The executor has created the key when it calls the cache, and the cache has not started the validation yet
+    let changingCache = {
+        new IValidationResultCache with
+            member _.GetOrAdd producer key =
+                current.Value <- booleanSchema
+                cache.GetOrAdd producer key
+    }
+    let document = parse "{ f(x: true) }"
+
+    let changingExecutor = Executor (replaceableSchema intSchema current, [], ValueSome changingCache)
+    changingExecutor.CreateExecutionPlan document
+    |> ensureRejected "a Boolean literal for the argument that was an Int one when the key was created"
+    changingExecutor.CreateExecutionPlan document
+    |> ensureAccepted "the document after the argument became a Boolean one"
+
+[<Fact>]
 let ``Executor validates against the current introspected schema`` () =
     let schema = createSchema (Define.Input ("x", Nullable IntType)) :> ISchema<unit>
     let current = ref (schema :> ISchema)

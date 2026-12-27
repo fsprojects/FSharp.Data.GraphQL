@@ -276,10 +276,14 @@ type ValidationResultKey =
 
     /// <summary>Creates the key of the result of validating the document against the schema.</summary>
     /// <param name="schema">The schema the document is validated against.</param>
+    /// <param name="introspection">
+    /// The introspection of the schema that the validation uses. A schema that changes returns another one, so it is read from
+    /// <see cref="Types.ISchema.Introspected"/> once, for both the key and the validation.
+    /// </param>
     /// <param name="document">The validated document.</param>
     /// <param name="maxValidationErrors">The number of errors that the validation of the document reports.</param>
-    new (schema : Types.ISchema, document : Document, maxValidationErrors : int) =
-        ValidationResultKey (SchemaNumbering.numberOf schema, schema.Introspected, document, maxValidationErrors)
+    new (schema : Types.ISchema, introspection : IntrospectionSchema, document : Document, maxValidationErrors : int) =
+        ValidationResultKey (SchemaNumbering.numberOf schema, introspection, document, maxValidationErrors)
 
     /// <summary>
     /// Creates the key of the result of validating the document against a schema that is known by its introspection only,

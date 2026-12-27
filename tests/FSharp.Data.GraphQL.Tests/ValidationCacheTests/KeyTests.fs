@@ -85,13 +85,14 @@ let ``Keys of one document and two schema instances with equal hash codes are di
 let ``Keys of one document and two numbers of reported errors are different`` () =
     let schema = createSchema (Define.Input ("x", Nullable IntType))
     let document = parse "{ f(x: 1) }"
-    let first = ValidationResultKey (schema, document, 5)
-    let second = ValidationResultKey (schema, document, 10)
+    let keyFor maxValidationErrors = ValidationResultKey (schema, introspected schema, document, maxValidationErrors)
+    let first = keyFor 5
+    let second = keyFor 10
     // Only the equality of the keys tells the numbers apart
     Assert.Equal (first.GetHashCode (), second.GetHashCode ())
 
     Assert.NotEqual (first, second)
-    Assert.Equal (first, ValidationResultKey (schema, document, 5))
+    Assert.Equal (first, keyFor 5)
 
 /// <summary>Creates the key of a schema that nothing else refers to, with a weak reference to the schema</summary>
 [<MethodImpl(MethodImplOptions.NoInlining)>]

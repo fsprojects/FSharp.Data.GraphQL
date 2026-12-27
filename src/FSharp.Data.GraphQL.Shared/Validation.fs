@@ -248,8 +248,14 @@ module Ast =
         /// Gets the information about a schema along with the definitions of its types, so that the literals of a custom scalar
         /// are checked against the ones that it declares in <see cref="ScalarDef.AcceptedLiterals"/>.
         /// </summary>
-        static member FromSchema (schema : ISchema) = {
-            SchemaInfo.FromIntrospectionSchema schema.Introspected with
+        static member FromSchema (schema : ISchema) : SchemaInfo = SchemaInfo.FromSchema (schema, schema.Introspected)
+
+        /// <summary>
+        /// Does what the other overload does with an introspection that the caller has already read from the schema, which can
+        /// return another one the next time.
+        /// </summary>
+        static member internal FromSchema (schema : ISchema, introspection : IntrospectionSchema) : SchemaInfo = {
+            SchemaInfo.FromIntrospectionSchema introspection with
                 TypeMap = ValueSome schema.TypeMap
         }
 
@@ -4110,14 +4116,20 @@ module Ast =
 
     /// <summary>
     /// Does what <see cref="validateDocumentWithMaxErrors"/> does and also checks the literals of a custom scalar against the
-    /// ones that it declares in <see cref="ScalarDef.AcceptedLiterals"/>.
+    /// ones that it declares in <see cref="ScalarDef.AcceptedLiterals"/>. The caller reads the introspection from the schema, so
+    /// that it knows which one the result is for.
     /// </summary>
-    let internal validateDocumentAgainstSchemaWithMaxErrors (maxErrors : int) (schema : ISchema) (ast : Document) =
+    let internal validateDocumentAgainstSchemaWithMaxErrors
+        (maxErrors : int)
+        (schema : ISchema)
+        (introspection : IntrospectionSchema)
+        (ast : Document)
+        =
         validateWithinLimits
             DocumentLimitsDefaults.MaxRecursiveSelections
             DocumentLimitsDefaults.MaxNestingDepth
             maxErrors
-            (fun () -> SchemaInfo.FromSchema schema)
+            (fun () -> SchemaInfo.FromSchema (schema, introspection))
             ast
 
     /// <summary>
@@ -4134,4 +4146,4 @@ module Ast =
     /// <see cref="ScalarDef.AcceptedLiterals"/>.
     /// </summary>
     let validateDocumentAgainstSchema (schema : ISchema) (ast : Document) =
-        validateDocumentAgainstSchemaWithMaxErrors DocumentLimitsDefaults.MaxValidationErrors schema ast
+        validateDocumentAgainstSchemaWithMaxErrors DocumentLimitsDefaults.MaxValidationErrors schema schema.Introspected ast
