@@ -293,6 +293,10 @@ let ``A syntax error is sent as an error message with its place`` (query : strin
     |> assertSyntaxErrorJson query line column
 
     do! closeFromClient session
+
+    // The error is the last message of the operation: the protocol allows no complete after it
+    let hasMore, message = session.Socket.Sent.TryRead ()
+    Assert.False (hasMore, $"Expected no message after the error, but got: %s{message}")
 }
 
 [<Fact>]

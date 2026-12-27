@@ -270,6 +270,7 @@ let ``POST request with a syntax error is answered with status 400 and a request
     use response = JsonDocument.Parse (body.ToArray ())
     let hasData, _ = response.RootElement.TryGetProperty "data"
     Assert.False (hasData, "A request error must have no data")
+    Assert.Equal (DocumentIds.NoDocument, response.RootElement.GetProperty("documentId").GetInt32 ())
     Assert.Single (response.RootElement.GetProperty("errors").EnumerateArray ())
     |> assertSyntaxErrorJson query line column
 }
