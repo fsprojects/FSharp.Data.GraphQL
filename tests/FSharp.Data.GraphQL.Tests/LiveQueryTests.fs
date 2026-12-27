@@ -24,6 +24,9 @@ type Planet = {
     interface INamed with
         member planet.Name = planet.Name
 
+/// An object of another type than the schema declares for the planet, as an application can publish
+type PlanetDto = { Id : string; Name : string }
+
 type Body =
     | PlanetBody of Planet
     | StarBody of Star
@@ -94,6 +97,7 @@ let QueryType =
         "Query",
         [
             Define.Field ("planet", PlanetType, fun _ () -> deathStar)
+            Define.Field ("unexplored", PlanetType, fun _ () -> { deathStar with IsMoon = None; Star = None })
             Define.Field ("planets", ListOf PlanetType, fun _ () -> [ deathStar ])
             Define.Field ("named", NamedType, fun _ () -> deathStar :> INamed)
             Define.Field ("body", BodyType, fun _ () -> PlanetBody deathStar)
@@ -183,6 +187,36 @@ let ``A live nullable field is updated with null`` () =
         liveUpdate (createExecutor ()) "Planet" "isMoon" published "{ planet { isMoon @live } }"
 
     Assert.Equal ("null", value)
+
+[<Theory>]
+[<InlineData("{ unexplored { isMoon @live } }", "isMoon", """["unexplored","isMoon"]""", "true")>]
+[<InlineData("{ unexplored { star @live { name } } }", "star", """["unexplored","star"]""", """{"name":"Kepler"}""")>]
+let ``A live field that is null at first is updated with its value``
+    (query : string, fieldName : string, expectedPath : string, expectedValue : string)
+    =
+    let struct (path, value) = liveUpdate (createExecutor ()) "Planet" fieldName moon query
+
+    Assert.Equal (expectedPath, path)
+    Assert.Equal (expectedValue, value)
+
+[<Fact>]
+let ``A live nullable field is updated with a value that is not wrapped in an option`` () =
+    let struct (executor, provider) = createExecutor ()
+    provider.Register (planetSubscription "isMoon" (fun planet -> box planet.IsMoon.Value))
+
+    let struct (_, value) =
+        liveUpdate (struct (executor, provider)) "Planet" "isMoon" moon "{ planet { isMoon @live } }"
+
+    Assert.Equal ("true", value)
+
+[<Fact>]
+let ``LiveQueryMiddleware updates a live field from a published object of another type`` () =
+    let published : PlanetDto = { Id = deathStar.Id; Name = "Moon" }
+
+    let struct (_, value) =
+        liveUpdate (createMiddlewareExecutor ()) "Planet" "name" published "{ planet { name @live } }"
+
+    Assert.Equal ("\"Moon\"", value)
 
 [<Theory>]
 [<InlineData("{ planet { name @live } }", "Planet", "name", """["planet","name"]""", "\"Moon\"")>]

@@ -458,7 +458,7 @@ and ILiveFieldSubscriptionProvider =
         abstract member HasSubscribers : string -> string -> bool
         /// Checks if a type and a field is registered in the provider.
         abstract member IsRegistered : string -> string -> bool
-        /// Registers a new live query subscription type, called at schema compilation time.
+        /// Registers a new live query subscription type, called at schema compilation time. Registering a field again replaces its subscription for the queries that subscribe afterwards.
         abstract member AsyncRegister : ILiveFieldSubscription -> Async<unit>
         /// Tries to find a subscription based on the type name and field name.
         abstract member TryFind : string -> string -> ILiveFieldSubscription option

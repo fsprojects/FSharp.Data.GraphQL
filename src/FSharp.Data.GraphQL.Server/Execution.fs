@@ -138,10 +138,6 @@ let private createFieldContext objdef inputContext argDefs ctx (info : Execution
     }
 }
 
-/// Unwraps what a field resolves to: the value of a nullable field is an option, and execution goes on with the
-/// value inside of it
-let private unwrapFieldValue (info : ExecutionInfo) : obj -> obj voption =
-    if info.IsNullable then objectOptionCast else ValueOption.ofObj
 
 let private resolveField (execute : ExecuteField) (ctx : ResolveFieldContext) (parentValue : obj) =
     // A resolver can throw before it returns its value, as an asynchronous resolver throwing instead of returning its
@@ -153,7 +149,11 @@ let private resolveField (execute : ExecuteField) (ctx : ResolveFieldContext) (p
             execute ctx parentValue
         with e ->
             AsyncVal.Failure e
-    value |> AsyncVal.map (unwrapFieldValue ctx.ExecutionInfo)
+    if ctx.ExecutionInfo.IsNullable then
+        value |> AsyncVal.map (objectOptionCast)
+    else
+        value
+        |> AsyncVal.map (fun v -> if isNull v then ValueNone else ValueSome v)
 
 
 type ResolverResult<'T> = Result<'T * IObservable<GQLDeferredResponseContent> voption * GQLProblemDetails list, GQLProblemDetails list>
@@ -763,7 +763,7 @@ and private streamed
         raise
         <| GQLMessageException (ErrorMessages.expectedEnumerableValue ctx.ExecutionInfo.Identifier (value.GetType ()))
 
-and private live (inputContext : InputExecutionContextProvider) (ctx : ResolveFieldContext) (path : FieldPath) (parent : obj) (value : obj) =
+and private live (inputContext : InputExecutionContextProvider) (ctx : ResolveFieldContext) (path : FieldPath) (parent : obj) (value : obj voption) =
     let info = ctx.ExecutionInfo
     // A subscription is registered for a field of an object type by their names, so neither the alias of the field nor
     // the type that the selection was planned on, such as an interface or `Boolean` for a nullable field, tells which one it is
@@ -772,7 +772,14 @@ and private live (inputContext : InputExecutionContextProvider) (ctx : ResolveFi
 
     // The updatedValue is what the subscription projects from the published object: the new value of the field
     let resolveUpdate updatedValue =
-        executeResolvers inputContext ctx path parent (updatedValue |> unwrapFieldValue info |> AsyncVal.wrap)
+        // A subscription of one's own can give the value of a nullable field as it is, not only as an option
+        let updatedValue =
+            if info.IsNullable then
+                toValueOption updatedValue
+            else
+                ValueOption.ofObj updatedValue
+
+        executeResolvers inputContext ctx path parent (updatedValue |> AsyncVal.wrap)
         |> AsyncVal.map (
             ResolverResult.mapValue (fun d -> d.Value)
             >> deferResults path
@@ -789,7 +796,7 @@ and private live (inputContext : InputExecutionContextProvider) (ctx : ResolveFi
             |> Observable.bind resolveUpdate
         | None -> failwithf "No live provider for %s:%s" typeName name
 
-    executeResolvers inputContext ctx path parent (value |> ValueSome |> AsyncVal.wrap)
+    executeResolvers inputContext ctx path parent (value |> AsyncVal.wrap)
     // TODO: Add tests for `Observable.merge deferred updates` correct order
     |> AsyncVal.map (
         Result.map (fun (data, deferred, errs) ->
@@ -821,9 +828,11 @@ and private executeResolvers
 
     /// Run a resolution strategy with the provided context.
     /// This handles all null resolver errors/error propagation.
-    let resolveWith
+    /// A strategy that handles null is run for the null of a nullable field too, which otherwise ends the resolution.
+    let resolveNullableWith
+        (handlesNull : bool)
         (ctx : ResolveFieldContext)
-        (onSuccess : ResolveFieldContext -> FieldPath -> obj -> obj -> AsyncVal<ResolverResult<KeyValuePair<string, obj>>>)
+        (onSuccess : ResolveFieldContext -> FieldPath -> obj -> obj voption -> AsyncVal<ResolverResult<KeyValuePair<string, obj>>>)
         : AsyncVal<ResolverResult<KeyValuePair<string, obj>>> = asyncVal {
         let! resolved = value |> AsyncVal.rescue path ctx.Schema.ParseError
         let additionalErrs =
@@ -835,10 +844,12 @@ and private executeResolvers
             | false, _ -> []
         match resolved with
         | Error errs when ctx.ExecutionInfo.IsNullable -> return Ok (KeyValuePair (name, null), ValueNone, errs @ additionalErrs)
-        | Ok ValueNone when ctx.ExecutionInfo.IsNullable -> return Ok (KeyValuePair (name, null), ValueNone, additionalErrs)
+        | Ok ValueNone when ctx.ExecutionInfo.IsNullable && not handlesNull ->
+            return Ok (KeyValuePair (name, null), ValueNone, additionalErrs)
         | Error errs -> return Error (errs @ additionalErrs)
-        | Ok ValueNone -> return Error ((nullResolverError name path ctx) @ additionalErrs)
-        | Ok (ValueSome v) ->
+        | Ok ValueNone when not ctx.ExecutionInfo.IsNullable ->
+            return Error ((nullResolverError name path ctx) @ additionalErrs)
+        | Ok v ->
             let! onSuccessResult =
                 try
                     onSuccess ctx path parent v
@@ -849,6 +860,13 @@ and private executeResolvers
             | Error errs when ctx.ExecutionInfo.IsNullable -> return Ok (KeyValuePair (name, null), ValueNone, errs @ additionalErrs)
             | Error errs -> return Error (errs @ additionalErrs)
     }
+
+    let resolveWith
+        (ctx : ResolveFieldContext)
+        (onSuccess : ResolveFieldContext -> FieldPath -> obj -> obj -> AsyncVal<ResolverResult<KeyValuePair<string, obj>>>)
+        =
+        // Without a strategy that handles null only a value comes here
+        resolveNullableWith false ctx (fun ctx path parent v -> onSuccess ctx path parent v.Value)
 
     match info.Kind, returnDef with
     // Disabled with `if: false` given through a variable: resolved inline, as if the directive were absent
@@ -871,8 +889,9 @@ and private executeResolvers
         raiseErrors
         <| streamListError innerInfo.Identifier (returnDef.ToString ()) path ctx
     | ResolveLive innerInfo, _ ->
+        // A field that is null at first can get a value later, so its subscription starts for null too
         live inputContext
-        |> resolveWith { ctx with ExecutionInfo = innerInfo }
+        |> resolveNullableWith true { ctx with ExecutionInfo = innerInfo }
     | _ -> direct returnDef inputContext |> resolveWith ctx
 
 

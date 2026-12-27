@@ -109,7 +109,8 @@ type SchemaConfig =
             member _.AsyncRegister (subscription : ILiveFieldSubscription) = async {
                 let key = subscription.TypeName, subscription.FieldName
                 // A later registration replaces the subscription of the field and keeps its subscribers, so that one's
-                // own subscription can replace the one that LiveQueryMiddleware registers for every field
+                // own subscription can replace the one that LiveQueryMiddleware registers for every field. The new one
+                // applies to the queries that subscribe afterwards, a stream that already runs keeps the one it began with
                 match registeredSubscriptions.TryGetValue(key) with
                 | true, (_, channel) -> registeredSubscriptions[key] <- (subscription, channel)
                 | false, _ -> registeredSubscriptions.Add(key, (subscription, new Subject<obj>())) }

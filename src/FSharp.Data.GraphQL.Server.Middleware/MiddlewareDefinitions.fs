@@ -180,19 +180,30 @@ type internal LiveQueryMiddleware (identityNameResolver : IdentityNameResolver) 
             |> Seq.vtryFind (fun property -> property.Name.Equals (fieldName, StringComparison.OrdinalIgnoreCase))
         | property -> ValueSome property
 
-    let makeSubscription (identity : PropertyInfo) (objdef : ObjectDef) (fieldName : string) : LiveFieldSubscription =
-        let project : obj -> obj =
-            match tryFindProperty objdef.Type fieldName with
-            | ValueSome property -> property.GetValue
+    // The property of the type of the schema is found once. A published object can be of another type, such as a DTO,
+    // whose property is then found by its own type
+    let readProperty (objdef : ObjectDef) (fieldName : string) (propertyName : string) : obj -> obj =
+        let declared = tryFindProperty objdef.Type propertyName
+
+        fun source ->
+            let property =
+                match declared with
+                | ValueSome property when objdef.Type.IsInstanceOfType source -> ValueSome property
+                | _ -> tryFindProperty (source.GetType ()) propertyName
+
+            match property with
+            | ValueSome property -> property.GetValue source
             | ValueNone ->
-                // The field computes its value, so only a subscription of one's own can tell it from a published object
-                fun _ ->
-                    failwith
-                        $"The type '%s{objdef.Type.FullName}' has no property for the live field '%s{objdef.Name}.%s{fieldName}', register a subscription for the field with its own projection"
+                // Such as a field that computes its value: only a subscription of one's own can tell it from the object
+                failwith
+                    $"The type '%s{(source.GetType ()).FullName}' has no property for the live field '%s{objdef.Name}.%s{fieldName}', register a subscription for the field with its own projection"
+
+    let makeSubscription (identityName : string) (objdef : ObjectDef) (fieldName : string) : LiveFieldSubscription =
+        let identity = readProperty objdef fieldName identityName
 
         {
-            Filter = (fun x y -> identity.GetValue x = identity.GetValue y)
-            Project = project
+            Filter = (fun x y -> identity x = identity y)
+            Project = readProperty objdef fieldName fieldName
             TypeName = objdef.Name
             FieldName = fieldName
         }
@@ -201,12 +212,14 @@ type internal LiveQueryMiddleware (identityNameResolver : IdentityNameResolver) 
         let provider = ctx.Schema.LiveFieldSubscriptionProvider
 
         for objdef in ctx.TypeMap.OfType<ObjectDef> () do
-            match objdef.Type.GetProperty (identityNameResolver objdef) with
+            let identityName = identityNameResolver objdef
+
+            match objdef.Type.GetProperty identityName with
             | null -> ()
-            | identity ->
+            | _ ->
                 for fieldName in objdef.Fields.Keys do
                     if not (provider.IsRegistered objdef.Name fieldName) then
-                        provider.Register (makeSubscription identity objdef fieldName)
+                        provider.Register (makeSubscription identityName objdef fieldName)
 
         next ctx
 
