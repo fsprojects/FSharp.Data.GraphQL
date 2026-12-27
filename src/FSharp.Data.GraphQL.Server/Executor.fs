@@ -210,12 +210,15 @@ type Executor<'Root>
                     // when it changes, instead of hashing the whole of it, so executors that share a cache never take the results
                     // of each other's schemas. The result depends on the number of errors that it reports as well, so executors
                     // with different limits do not get the results of each other either
-                    // The introspection is read once: if the schema changed between the key and the validation, the result for the
-                    // new introspection would be cached for the old one
+                    // What the validation uses of the schema is read here, once: if the schema changed between the key and the
+                    // validation, the result for the new introspection, or for the old one with the new types, would be cached for
+                    // the old introspection. The introspection is read first: if the schema changes right after that, the result is
+                    // cached for the old introspection, which no later request looks up
                     let introspection = schema.Introspected
+                    let typeMap = schema.TypeMap
                     let key = ValidationResultKey (schema, introspection, ast, maxValidationErrors)
                     let producer =
-                        fun () -> Validation.Ast.validateDocumentAgainstSchemaWithMaxErrors maxValidationErrors schema introspection ast
+                        fun () -> Validation.Ast.validateDocumentAgainstSchemaWithMaxErrors maxValidationErrors introspection typeMap ast
                     validationCache.GetOrAdd producer key
                 let planningCtx =
                     { Schema = schema
