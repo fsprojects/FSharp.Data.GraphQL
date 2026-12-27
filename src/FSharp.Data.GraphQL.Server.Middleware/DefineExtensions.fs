@@ -40,8 +40,11 @@ module DefineExtensions =
             upcast ObjectListFilterMiddleware<'ObjectType, 'ListType>(reportToMetadata)
 
         /// <summary>
-        /// Creates a middleware that turns all the fields of the schema as live fields, being able to
-        /// subscribe to updates by queries using live directive on them.
+        /// <para>Creates a middleware that turns all the fields of the schema as live fields, being able to
+        /// subscribe to updates by queries using live directive on them.</para>
+        /// <para>The new value of a field in a published object is the value of its property that has the name of the
+        /// field, whatever the case of the letters. A field without such a property needs a subscription of its own, which
+        /// replaces the one that the middleware registers.</para>
         /// </summary>
         /// <param name="identityName">
         /// An optional function to resolve the name of the identity field based on the object definition.

@@ -138,6 +138,11 @@ let private createFieldContext objdef inputContext argDefs ctx (info : Execution
     }
 }
 
+/// Unwraps what a field resolves to: the value of a nullable field is an option, and execution goes on with the
+/// value inside of it
+let private unwrapFieldValue (info : ExecutionInfo) : obj -> obj voption =
+    if info.IsNullable then objectOptionCast else ValueOption.ofObj
+
 let private resolveField (execute : ExecuteField) (ctx : ResolveFieldContext) (parentValue : obj) =
     // A resolver can throw before it returns its value, as an asynchronous resolver throwing instead of returning its
     // computation does: that is an error of its own field, like a failed value. Thrown on, it would fail the whole
@@ -148,11 +153,7 @@ let private resolveField (execute : ExecuteField) (ctx : ResolveFieldContext) (p
             execute ctx parentValue
         with e ->
             AsyncVal.Failure e
-    if ctx.ExecutionInfo.IsNullable then
-        value |> AsyncVal.map (objectOptionCast)
-    else
-        value
-        |> AsyncVal.map (fun v -> if isNull v then ValueNone else ValueSome v)
+    value |> AsyncVal.map (unwrapFieldValue ctx.ExecutionInfo)
 
 
 type ResolverResult<'T> = Result<'T * IObservable<GQLDeferredResponseContent> voption * GQLProblemDetails list, GQLProblemDetails list>
@@ -764,25 +765,14 @@ and private streamed
 
 and private live (inputContext : InputExecutionContextProvider) (ctx : ResolveFieldContext) (path : FieldPath) (parent : obj) (value : obj) =
     let info = ctx.ExecutionInfo
-    let name = info.Identifier
+    // A subscription is registered for a field of an object type by their names, so neither the alias of the field nor
+    // the type that the selection was planned on, such as an interface or `Boolean` for a nullable field, tells which one it is
+    let typeName = ctx.ParentType.Name
+    let name = info.Definition.Name
 
-    let rec getObjectName =
-        function
-        | Object objDef -> objDef.Name
-        | Scalar scalarDef -> scalarDef.Name
-        | Enum enumDef -> enumDef.Name
-        | Nullable (Output innerDef) -> getObjectName innerDef
-        | Interface iDef -> iDef.Name
-        | Union uDef ->
-            let resolver = resolveUnionType ctx.Schema.GetPossibleTypes uDef
-            getObjectName (resolver value)
-        | returnDef -> failwithf $"Unexpected value of returnDef: {returnDef}"
-
-    let typeName = getObjectName info.ParentDef
-
-    /// So the updatedValue here is actually the fresh parent.
+    // The updatedValue is what the subscription projects from the published object: the new value of the field
     let resolveUpdate updatedValue =
-        executeResolvers inputContext ctx path parent (updatedValue |> ValueSome |> AsyncVal.wrap)
+        executeResolvers inputContext ctx path parent (updatedValue |> unwrapFieldValue info |> AsyncVal.wrap)
         |> AsyncVal.map (
             ResolverResult.mapValue (fun d -> d.Value)
             >> deferResults path

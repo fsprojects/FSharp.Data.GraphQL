@@ -1,7 +1,9 @@
 namespace FSharp.Data.GraphQL.Server.Middleware
 
+open System
 open System.Collections.Generic
 open System.Collections.Immutable
+open System.Reflection
 open FSharp.Data.GraphQL.Shared
 open FsToolkit.ErrorHandling
 
@@ -170,43 +172,42 @@ type IdentityNameResolver = ObjectDef -> string
 
 type internal LiveQueryMiddleware (identityNameResolver : IdentityNameResolver) =
 
-    let middleware (ctx : SchemaCompileContext) (next : SchemaCompileContext -> unit) =
-        let identity (identityName : string) (x : obj) = x.GetType().GetProperty(identityName).GetValue(x)
-        let project (fieldName : string) (x : obj) = x.GetType().GetProperty(fieldName).GetValue(x)
-        let makeSubscription id typeName fieldName : LiveFieldSubscription = {
-            Filter = (fun x y -> identity id x = identity id y)
-            Project = project fieldName
-            TypeName = typeName
+    // A field is usually named in camel case after the property that holds its value, such as isMoon after IsMoon
+    let tryFindProperty (objectType : Type) (fieldName : string) =
+        match objectType.GetProperty fieldName with
+        | null ->
+            objectType.GetProperties ()
+            |> Seq.vtryFind (fun property -> property.Name.Equals (fieldName, StringComparison.OrdinalIgnoreCase))
+        | property -> ValueSome property
+
+    let makeSubscription (identity : PropertyInfo) (objdef : ObjectDef) (fieldName : string) : LiveFieldSubscription =
+        let project : obj -> obj =
+            match tryFindProperty objdef.Type fieldName with
+            | ValueSome property -> property.GetValue
+            | ValueNone ->
+                // The field computes its value, so only a subscription of one's own can tell it from a published object
+                fun _ ->
+                    failwith
+                        $"The type '%s{objdef.Type.FullName}' has no property for the live field '%s{objdef.Name}.%s{fieldName}', register a subscription for the field with its own projection"
+
+        {
+            Filter = (fun x y -> identity.GetValue x = identity.GetValue y)
+            Project = project
+            TypeName = objdef.Name
             FieldName = fieldName
         }
-        let getObjDefs (def : FieldDef) =
-            let rec helper (acc : ObjectDef list) (def : TypeDef) =
-                match def with
-                | Object objdef ->
-                    if not (acc |> List.exists (fun x -> x.Name = objdef.Name)) then
-                        helper (objdef :: acc) objdef
-                    else
-                        acc
-                | Nullable innerdef -> helper acc innerdef
-                | List innerdef -> helper acc innerdef
-                | Union udef -> (udef.Options |> List.ofArray) @ acc
-                | _ -> []
-            helper [] def.TypeDef
-        ctx.Schema.Query.Fields
-        |> Map.toSeq
-        |> Seq.collect (snd >> getObjDefs)
-        |> Seq.map (fun objdef -> identityNameResolver objdef, objdef)
-        |> Seq.filter (fun (id, objdef) -> not (isNull (objdef.Type.GetProperty (id))))
-        |> Seq.collect (fun (id, objdef) ->
-            objdef.Fields
-            |> Map.toSeq
-            |> Seq.map (
-                snd
-                >> (fun fdef -> makeSubscription id objdef.Name fdef.Name)
-            ))
-        |> Seq.iter (fun x ->
-            if not (ctx.Schema.LiveFieldSubscriptionProvider.IsRegistered x.TypeName x.FieldName) then
-                ctx.Schema.LiveFieldSubscriptionProvider.Register x)
+
+    let middleware (ctx : SchemaCompileContext) (next : SchemaCompileContext -> unit) =
+        let provider = ctx.Schema.LiveFieldSubscriptionProvider
+
+        for objdef in ctx.TypeMap.OfType<ObjectDef> () do
+            match objdef.Type.GetProperty (identityNameResolver objdef) with
+            | null -> ()
+            | identity ->
+                for fieldName in objdef.Fields.Keys do
+                    if not (provider.IsRegistered objdef.Name fieldName) then
+                        provider.Register (makeSubscription identity objdef fieldName)
+
         next ctx
 
     interface IExecutorMiddleware with

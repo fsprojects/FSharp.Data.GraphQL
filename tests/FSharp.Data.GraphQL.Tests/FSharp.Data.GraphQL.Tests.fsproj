@@ -123,6 +123,7 @@
     <Compile Include="ObjectListFilter\TypeCoercionFilterFieldEnumerableTests.fs" />
     <Compile Include="ObjectListFilter\ObjectListFilterEmptyArrayTests.fs" />
     <Compile Include="DeferredTests.fs" />
+    <Compile Include="LiveQueryTests.fs" />
     <Compile Include="SubscriptionTests.fs" />
     <Compile Include="MiddlewareTests.fs" />
     <Compile Include="FileTests.fs" />

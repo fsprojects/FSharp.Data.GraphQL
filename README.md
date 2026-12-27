@@ -459,6 +459,8 @@ let executor = Executor(schema, middleware)
 
 The `IdentityNameResolver` is optional, though. If no resolver function is provided, this default implementation of is used. Also, notifications to subscribers must be done via `Publish` of `ILiveFieldSubscriptionProvider`, like explained above.
 
+The middleware registers every field of each object type that has the identity property. The new value of a live field is the value of the property of the published object that has the name of the field, whatever the case of the letters, so `Publish "Planet" "isMoon" planet` publishes `planet.IsMoon`. A field whose value is computed has no such property: register a subscription of your own for it, which replaces the one of the middleware.
+
 ### Using extensions to build your own middleware
 
 You can use extension methods provided by the `FSharp.Data.GraphQL.Shared` package to help building your own middleware. When making a middleware, often you will need to modify schema definitions to add features to the schema defined by the user code. The `ObjectListFilter` middleware is an example, where all fields that implements lists of a certain type needs to be modified, by accepting an argument called `filter`.

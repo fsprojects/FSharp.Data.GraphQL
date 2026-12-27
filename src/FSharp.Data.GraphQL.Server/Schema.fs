@@ -108,8 +108,11 @@ type SchemaConfig =
                 registeredSubscriptions.ContainsKey(key)
             member _.AsyncRegister (subscription : ILiveFieldSubscription) = async {
                 let key = subscription.TypeName, subscription.FieldName
-                let value = subscription, new Subject<obj>()
-                registeredSubscriptions.Add(key, value) }
+                // A later registration replaces the subscription of the field and keeps its subscribers, so that one's
+                // own subscription can replace the one that LiveQueryMiddleware registers for every field
+                match registeredSubscriptions.TryGetValue(key) with
+                | true, (_, channel) -> registeredSubscriptions[key] <- (subscription, channel)
+                | false, _ -> registeredSubscriptions.Add(key, (subscription, new Subject<obj>())) }
             member _.TryFind (typeName : string) (fieldName : string) =
                 let key = typeName, fieldName
                 match registeredSubscriptions.TryGetValue(key) with
