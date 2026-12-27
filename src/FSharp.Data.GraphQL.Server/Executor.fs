@@ -66,7 +66,10 @@ type ExecutorMiddleware([<Struct>] ?compile, [<Struct>] ?postCompile, [<Struct>]
 /// The execution process can be customized through usage of middlewares.
 /// </summary>
 type Executor<'Root>
-    /// <param name="schema">The schema to compile, and to plan and execute operations on.</param>
+    /// <param name="schema">
+    /// The schema to compile, and to plan and execute operations on. It is compiled once, so a schema that has changed needs a
+    /// new executor.
+    /// </param>
     /// <param name="middlewares">
     /// The middlewares that customize the compilation of the schema, and the planning and the execution of operations.
     /// </param>
@@ -132,6 +135,12 @@ type Executor<'Root>
         match Validation.Types.validateTypeMap schema.TypeMap with
         | Success -> ()
         | ValidationError errors -> raise (GQLMessageException (String.Join("\n", errors)))
+
+    // What documents are validated against. It is read once, like the schema is compiled once: fields and arguments that the
+    // schema got later could pass validation, but would have nothing to execute them. It is not read before the first request,
+    // because the middlewares of an executor that is created later for the same schema can still add arguments to its fields, and
+    // the introspection of a schema is made once
+    let validatedSchema = lazy (struct (schema.Introspected, schema.TypeMap))
 
     let eval (executionPlan: ExecutionPlan, data: 'Root voption, variables: ImmutableDictionary<string, JsonElement>, getInputContext : InputExecutionContextProvider): Async<GQLExecutionResult> =
         let documentId = executionPlan.DocumentId
@@ -206,15 +215,11 @@ type Executor<'Root>
                         )]
                 do!
                     // The document itself is the key, not its documentId: that is a hash code, which another document can share.
-                    // The cache identifies the schema by the instances of its introspection and of its types, which it replaces when
-                    // it changes, instead of hashing the whole of it, so executors that share a cache never take the results of each
-                    // other's schemas. The result depends on the number of errors that it reports as well, so executors with
-                    // different limits do not get the results of each other either.
-                    // Both are read here, once, and are all that the validation gets of the schema, so the key always names what
-                    // the document is validated against. If the schema changes between the two reads, the result for the old
-                    // introspection with the new types is cached for just that combination
-                    let introspection = schema.Introspected
-                    let typeMap = schema.TypeMap
+                    // The cache identifies the schema by the instances of its introspection and of its types, which are all that
+                    // the validation gets of it, instead of hashing the whole of it, so executors that share a cache never take the
+                    // results of each other's schemas. The result depends on the number of errors that it reports as well, so
+                    // executors with different limits do not get the results of each other either
+                    let struct (introspection, typeMap) = validatedSchema.Value
                     let key = ValidationResultKey (introspection, typeMap, ast, maxValidationErrors)
                     let producer =
                         fun () -> Validation.Ast.validateDocumentAgainstSchemaWithMaxErrors maxValidationErrors introspection typeMap ast

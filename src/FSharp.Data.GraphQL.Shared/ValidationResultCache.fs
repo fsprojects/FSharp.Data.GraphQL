@@ -244,13 +244,8 @@ module private SchemaNumbering =
 /// Two keys are equal only when they are for the same instances of the introspection and of the types of a schema, hold
 /// structurally equal documents and are for the same number of reported errors, so a cache never serves the result of one
 /// document for another, nor the result for one schema for another, nor the errors that one executor reports for those of
-/// another. Two schemas can share an introspection while their types differ in what it does not tell, such as the literals
-/// that a scalar accepts.
-/// </para>
-/// <para>
-/// These two are all that a validation reads from a schema. The schema itself is not a part of the key, because it can
-/// change: a request can read the introspection before a change and the types after it. The result for that combination has
-/// a key of its own, so it is not served to the requests that read both before the change or both after it.
+/// another. These two are all that a validation reads from a schema. The introspection alone is not enough: two schemas can
+/// share it while their types differ in what it does not tell, such as the literals that a scalar accepts.
 /// </para>
 /// <para>
 /// Hash codes only bucket the keys: to find a key, a cache compares it with every key of the same hash code. If clients
@@ -307,13 +302,8 @@ type ValidationResultKey =
         }
 
     /// <summary>Creates the key of the result of validating the document against the schema.</summary>
-    /// <param name="introspection">
-    /// The introspection of the schema that the validation uses. A schema that changes returns another one, so it is read from
-    /// <see cref="Types.ISchema.Introspected"/> once, for both the key and the validation.
-    /// </param>
-    /// <param name="typeMap">
-    /// The types of the schema that the validation uses, read from <see cref="Types.ISchema.TypeMap"/> once for the same reason.
-    /// </param>
+    /// <param name="introspection">The introspection of the schema, the same instance that the validation gets.</param>
+    /// <param name="typeMap">The types of the schema, the same instance that the validation gets.</param>
     /// <param name="document">The validated document.</param>
     /// <param name="maxValidationErrors">The number of errors that the validation of the document reports.</param>
     new (introspection : IntrospectionSchema, typeMap : Types.TypeMap, document : Document, maxValidationErrors : int) =
