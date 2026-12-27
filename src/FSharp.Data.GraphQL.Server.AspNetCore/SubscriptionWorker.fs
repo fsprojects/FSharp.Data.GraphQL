@@ -24,6 +24,16 @@ type internal SubscriptionHandle = {
     Worker : Task
 }
 
+/// What the worker of a subscription found in the channel of its events.
+[<Struct>]
+type private NextEvent<'T> =
+    /// The event became a part of the initial payload, so nothing is sent for it.
+    | Absorbed
+    /// The event is sent, after the initial payload.
+    | ToSend of event : 'T
+    /// No event waits to be sent.
+    | NothingWaiting
+
 /// <summary>
 /// Delivers one subscription: subscribes to its source, translates every event into the subscription's messages and queues them for the connection's
 /// sender, then reports its end to the connection's control loop.
@@ -125,6 +135,15 @@ type internal SubscriptionWorker<'T>
                 initialSent <- true
                 do! payloads.Initial () |> sendPayload
         }
+        // A function and not an active pattern, which may run more than once in a match: every call takes an event out of the channel
+        let readNext () =
+            match events.Reader.TryRead () with
+            | true, event ->
+                if not initialSent && payloads.TryAbsorbBeforeInitial event then
+                    Absorbed
+                else
+                    ToSend event
+            | false, _ -> NothingWaiting
         // Sends every message of the subscription but the last one, which it returns
         let deliver () : Task<ServerMessage> = task {
             try
@@ -133,12 +152,12 @@ type internal SubscriptionWorker<'T>
                 let mutable more = true
                 while more do
                     cancellationToken.ThrowIfCancellationRequested ()
-                    match events.Reader.TryRead () with
-                    | true, item when not initialSent && payloads.TryAbsorbBeforeInitial item -> ()
-                    | true, item ->
+                    match readNext () with
+                    | Absorbed -> ()
+                    | ToSend event ->
                         do! sendInitialOnce ()
-                        do! payloads.Translate item |> sendPayload
-                    | false, _ ->
+                        do! payloads.Translate event |> sendPayload
+                    | NothingWaiting ->
                         do! sendInitialOnce ()
                         // Throws the failure of the source, once every event before it was sent
                         let! available = events.Reader.WaitToReadAsync cancellationToken

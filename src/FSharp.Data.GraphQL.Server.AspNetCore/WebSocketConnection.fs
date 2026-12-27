@@ -95,6 +95,14 @@ module internal WebSocketConnectionLimits =
     /// </remarks>
     let StalledClientTimeout = TimeSpan.FromMinutes 2.0
 
+/// What the control loop of a connection found in one of its queues.
+[<Struct>]
+type private NextConnectionEvent =
+    /// The event is handled next.
+    | ToHandle of event : ConnectionEvent
+    /// The queue holds no event.
+    | NoEventWaiting
+
 /// <summary>
 /// One <c>graphql-transport-ws</c> connection: the connection handshake, then three loops that each own one piece of state and talk through channels.
 /// </summary>
@@ -388,6 +396,10 @@ type internal GraphQLWebSocketConnection<'Root>
     /// Processes connection events until the client leaves or a protocol failure closes the connection. Throws once the
     /// connection is cancelled.
     let controlLoop () : Task = task {
+        let readNext (events : ChannelReader<ConnectionEvent>) =
+            match events.TryRead () with
+            | true, event -> ToHandle event
+            | false, _ -> NoEventWaiting
         let mutable running = true
         while running do
             let! available = inbox.Reader.WaitToReadAsync connectionToken
@@ -399,17 +411,17 @@ type internal GraphQLWebSocketConnection<'Root>
                 // whose id it may free, and the shutdown awaits every worker anyway
                 let mutable reconciling = true
                 while running && reconciling do
-                    match workerEnds.Reader.TryRead () with
-                    | true, workerEnd ->
+                    match readNext workerEnds.Reader with
+                    | ToHandle workerEnd ->
                         let! keepRunning = handleEvent workerEnd
                         running <- keepRunning
-                    | false, _ -> reconciling <- false
+                    | NoEventWaiting -> reconciling <- false
                 if running then
-                    match inbox.Reader.TryRead () with
-                    | true, event ->
+                    match readNext inbox.Reader with
+                    | ToHandle event ->
                         let! keepRunning = handleEvent event
                         running <- keepRunning
-                    | false, _ -> ()
+                    | NoEventWaiting -> ()
     }
 
     /// Reads client messages into the inbox until the socket can deliver no more, or the client sent a message over the

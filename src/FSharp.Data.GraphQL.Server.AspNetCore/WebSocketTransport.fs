@@ -218,6 +218,22 @@ type internal SenderQueue
     /// Ends the sender loop once it is through with what is queued; nothing may be queued afterwards.
     member _.Complete () = queue.Writer.TryComplete () |> ignore
 
+/// What the sender loop of a connection does next.
+[<Struct>]
+type private SenderStep =
+    /// Send the message, which takes the room until it is sent.
+    | SendMessage of json : ImmutableArray<byte> * room : IDisposable
+    /// Drop a message that was queued after the close, or after a send that failed.
+    | DropAfterClose of room : IDisposable
+    /// Drop a message that the socket cannot send in its state.
+    | DropUnsendable of room : IDisposable
+    /// Close the socket.
+    | CloseSocket of status : WebSocketCloseStatus * description : string
+    /// Ignore a request to close the socket, since it was closed or aborted before.
+    | IgnoreClose
+    /// Wait for the next message, since none is queued.
+    | NothingQueued
+
 /// <summary>
 /// The sender loop of a connection: the sole caller of <see cref="WebSocket.SendAsync"/>, <see cref="WebSocket.CloseAsync"/> and
 /// <see cref="WebSocket.Abort"/> on its socket, so nothing else needs to serialize access to it.
@@ -291,6 +307,14 @@ type internal WebSocketMessageSender
     /// </param>
     member _.RunAsync (outbound : ChannelReader<OutboundMessage>, sendCancellation : CancellationToken) : Task = backgroundTask {
         let mutable closed = false
+        let nextStep () =
+            match outbound.TryRead () with
+            | true, Send (json, room) ->
+                if closed then DropAfterClose room
+                elif socket.State <> WebSocketState.Open then DropUnsendable room
+                else SendMessage (json, room)
+            | true, Close (status, description) -> if closed then IgnoreClose else CloseSocket (status, description)
+            | false, _ -> NothingQueued
         let mutable more = true
         while more do
             let! canRead = outbound.WaitToReadAsync ()
@@ -299,17 +323,17 @@ type internal WebSocketMessageSender
             else
                 let mutable draining = true
                 while draining do
-                    match outbound.TryRead () with
-                    | true, Send (_, room) when closed ->
+                    match nextStep () with
+                    | DropAfterClose room ->
                         room.Dispose ()
                         logger.LogTrace "Ignoring a message to be sent after the connection was closed"
-                    | true, Send (_, room) when socket.State <> WebSocketState.Open ->
+                    | DropUnsendable room ->
                         room.Dispose ()
                         logger.LogTrace (
                             $"Ignoring message to be sent via socket, since its state is not '{nameof WebSocketState.Open}', but '{{state}}'",
                             socket.State
                         )
-                    | true, Send (json, room) ->
+                    | SendMessage (json, room) ->
                         // Taken until the message is sent, so that a send the client does not take keeps the producers waiting
                         use _ = room
                         try
@@ -335,9 +359,9 @@ type internal WebSocketMessageSender
                             closed <- true
                             // A managed socket can stay open after a cancelled send, and a receive pending on it would then never end
                             socket.Abort ()
-                    | true, Close _ when closed -> ()
-                    | true, Close (status, description) ->
+                    | IgnoreClose -> ()
+                    | CloseSocket (status, description) ->
                         closed <- true
                         do! closeSocket status description
-                    | false, _ -> draining <- false
+                    | NothingQueued -> draining <- false
     }
