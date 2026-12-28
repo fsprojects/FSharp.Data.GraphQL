@@ -25,6 +25,7 @@ module GraphQLOptionsDefaults =
 
 module GraphQLOptions =
 
+    /// The name of the options that the trace log uses: the default ones with serializer options that indent
     let [<Literal>] IndentedOptionsName = "Indented"
 
 type GraphQLTransportWSOptions = {

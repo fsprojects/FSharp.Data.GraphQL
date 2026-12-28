@@ -105,23 +105,27 @@ module ServiceCollectionExtensions =
                         Shared.Json.configureDefaultSerializerOptions additionalConverters o.SerializerOptions
                     )
                 )
-                // The factory of the options library with another way to create the options, so that it configures and validates
-                // them as any other ones
                 .AddSingleton<IOptionsFactory<GraphQLOptions<'Root>>>(fun sp ->
-                    { new OptionsFactory<GraphQLOptions<'Root>>(
-                          sp.GetServices<IConfigureOptions<GraphQLOptions<'Root>>>(),
-                          sp.GetServices<IPostConfigureOptions<GraphQLOptions<'Root>>>(),
-                          sp.GetServices<IValidateOptions<GraphQLOptions<'Root>>>()
-                      ) with
-                        override _.CreateInstance name =
-                            let options = getOptions sp
+                    // The factory of the options library with another way to create the options, so that it configures and
+                    // validates them as any other ones
+                    let factory =
+                        { new OptionsFactory<GraphQLOptions<'Root>>(
+                              sp.GetServices<IConfigureOptions<GraphQLOptions<'Root>>>(),
+                              sp.GetServices<IPostConfigureOptions<GraphQLOptions<'Root>>>(),
+                              sp.GetServices<IValidateOptions<GraphQLOptions<'Root>>>()
+                          ) with
+                            override _.CreateInstance _ = getOptions sp
+                        }
+                    { new IOptionsFactory<GraphQLOptions<'Root>> with
+                        member _.Create name =
                             if String.Equals (name, GraphQLOptions.IndentedOptionsName, StringComparison.Ordinal) then
-                                // A copy, as the application may have given the same serializer options to all of its options
+                                // Made from the default options, which have been checked when the host started: the trace log
+                                // needs them after a request has been executed, when a failed check would lose its response
+                                let options = sp.GetRequiredService<IOptionsMonitor<GraphQLOptions<'Root>>>().CurrentValue
                                 { options with SerializerOptions = JsonSerializerOptions (options.SerializerOptions, WriteIndented = true) }
                             else
-                                options
+                                factory.Create name
                     }
-                    :> IOptionsFactory<GraphQLOptions<'Root>>
                 )
                 .AddSingleton<IOptionsFactory<IGraphQLOptions>>(fun sp ->
                     { new IOptionsFactory<IGraphQLOptions> with

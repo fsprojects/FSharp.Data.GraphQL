@@ -210,7 +210,7 @@ module internal CsrfPrevention =
                 $"The CSRF prevention request headers must be HTTP header names, but these are not: {invalid}."
             let unsuitable =
                 csrfPrevention.RequestHeaders
-                |> Seq.filter canBeSentWithoutPreflight
+                |> Seq.filter (fun headerName -> isHeaderName headerName && canBeSentWithoutPreflight headerName)
                 |> joinSorted
             if unsuitable.Length > 0 then
                 $"The CSRF prevention request headers must make a browser preflight the requests that carry them, but a browser sends these without a preflight: {unsuitable}."
