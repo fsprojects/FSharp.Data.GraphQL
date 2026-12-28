@@ -164,18 +164,17 @@ let private tryFindFieldProperty (objectType : Type) (fieldName : string) : Prop
     | property -> ValueSome property
 
 /// The value of an input object field with the CLR type that it is declared with, or ValueNone when the field is
-/// a skippable one that is skipped.
+/// a skippable one that is skipped. The declared type tells it: a skippable value in a property of another type, such as
+/// object, is the value of the field itself, which an enum can map to a name.
 let private tryGetFieldValue (property : PropertyInfo) (inputObject : obj) : struct (objnull * Type) voption =
-    match property.GetValue inputObject with
-    | null -> ValueSome (struct (null, property.PropertyType))
-    | value ->
-        let valueType = value.GetType ()
-        if ReflectionHelper.isSkippableType valueType then
-            match FSharpValue.GetUnionFields (value, valueType) with
-            | _, [| item |] -> ValueSome (struct (item, valueType.GenericTypeArguments[0]))
-            | _ -> ValueNone
-        else
-            ValueSome (struct (value, property.PropertyType))
+    let declaredType = property.PropertyType
+    let value = property.GetValue inputObject
+    if ReflectionHelper.isSkippableType declaredType then
+        match FSharpValue.GetUnionFields (value, declaredType) with
+        | _, [| item |] -> ValueSome (struct (item, declaredType.GenericTypeArguments[0]))
+        | _ -> ValueNone
+    else
+        ValueSome (struct (value, declaredType))
 
 /// The CLR type that the items of a collection are declared with.
 let private getItemType (declaredType : Type) (items : IEnumerable) : Type =
@@ -221,31 +220,32 @@ let rec private withoutNullable (typeDef : TypeDef) : struct (TypeDef * bool) =
 /// </summary>
 /// <remarks>
 /// A scalar or an enum may have an option as its own CLR type, or <see cref="T:System.Object"/>, whose values may be options as
-/// well. The value does not tell such an option from those around it, but the type that it is declared with does.
+/// well. The type that the value is declared with tells such an option from those around it, and where that is a broader one,
+/// such as <see cref="T:System.Object"/>, the type of the value does.
 /// </remarks>
 /// <param name="ownDef">The input type, which is not a nullable one.</param>
 /// <param name="declaredType">The CLR type that the value is declared with, such as that of the member that holds it.</param>
 /// <param name="value">The value.</param>
 let rec private tryGetOwnValue (ownDef : TypeDef) (declaredType : Type) (value : objnull) : struct (objnull * Type) voption =
-    let isOwnValue =
-        Type.(=) (declaredType, ownDef.Type)
-        // An enum lists its values, so a value that is one of them is its own, whatever it is declared as. One that is not, and is
-        // declared as another type, is an option around one
-        || (match ownDef with
-            | Enum _ when not (isNull value) -> (tryFindEnumName ownDef value).IsSome
-            | _ -> false)
     match value with
-    | _ when isOwnValue -> ValueSome (struct (value, declaredType))
+    | _ when Type.(=) (declaredType, ownDef.Type) -> ValueSome (struct (value, declaredType))
     | null -> ValueNone
     | value ->
         let valueType = value.GetType ()
         let isValueOption = ReflectionHelper.isValueOptionType valueType
-        if isValueOption && value.Equals (Activator.CreateInstance valueType) then
-            ValueNone
-        elif isValueOption || ReflectionHelper.isOptionType valueType then
-            tryGetOwnValue ownDef valueType.GenericTypeArguments[0] (Helpers.unwrap value)
-        else
+        let isOwnValue =
+            not (isValueOption || ReflectionHelper.isOptionType valueType)
+            || Type.(=) (valueType, ownDef.Type)
+            // An enum lists its values, so an option that is one of them is its own, unless it is an option of exactly the CLR type
+            // of the enum: that is what a nullable input puts around a value
+            || (not (Type.(=) (valueType.GenericTypeArguments[0], ownDef.Type))
+                && (tryFindEnumName ownDef value).IsSome)
+        if isOwnValue then
             ValueSome (struct (value, declaredType))
+        elif isValueOption && value.Equals (Activator.CreateInstance valueType) then
+            ValueNone
+        else
+            tryGetOwnValue ownDef valueType.GenericTypeArguments[0] (Helpers.unwrap value)
 
 let private appendName (builder : StringBuilder) (name : string voption) =
     match name with

@@ -34,6 +34,9 @@ type Switch = { Position : int voption Skippable; Level : int option }
 /// Holds a value of a scalar whose values are any objects, as it is and as an optional one
 type Release = { Version : obj; Previous : obj option }
 
+/// Holds a value of any input type, without telling its type
+type Holder = { Value : obj }
+
 /// Receives the user ID through its constructor, but exposes it under another name
 type Anonymous (userId : string) =
     member _.Id = userId
@@ -208,6 +211,46 @@ let ``Options that an enum of objects maps to names must be matched as they are`
     print (Nullable versionType) (Some 2) |> equals (ValueSome "SECOND")
 
 [<Fact>]
+let ``Option of a nullable input must not be matched as an option that an enum of objects maps to a name`` () =
+    let versionType =
+        Define.Enum<obj>(
+            "Version",
+            [
+                Define.EnumValue ("NUMBER", box 1)
+                Define.EnumValue ("OPTION", box (Some (box 1)))
+                Define.EnumValue ("EMPTY", box (ValueNone : obj voption))
+            ]
+        )
+    print (Nullable versionType) (Some (box 1))
+    |> equals (ValueSome "NUMBER")
+    print (Nullable versionType) (Some (box (Some (box 1))))
+    |> equals (ValueSome "OPTION")
+    print (StructNullable versionType) (ValueNone : obj voption)
+    |> equals (ValueSome "null")
+    // The input that is not nullable has no option around its value
+    print versionType (Some (box 1))
+    |> equals (ValueSome "OPTION")
+    print versionType (ValueNone : obj voption)
+    |> equals (ValueSome "EMPTY")
+
+[<Fact>]
+let ``Skippable values that an enum of objects maps to names must be matched as they are`` () =
+    let stateType =
+        Define.Enum<obj>(
+            "State",
+            [
+                Define.EnumValue ("UNSET", box (Skip : int Skippable))
+                Define.EnumValue ("SET", box (Include 1))
+            ]
+        )
+    let holderType = Define.InputObject<Holder>("Holder", [ Define.Input ("value", stateType) ])
+    // The member is not declared as a skippable one, so its value is never skipped
+    print holderType { Value = box (Skip : int Skippable) }
+    |> equals (ValueSome "{value: UNSET}")
+    print holderType { Value = box (Include 1) }
+    |> equals (ValueSome "{value: SET}")
+
+[<Fact>]
 let ``Enum values that are options must be matched in nullable input object fields`` () =
     let flagType =
         Define.Enum<int voption>("Flag", [ Define.EnumValue ("UNSET", ValueNone); Define.EnumValue ("SET", ValueSome 1) ])
@@ -278,6 +321,13 @@ let ``Scalar values that are options themselves must be serialized as they are``
             )
         )
     print optionalIntType (Some 1) |> equals (ValueSome "1")
+    // The member does not tell the type of its value
+    let holderType = Define.InputObject<Holder>("Holder", [ Define.Input ("value", optionalIntType) ])
+    print holderType { Value = box (Some 1) }
+    |> equals (ValueSome "{value: 1}")
+    let nullableHolderType = Define.InputObject<Holder>("NullableHolder", [ Define.Input ("value", Nullable optionalIntType) ])
+    print nullableHolderType { Value = box (Some (Some 1)) }
+    |> equals (ValueSome "{value: 1}")
 
 [<Fact>]
 let ``Options that are values of a scalar of objects must be serialized as they are`` () =
