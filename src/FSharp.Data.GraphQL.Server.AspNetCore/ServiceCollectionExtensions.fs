@@ -3,12 +3,39 @@ namespace FSharp.Data.GraphQL.Server.AspNetCore
 open System
 open System.Runtime.InteropServices
 open System.Runtime.CompilerServices
+open System.Text.Json
 open System.Text.Json.Serialization
 open Microsoft.AspNetCore.Builder
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Options
 open FSharp.Data.GraphQL
+
+/// Checks the options when they are built, which happens when the host starts
+type internal GraphQLOptionsValidator<'Root> () =
+
+    /// The size limits that no request could meet
+    let validateRequestLimits (options : GraphQLOptions<'Root>) : string seq = seq {
+        for struct (name, limit) in
+            [|
+                struct (nameof options.MaxVariablesSize, options.MaxVariablesSize)
+                struct (nameof options.MaxExtensionsSize, options.MaxExtensionsSize)
+            |] do
+            if limit <= 0 then
+                $"GraphQLOptions.%s{name} must be positive, but it is %d{limit}."
+    }
+
+    interface IValidateOptions<GraphQLOptions<'Root>> with
+
+        /// <inheritdoc />
+        member _.Validate (_, options) =
+            let failures = [|
+                yield! validateRequestLimits options
+                yield! CsrfPrevention.validateRequestHeaders options.CsrfPrevention
+            |]
+            match failures with
+            | [||] -> ValidateOptionsResult.Success
+            | failures -> ValidateOptionsResult.Fail failures
 
 [<AutoOpen; Extension>]
 module ServiceCollectionExtensions =
@@ -28,14 +55,6 @@ module ServiceCollectionExtensions =
         MaxExtensionsSize = GraphQLOptionsDefaults.MaxExtensionsSize
         CsrfPrevention = ValueSome CsrfPreventionOptions.Default
     }
-
-    /// Fails for options with a size limit that no request could meet
-    let private validateRequestLimits (options : GraphQLOptions<'Root>) =
-        let ensurePositive (name : string) (limit : int) =
-            if limit <= 0 then
-                raise (ArgumentOutOfRangeException (name, limit, $"GraphQLOptions.%s{name} must be positive."))
-        options.MaxVariablesSize |> ensurePositive (nameof options.MaxVariablesSize)
-        options.MaxExtensionsSize |> ensurePositive (nameof options.MaxExtensionsSize)
 
     // See https://learn.microsoft.com/en-us/dotnet/api/microsoft.aspnetcore.mvc.jsonoptions
     type MvcJsonOptions = Microsoft.AspNetCore.Mvc.JsonOptions
@@ -69,16 +88,13 @@ module ServiceCollectionExtensions =
             let getOptions sp =
                 let executor = executorFactory.Invoke sp
                 let options = createStandardOptions executor rootFactory additionalConverters webSocketEndpointPath
-                let options =
-                    match configure with
-                    | null -> options
-                    | _ -> configure.Invoke options
-                validateRequestLimits options
-                CsrfPrevention.validateRequestHeaders typeof<GraphQLOptions<'Root>> options.CsrfPrevention
-                options
+                match configure with
+                | null -> options
+                | _ -> configure.Invoke options
 
             // Builds the options when the host starts, so that invalid ones stop the server instead of failing each request
-            services.AddOptions<GraphQLOptions<'Root>>().ValidateOnStart() |> ignore
+            services.AddOptionsWithValidateOnStart<GraphQLOptions<'Root>, GraphQLOptionsValidator<'Root>> ()
+            |> ignore
 
             services
                 // We need this for output serialization purposes as we use <see href="IResult" />
@@ -89,13 +105,24 @@ module ServiceCollectionExtensions =
                         Shared.Json.configureDefaultSerializerOptions additionalConverters o.SerializerOptions
                     )
                 )
-                .AddSingleton<IOptionsFactory<GraphQLOptions<'Root>>>(
-                    fun sp ->
-                        { new IOptionsFactory<GraphQLOptions<'Root>> with
-                            member this.Create name = (getOptions sp)
-                        }
+                // The factory of the options library with another way to create the options, so that it configures and validates
+                // them as any other ones
+                .AddSingleton<IOptionsFactory<GraphQLOptions<'Root>>>(fun sp ->
+                    { new OptionsFactory<GraphQLOptions<'Root>>(
+                          sp.GetServices<IConfigureOptions<GraphQLOptions<'Root>>>(),
+                          sp.GetServices<IPostConfigureOptions<GraphQLOptions<'Root>>>(),
+                          sp.GetServices<IValidateOptions<GraphQLOptions<'Root>>>()
+                      ) with
+                        override _.CreateInstance name =
+                            let options = getOptions sp
+                            if String.Equals (name, GraphQLOptions.IndentedOptionsName, StringComparison.Ordinal) then
+                                // A copy, as the application may have given the same serializer options to all of its options
+                                { options with SerializerOptions = JsonSerializerOptions (options.SerializerOptions, WriteIndented = true) }
+                            else
+                                options
+                    }
+                    :> IOptionsFactory<GraphQLOptions<'Root>>
                 )
-                .Configure<GraphQLOptions<'Root>>(GraphQLOptions.IndentedOptionsName, (fun o -> o.SerializerOptions.WriteIndented <- true))
                 .AddSingleton<IOptionsFactory<IGraphQLOptions>>(fun sp ->
                     { new IOptionsFactory<IGraphQLOptions> with
                         member this.Create name =
