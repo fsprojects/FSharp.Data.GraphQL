@@ -53,7 +53,7 @@ let ``Form request whose body fails with an IOException of the server is not ans
     let struct (contentType, body) =
         formRequest multipart [|
             struct (RequestBody.OperationsField, ValidOperations)
-            struct (MapField, ValidMap)
+            struct (RequestBody.MapField, ValidMap)
         |]
     let content = Encoding.UTF8.GetBytes body
     use failing = new FailingMemoryStream (content, content.Length / 2, error)

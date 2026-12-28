@@ -52,7 +52,7 @@ let ``URL-encoded request over the form value count limit is answered with 413``
         String.Join (
             "&",
             urlEncodedField RequestBody.OperationsField ValidOperations,
-            urlEncodedField MapField Marker
+            urlEncodedField RequestBody.MapField Marker
         )
 
     assertUrlEncodedOverLimit body (FormOptions (ValueCountLimit = 1))

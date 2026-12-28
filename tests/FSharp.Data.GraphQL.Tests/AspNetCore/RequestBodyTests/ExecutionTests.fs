@@ -3,6 +3,8 @@ module FSharp.Data.GraphQL.Tests.AspNetCore.RequestBodyTests.ExecutionTests
 open System
 open System.IO
 open System.Net.Mime
+open System.Text.Json
+open System.Threading
 open System.Threading.Tasks
 open Microsoft.AspNetCore.Http
 open Xunit
@@ -96,4 +98,37 @@ let ``Request without a body is answered with the schema when other middleware h
 
     assertStatus StatusCodes.Status200OK response
     Assert.Contains ("\"__schema\"", response.Body, StringComparison.Ordinal)
+}
+
+[<Theory>]
+[<InlineData(true)>]
+[<InlineData(false)>]
+let ``JSON null binds to an empty nullable`` (form : bool) : Task = task {
+    let struct (contentType, body) =
+        if form then
+            formRequest false [| struct (RequestBody.OperationsField, "null") |]
+        else
+            struct (MediaTypeNames.Application.Json, "null")
+    let struct (_, ctx, cleanup) = createPostHandler contentType (bodyStream body) ignore
+    use _ = cleanup
+
+    match! ctx.TryBindJsonAsync<Nullable<int>> "null" with
+    | Ok value -> Assert.False (value.HasValue, "Expected an empty nullable for JSON null")
+    | Error result -> fail $"Expected JSON null to bind successfully, but got %A{result}"
+}
+
+[<Fact>]
+let ``Cached form binding observes cancellation`` () : Task = task {
+    let struct (contentType, body) =
+        formRequest false [| struct (RequestBody.OperationsField, ValidOperations) |]
+    let struct (_, ctx, cleanup) = createPostHandler contentType (bodyStream body) ignore
+    use _ = cleanup
+
+    let! _ = ctx.Request.ReadFormAsync ()
+    use cancellation = new CancellationTokenSource ()
+    cancellation.Cancel ()
+    ctx.RequestAborted <- cancellation.Token
+
+    let! _ = Assert.ThrowsAnyAsync<OperationCanceledException> (fun () -> ctx.TryBindJsonAsync<JsonElement> "{}" :> Task)
+    ()
 }

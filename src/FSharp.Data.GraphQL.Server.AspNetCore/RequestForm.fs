@@ -1,11 +1,16 @@
-/// Reads the form of a request, and tells the problems with the request that the form reader reports from failures of the server.
+/// Reads the GraphQL request from the fields of a form, and tells the problems with the request that the form reader reports
+/// from failures of the server.
 module internal FSharp.Data.GraphQL.Server.AspNetCore.RequestForm
 
 open System
 open System.IO
+open System.Net.Mime
+open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Microsoft.AspNetCore.Http
+
+open FsToolkit.ErrorHandling
 
 open FSharp.Data.GraphQL.Server.AspNetCore.RequestBody
 
@@ -13,6 +18,9 @@ open FSharp.Data.GraphQL.Server.AspNetCore.RequestBody
 [<Literal>]
 let UnexpectedEndOfMultipartBodyDetail =
     "The multipart body ends before its closing boundary, or its parts are not delimited by the boundary its Content-Type declares."
+
+[<Literal>]
+let private VariablesPathPrefix = "variables."
 
 /// <summary>
 /// The message of the exception the multipart reader throws when the rest of a delimiter line is longer than the 100
@@ -163,4 +171,110 @@ let readFormAsync (cancellationToken : CancellationToken) (request : HttpRequest
         return Ok form
     with UnreadableForm request problem ->
         return Error problem
+}
+
+/// A map path names a variable of the single operation a request carries, such as variables.file or variables.files.0
+let private isVariablePath (path : string) =
+    path.Length > VariablesPathPrefix.Length
+    && path.StartsWith (VariablesPathPrefix, StringComparison.Ordinal)
+    && not (path.EndsWith (".", StringComparison.Ordinal))
+    && not (path.Contains ("..", StringComparison.Ordinal))
+
+let private isVariablePathArray (value : JsonElement) =
+    value.ValueKind = JsonValueKind.Array
+    && value.GetArrayLength () > 0
+    && value.EnumerateArray ()
+       |> Seq.forall (fun path ->
+           // GetString throws for any kind but String and Null, so the kind is checked first; it also throws for a string that
+           // does not decode, which validateMap answers
+           path.ValueKind = JsonValueKind.String
+           && (match path.GetString () with
+               | null -> false
+               | path -> isVariablePath path)
+       )
+
+/// <summary>
+/// Checks that the <c>map</c> field of a GraphQL multipart request is a JSON object whose values are
+/// non-empty arrays of variable paths.
+/// </summary>
+/// <remarks>
+/// The keys are not checked against the files of the request: files are looked up by the name a variable gives
+/// (see <see cref="HttpContextRequestExecutionContext"/>), and the client of this library names its <c>map</c>
+/// keys by index while it names the file fields by upload name.
+/// </remarks>
+let validateMap (map : string) : Result<unit, string> =
+    try
+        use document = JsonDocument.Parse map
+        let root = document.RootElement
+
+        if
+            root.ValueKind = JsonValueKind.Object
+            && root.EnumerateObject () |> Seq.forall (fun property -> isVariablePathArray property.Value)
+        then
+            Ok ()
+        else
+            Error
+                """The 'map' field must be a JSON object whose values are non-empty arrays of variable paths, such as { "0": ["variables.file"] }."""
+    with
+    | :? JsonException -> Error "The 'map' field is not valid JSON."
+    // Text that parses can still fail to decode, which is not a JsonException: GetString throws InvalidOperationException
+    // for an escape sequence that is half of a surrogate pair, such as "\uD800", and Parse throws ArgumentException for such
+    // a character in the text itself, which the form readers never produce, as they replace what they cannot decode
+    | :? InvalidOperationException
+    | :? ArgumentException ->
+        Error "The 'map' field contains a string that is not valid Unicode text, such as an unpaired surrogate."
+
+/// The character that the byte order mark of UTF-8 text, the bytes EF BB BF, decodes to
+let private byteOrderMark = char 0xFEFF
+
+/// <summary>
+/// The text of a form field without the one byte order mark it may start with. The JSON serializer skips one mark at the
+/// start of a UTF-8 stream, which is how this library read the field before, but rejects it at the start of a string.
+/// </summary>
+/// <remarks>
+/// The reader of a URL-encoded body keeps the mark as the character U+FEFF at the start of a field value, such as in
+/// <c>operations=%EF%BB%BF{...}</c>. The reader of a multipart part drops the first mark itself.
+/// </remarks>
+let private withoutByteOrderMark (text : string) =
+    if text.StartsWith byteOrderMark then
+        text.Substring 1
+    else
+        text
+
+/// The text of a form field, nothing if the form does not have it, or what is wrong with it
+let private tryGetField (field : string) (form : IFormCollection) : Result<string voption, string> =
+    match form.TryGetValue field with
+    | true, values when values.Count > 1 -> Error $"The '%s{field}' field must occur only once."
+    | true, values when values.Count = 1 ->
+        match values[0] with
+        | null -> Error $"The '%s{field}' field is empty."
+        | text -> Ok (ValueSome (withoutByteOrderMark text))
+    | _ -> Ok ValueNone
+
+/// Reads the GraphQL request JSON from the operations field of a form request, after checking its map field
+let readOperationsAsync (cancellationToken : CancellationToken) (request : HttpRequest) : Task<Result<string, IResult>> = taskResult {
+    let! form = readFormAsync cancellationToken request
+    cancellationToken.ThrowIfCancellationRequested ()
+
+    let invalidMultipart detail = problem request StatusCodes.Status400BadRequest InvalidMultipartTitle detail
+
+    let! operations =
+        match form |> tryGetField OperationsField with
+        | Ok (ValueSome operations) -> Ok operations
+        | Ok ValueNone ->
+            Error (
+                invalidMultipart (
+                    $"A form request must carry the GraphQL request as JSON in its '%s{OperationsField}' field. A JSON body is sent with the Content-Type %s{MediaTypeNames.Application.Json}."
+                )
+            )
+        | Error detail -> Error (invalidMultipart detail)
+
+    do!
+        match form |> tryGetField MapField with
+        | Ok (ValueSome map) -> validateMap map
+        | Ok ValueNone -> Ok ()
+        | Error detail -> Error detail
+        |> Result.mapError invalidMultipart
+
+    return operations
 }

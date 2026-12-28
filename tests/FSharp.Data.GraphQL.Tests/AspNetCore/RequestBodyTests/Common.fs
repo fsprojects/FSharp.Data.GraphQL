@@ -28,10 +28,6 @@ let MultipartContentType = MediaTypeNames.Multipart.FormData + "; boundary=" + B
 [<Literal>]
 let ValidOperations = """{"query":"{ hero(id: \"1000\") { id } }"}"""
 
-/// The form field that maps files to the variables they stand for, as the GraphQL multipart request specification names it
-[<Literal>]
-let MapField = "map"
-
 [<Literal>]
 let ValidMap = """{"0":["variables.file"]}"""
 
@@ -75,7 +71,7 @@ let formRequest (multipart : bool) (fields : struct (string * string) array) =
 /// two matching.
 let clientStyleParts (map : string) = [|
     formPart RequestBody.OperationsField ValidOperations
-    formPart MapField map
+    formPart RequestBody.MapField map
     filePart "3f2b7a90-upload" "notes.txt" Marker
 |]
 

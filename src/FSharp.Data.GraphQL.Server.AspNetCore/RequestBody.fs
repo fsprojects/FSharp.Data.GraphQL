@@ -27,6 +27,9 @@ let MaxQuotedReasonLength = 256
 let InvalidJsonTitle = "Invalid JSON body"
 
 [<Literal>]
+let InvalidMultipartTitle = "Invalid multipart request"
+
+[<Literal>]
 let UnreadableBodyTitle = "Unreadable request body"
 
 [<Literal>]
@@ -35,6 +38,10 @@ let BodyTooLargeTitle = "Request body too large"
 /// The form field that carries the GraphQL request JSON, as the GraphQL multipart request specification names it
 [<Literal>]
 let OperationsField = "operations"
+
+/// The form field that maps files to the variables they stand for, as the GraphQL multipart request specification names it
+[<Literal>]
+let MapField = "map"
 
 /// <summary>Cuts a reason that may quote the request body to at most <see cref="MaxQuotedReasonLength"/> characters</summary>
 let quote (reason : string) =

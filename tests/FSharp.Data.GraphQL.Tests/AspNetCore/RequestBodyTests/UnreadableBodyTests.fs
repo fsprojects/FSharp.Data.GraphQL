@@ -30,7 +30,19 @@ let ``Multipart request without any part is answered with 400`` (readByOtherMidd
         )
 
     response
-    |> assertProblem StatusCodes.Status400BadRequest RequestBody.InvalidJsonTitle
+    |> assertProblem StatusCodes.Status400BadRequest RequestBody.InvalidMultipartTitle
+}
+
+[<Fact>]
+let ``Multipart request without an operations part is answered with 400`` () : Task = task {
+    let body = multipartBody [| formPart RequestBody.MapField ValidMap; filePart "0" "notes.txt" Marker |]
+
+    let! response = postTextAsync MultipartContentType body
+
+    response
+    |> assertProblem StatusCodes.Status400BadRequest RequestBody.InvalidMultipartTitle
+    Assert.Contains ($"'%s{RequestBody.OperationsField}'", problemDetail response, StringComparison.Ordinal)
+    response |> assertDoesNotEcho Marker
 }
 
 [<Fact>]
