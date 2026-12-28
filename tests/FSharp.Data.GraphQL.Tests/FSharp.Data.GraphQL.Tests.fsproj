@@ -147,6 +147,7 @@
     <Compile Include="AspNetCore/WebSocketConnectionTests/Common.fs" />
     <Compile Include="AspNetCore/WebSocketConnectionTests/ProtocolTests.fs" />
     <Compile Include="AspNetCore/WebSocketConnectionTests/MessageSizeLimitTests.fs" />
+    <Compile Include="AspNetCore/WebSocketConnectionTests/RequestLimitTests.fs" />
     <Compile Include="AspNetCore/WebSocketConnectionTests/BackPressureTests.fs" />
     <Compile Include="AspNetCore/WebSocketConnectionTests/ConnectionEndTests.fs" />
     <Compile Include="AspNetCore/WebSocketConnectionTests/SenderQueueTests.fs" />

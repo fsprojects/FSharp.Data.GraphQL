@@ -47,7 +47,7 @@ let ``A connection that ends while its client still reads sends what waits and c
     lifetime.Cancel ()
     session.Socket.ResumeSends ()
     let! pong = receive session
-    Assert.Equal ("pong", pong.Type)
+    Assert.Equal (MessageTypes.Pong, pong.Type)
     do! session.Run.WaitAsync timeout
     Assert.Equal (ValueSome WebSocketCloseStatus.NormalClosure, session.Socket.ServerCloseStatus)
     Assert.Equal (WebSocketState.Closed, session.Socket.State)
@@ -74,7 +74,7 @@ let ``The message handled when the connection ends is still answered before the 
     lifetime.Cancel ()
     gate.SetResult ()
     let! pong = receive session
-    Assert.Equal ("pong", pong.Type)
+    Assert.Equal (MessageTypes.Pong, pong.Type)
     do! session.Run.WaitAsync timeout
     Assert.Equal (ValueSome WebSocketCloseStatus.NormalClosure, session.Socket.ServerCloseStatus)
 }
@@ -153,7 +153,7 @@ let ``A client that stops reading and then sends a message over the size limit h
     for number in 1..handledWithoutReading do
         session.Socket.EnqueueText (numberedPing number largePongSize)
     // The server reads no more after this message, and gets to it only once the client has made room for the last pong
-    session.Socket.EnqueueText (paddedMessage "ping" (sizeLimit + 1))
+    session.Socket.EnqueueText (paddedMessage MessageTypes.Ping (sizeLimit + 1))
 
     // The connection does not wait for the client forever
     do! session.Run.WaitAsync timeout

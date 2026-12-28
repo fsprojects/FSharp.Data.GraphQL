@@ -13,6 +13,7 @@ open Microsoft.Extensions.Options
 open Xunit
 
 open FSharp.Data.GraphQL.Server.AspNetCore
+open FSharp.Data.GraphQL.Shared
 open FSharp.Data.GraphQL.Shared.WebSockets
 open FSharp.Data.GraphQL.Tests.AspNetCore
 open FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketConnectionTests.Common
@@ -29,13 +30,13 @@ let ``A message up to the maximum size is processed`` (bytesBelowLimit : int) : 
     do! initialize session
 
     // Send a message of exactly the limit, or one byte less
-    let ping = paddedMessage "ping" (smallSizeLimit - bytesBelowLimit)
+    let ping = paddedMessage MessageTypes.Ping (smallSizeLimit - bytesBelowLimit)
     Encoding.UTF8.GetByteCount ping |> equals (smallSizeLimit - bytesBelowLimit)
     session.Socket.EnqueueText ping
 
     // It is answered, and nothing of its payload is lost
     let! pong = receive session
-    pong.Type |> equals "pong"
+    pong.Type |> equals MessageTypes.Pong
     let sentPing = deserializeMessage ping
     (wantValueSome pong.Payload).GetProperty("pad").GetString ()
     |> equals ((wantValueSome sentPing.Payload).GetProperty("pad").GetString ())
@@ -55,7 +56,7 @@ let ``A message over the maximum size closes the connection with 1009 without be
     // Send a message many times over the limit
     let deliveredBefore = session.Socket.DeliveredBytes
     let size = 64 * 1024
-    session.Socket.EnqueueText (paddedMessage "ping" size)
+    session.Socket.EnqueueText (paddedMessage MessageTypes.Ping size)
 
     // The server closes the connection
     do! waitForTask timeout "The connection did not end after a message over the size limit" session.Run
@@ -84,7 +85,7 @@ let ``A message over the default maximum size of 4 MiB closes the connection wit
 
     // Send a message over the limit
     let deliveredBefore = session.Socket.DeliveredBytes
-    session.Socket.EnqueueText (paddedMessage "ping" (limit + 4096))
+    session.Socket.EnqueueText (paddedMessage MessageTypes.Ping (limit + 4096))
 
     // The server closes the connection
     do! waitForTask timeout "The connection did not end after a message over the size limit" session.Run
@@ -104,7 +105,7 @@ let ``A connection_init over the maximum size closes the connection with 1009`` 
     use _ = session.Scope
 
     // Send a connection_init over the limit
-    session.Socket.EnqueueText (paddedMessage "connection_init" (smallSizeLimit + 1))
+    session.Socket.EnqueueText (paddedMessage MessageTypes.ConnectionInit (smallSizeLimit + 1))
 
     // The server closes the connection
     do! waitForTask timeout "The connection did not end after a connection_init over the size limit" session.Run
@@ -116,13 +117,24 @@ let ``A connection_init over the maximum size closes the connection with 1009`` 
 [<InlineData 0>]
 [<InlineData(-1)>]
 let ``A maximum message size that is not positive is rejected`` (maxMessageSize : int) =
-    // Any socket will do, since nothing is read
+    // Any socket and any limits of a request will do, since nothing is read
     use socket = new FakeWebSocket ()
+    let requestLimits : RequestLimits = {
+        MaxVariablesSize = GraphQLOptionsDefaults.MaxVariablesSize
+        MaxExtensionsSize = GraphQLOptionsDefaults.MaxExtensionsSize
+    }
 
     // Create a reader with the invalid limit
     let ex =
         Assert.Throws<ArgumentOutOfRangeException> (fun () ->
-            WebSocketMessageReader (socket, serializerOptions, GraphQLOptionsDefaults.ReadBufferSize, maxMessageSize, NullLogger.Instance)
+            WebSocketMessageReader (
+                socket,
+                serializerOptions,
+                requestLimits,
+                GraphQLOptionsDefaults.ReadBufferSize,
+                maxMessageSize,
+                NullLogger.Instance
+            )
             |> ignore
         )
 

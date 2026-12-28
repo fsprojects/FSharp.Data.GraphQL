@@ -78,7 +78,7 @@ let ``Ping is answered with pong`` () : Task = task {
 
     // The answer is a pong
     let! pong = receive session
-    pong.Type |> equals "pong"
+    pong.Type |> equals MessageTypes.Pong
 
     // Close the connection
     do! closeFromClient session
@@ -96,7 +96,7 @@ let ``A query is answered with next and complete`` () : Task = task {
     let! messages = receiveUntilTerminal session "1"
 
     // Its result comes in one message, and then the operation is complete
-    messages |> List.map _.Type |> equals [ "next"; "complete" ]
+    messages |> List.map _.Type |> equals [ MessageTypes.Next; MessageTypes.Complete ]
     (wantValueSome messages.Head.Payload).GetProperty("data").GetProperty("hero").GetProperty("name").GetString ()
     |> equals "Luke Skywalker"
 
@@ -117,7 +117,7 @@ let ``The operation that the payload names is the one that runs`` () : Task = ta
     let! messages = receiveUntilTerminal session "1"
 
     // The result is that of the second one
-    messages |> List.map _.Type |> equals [ "next"; "complete" ]
+    messages |> List.map _.Type |> equals [ MessageTypes.Next; MessageTypes.Complete ]
     (wantValueSome messages.Head.Payload).GetProperty("data").GetProperty("b").GetProperty("name").GetString ()
     |> equals "Darth Vader"
 
@@ -139,7 +139,7 @@ let ``A name that no operation has is answered with an error message`` () : Task
 
     // The error names it
     let error = List.exactlyOne messages
-    error.Type |> equals "error"
+    error.Type |> equals MessageTypes.Error
     let payload = wantValueSome error.Payload
     payload[0].GetProperty("message").GetString ()
     |> equals "The document has no operation named 'B'."
@@ -161,7 +161,7 @@ let ``A request error is sent as an error message`` () : Task = task {
 
     // The error names the field, and its payload is a list of errors
     let error = List.exactlyOne messages
-    error.Type |> equals "error"
+    error.Type |> equals MessageTypes.Error
     let payload = wantValueSome error.Payload
     payload.ValueKind |> equals JsonValueKind.Array
     Assert.Contains ("nope", payload[0].GetProperty("message").GetString ())
@@ -184,7 +184,7 @@ let ``A syntax error is sent as an error message with its place`` (query : strin
 
     // The error has the place of the mistake
     let error = List.exactlyOne messages
-    error.Type |> equals "error"
+    error.Type |> equals MessageTypes.Error
     Assert.Single ((wantValueSome error.Payload).EnumerateArray ())
     |> assertSyntaxErrorJson query line column
 
@@ -225,7 +225,7 @@ let ``Client complete cancels the subscription and frees its id`` () : Task = ta
     let! messages = receiveUntilTerminal session "1"
 
     // Only the second operation is answered
-    messages |> List.map _.Type |> equals [ "next"; "complete" ]
+    messages |> List.map _.Type |> equals [ MessageTypes.Next; MessageTypes.Complete ]
 
     // Close the connection
     do! closeFromClient session
@@ -243,8 +243,11 @@ let ``A query with defer delivers the incremental payloads then complete`` () : 
     let! messages = receiveUntilTerminal session "1"
 
     // The payloads come before the complete
-    messages |> List.map _.Type |> equals [ "next"; "next"; "next"; "next"; "complete" ]
-    let payloads = messages |> List.filter (fun message -> message.Type = "next") |> List.map (fun message -> wantValueSome message.Payload)
+    messages |> List.map _.Type |> equals [ MessageTypes.Next; MessageTypes.Next; MessageTypes.Next; MessageTypes.Next; MessageTypes.Complete ]
+    let payloads =
+        messages
+        |> List.filter (fun message -> message.Type = MessageTypes.Next)
+        |> List.map (fun message -> wantValueSome message.Payload)
 
     // The initial one has null in place of the deferred field
     let initial = List.head payloads

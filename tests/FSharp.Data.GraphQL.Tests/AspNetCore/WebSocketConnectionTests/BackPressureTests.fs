@@ -41,7 +41,7 @@ let ``The reader stops reading from the socket while the inbox is full`` () : Ta
     gate.SetResult ()
     for _ in 1..sent do
         let! pong = receive session
-        pong.Type |> equals "pong"
+        pong.Type |> equals MessageTypes.Pong
 
     // Close the connection
     do! closeFromClient session
@@ -116,7 +116,7 @@ let ``The ids of subscriptions that ended while the inbox was full are free agai
         subscribe session $"s{i}" "{ fast ... @defer { slow } }"
     for _ in 1..count do
         let! initial = receive session
-        initial.Type |> equals "next"
+        initial.Type |> equals MessageTypes.Next
 
     // Blocks the control loop and fills its inbox
     for _ in 1 .. capacity + 2 do
@@ -131,21 +131,21 @@ let ``The ids of subscriptions that ended while the inbox was full are free agai
     let mutable completed = 0
     while completed < count do
         let! message = receive session
-        if message.Type = "complete" then
+        if message.Type = MessageTypes.Complete then
             completed <- completed + 1
 
     // The control loop goes on and handles what filled its inbox
     gate.SetResult ()
     for _ in 1 .. capacity + 2 do
         let! pong = receive session
-        pong.Type |> equals "pong"
+        pong.Type |> equals MessageTypes.Pong
 
     // Every id the server completed can be used again
     for i in 1..count do
         subscribe session $"s{i}" "{ fast }"
     for i in 1..count do
         let! messages = receiveUntilTerminal session $"s{i}"
-        messages |> List.map _.Type |> equals [ "next"; "complete" ]
+        messages |> List.map _.Type |> equals [ MessageTypes.Next; MessageTypes.Complete ]
 
     // The connection is still in order
     do! closeFromClient session
@@ -375,7 +375,10 @@ let ``A result over the limit of what may wait reaches a client that reads, toge
     let! next = receive session
     let! complete = receive session
     let! secondPong = receive session
-    Assert.Equal<string> ([| "pong"; "next"; "complete"; "pong" |], [| pong; next; complete; secondPong |] |> Seq.map _.Type)
+    Assert.Equal<string> (
+        [| MessageTypes.Pong; MessageTypes.Next; MessageTypes.Complete; MessageTypes.Pong |],
+        [| pong; next; complete; secondPong |] |> Seq.map _.Type
+    )
     let data = (wantValueSome next.Payload).GetProperty "data"
     Assert.Equal (LargeResultSchema.Large.Length, data.GetProperty("large").GetString().Length)
 
@@ -403,14 +406,14 @@ let ``A streamed result over the limit of what may wait reaches a client that re
     let! messages = receiveUntilTerminal session "parts"
     let streamed =
         messages
-        |> Seq.filter (fun message -> message.Type = "next")
+        |> Seq.filter (fun message -> message.Type = MessageTypes.Next)
         |> Seq.map (fun message -> wantValueSome message.Payload)
         |> Seq.filter (hasProperty "incremental")
         |> Seq.collect (fun payload -> payload.GetProperty("incremental").EnumerateArray ())
         |> Seq.collect (fun entry -> entry.GetProperty("items").EnumerateArray ())
         |> Seq.map (fun item -> item.GetString().Length)
     Assert.Equal<int> (LargeResultSchema.Parts |> Seq.map _.Length, streamed)
-    Assert.Equal ("complete", messages |> List.last |> _.Type)
+    Assert.Equal (MessageTypes.Complete, messages |> List.last |> _.Type)
 
     // Close the connection
     do! closeFromClient session

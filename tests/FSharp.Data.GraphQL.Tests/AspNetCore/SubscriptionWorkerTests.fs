@@ -253,7 +253,10 @@ let ``A subscription ends with an error after the events that wait once more of 
     room.SetResult ()
     do! run.WaitAsync timeout
     let messages = harness.SentMessages ()
-    Assert.Equal<string> ([| MessageTypes.Next; MessageTypes.Next; MessageTypes.Next; MessageTypes.Next; MessageTypes.Error |], messages |> Seq.map kindOf)
+    Assert.Equal<string> (
+        [| MessageTypes.Next; MessageTypes.Next; MessageTypes.Next; MessageTypes.Next; MessageTypes.Error |],
+        messages |> Seq.map kindOf
+    )
     Assert.Equal<Skippable<obj voption>> (
         [| for value in 1..4 -> Include (ValueSome (box (resultOf value))) |],
         nextPayloads messages |> Seq.map _.Data
@@ -332,7 +335,7 @@ let ``A subscription with too many waiting events ends once its source has stopp
     source.Release ()
     do! run.WaitAsync timeout
     Assert.False (subject.HasObservers, "The source must be unsubscribed when the subscription ends")
-    Assert.Equal<string> ([| "next"; "next"; "error" |], harness.SentMessages () |> Seq.map kindOf)
+    Assert.Equal<string> ([| MessageTypes.Next; MessageTypes.Next; MessageTypes.Error |], harness.SentMessages () |> Seq.map kindOf)
     Assert.Equal<ConnectionEvent> ([| SubscriptionEnded (subscriptionId, generation) |], harness.InboxEvents ())
 }
 
@@ -443,5 +446,5 @@ let ``The end of a subscription is reported before its last message is queued`` 
     do! (worker.RunAsync CancellationToken.None).WaitAsync timeout
 
     // The client can use the id again as soon as it receives the complete, so the control loop must find the end reported by then
-    Assert.Equal<struct (string * int)> ([| struct ("next", 0); struct ("complete", 1) |], queued)
+    Assert.Equal<struct (string * int)> ([| struct (MessageTypes.Next, 0); struct (MessageTypes.Complete, 1) |], queued)
 }

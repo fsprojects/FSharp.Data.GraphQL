@@ -21,8 +21,8 @@ open FSharp.Data.GraphQL.Shared.WebSockets
 open FSharp.Data.GraphQL.Tests.AspNetCore
 
 // Drives GraphQLWebSocketConnection over a fake socket: the protocol handshake, close codes, queries, request
-// errors, subscriptions, client-side completion, incremental delivery, the message size limit, the bounded inbox
-// and the bounded sender queue, without a hosted server.
+// errors, subscriptions, client-side completion, incremental delivery, the size limits of a message and of the members
+// of a request, the bounded inbox and the bounded sender queue, without a hosted server.
 
 let timeout = TimeSpan.FromSeconds 10.0
 
@@ -285,16 +285,20 @@ let hasProperty (name : string) (element : JsonElement) =
     element.TryGetProperty (name, &ignored)
 
 let subscribe (session : Session) (id : string) (query : string) =
-    session.Socket.EnqueueText (JsonSerializer.Serialize {| id = id; ``type`` = "subscribe"; payload = {| query = query |} |})
+    session.Socket.EnqueueText (JsonSerializer.Serialize {| id = id; ``type`` = MessageTypes.Subscribe; payload = {| query = query |} |})
 
 let subscribeToOperation (session : Session) (id : string) (operationName : string) (query : string) =
     let payload = {| query = query; operationName = operationName |}
-    session.Socket.EnqueueText (JsonSerializer.Serialize {| id = id; ``type`` = "subscribe"; payload = payload |})
+    session.Socket.EnqueueText (JsonSerializer.Serialize {| id = id; ``type`` = MessageTypes.Subscribe; payload = payload |})
+
+/// Sends a subscribe message with the JSON of its payload
+let subscribeWithPayload (session : Session) (id : string) (payload : string) =
+    session.Socket.EnqueueText $"""{{"id":"%s{id}","type":"subscribe","payload":%s{payload}}}"""
 
 let initialize (session : Session) : Task = task {
     session.Socket.EnqueueText """{"type":"connection_init"}"""
     let! ack = receive session
-    ack.Type |> equals "connection_ack"
+    ack.Type |> equals MessageTypes.ConnectionAck
 }
 
 let closeFromClient (session : Session) : Task = task {
@@ -312,8 +316,8 @@ let receiveUntilTerminal (session : Session) (id : string) : Task<ReceivedMessag
         message.Id |> equals (ValueSome id)
         received.Add message
         match message.Type with
-        | "complete"
-        | "error" -> terminal <- true
+        | MessageTypes.Complete
+        | MessageTypes.Error -> terminal <- true
         | _ -> ()
     return List.ofSeq received
 }
