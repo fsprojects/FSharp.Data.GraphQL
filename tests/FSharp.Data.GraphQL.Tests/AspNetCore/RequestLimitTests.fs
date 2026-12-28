@@ -119,7 +119,7 @@ let ``Size is counted in bytes, not in characters`` () : Task = task {
     rejected |> assertRejected RequestMembers.Variables limit
 }
 
-// The deserializer reads every occurrence of a repeated member and keeps the last one
+/// The deserializer reads every occurrence of a repeated member and keeps the last one
 [<Theory>]
 [<InlineData(RequestMembers.Variables)>]
 [<InlineData(RequestMembers.Extensions)>]
@@ -267,7 +267,7 @@ let ``Request without extensions or with null ones has none`` () : Task = task {
     operations |> Assert.Single |> _.Extensions |> equals noExtensions
 }
 
-// GraphQL over HTTP takes a request whose extensions are not a map for a malformed one, like one with such variables
+/// GraphQL over HTTP takes a request whose extensions are not a map for a malformed one, like one with such variables
 [<Theory>]
 [<InlineData("[]")>]
 [<InlineData("true")>]
