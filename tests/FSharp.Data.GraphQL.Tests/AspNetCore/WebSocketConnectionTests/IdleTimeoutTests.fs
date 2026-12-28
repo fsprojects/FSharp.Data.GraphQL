@@ -24,9 +24,9 @@ let private withIdleTimeout (options : GraphQLOptions<Root>) = {
         WebsocketOptions = { options.WebsocketOptions with IdleTimeout = ValueSome idleTimeout }
 }
 
-// The connection looks at the clock whenever it starts to wait for its client, which it does again after every message, and when the timer of
-// such a wait ends. Every time it sets the next timer, unless the client has been idle for too long. The clock moves on only once that timer is
-// set, so the tests know to the minute when the connection is closed.
+// The connection looks at the clock whenever it starts to wait for its client while no operation runs, when the last operation ends during such a
+// wait, and when the timer of the wait ends. Every time it sets the next timer, unless the client has been idle for too long. The clock moves on
+// only once that timer is set, so the tests know to the minute when the connection is closed.
 
 /// Does something that the connection handles, once it has, and waits for its client again. It has to wait for its client before, too
 let private untilWaiting (clock : ObservedClock) (session : Session) (action : unit -> Task) : Task = task {
@@ -66,25 +66,14 @@ let private assertClosedWhenIdleFor (passed : TimeSpan) (clock : ObservedClock) 
 /// Checks that a connection that is idle from now on is closed once the time has passed, neither before nor after
 let private assertClosedWhenIdle (clock : ObservedClock) (session : Session) : Task = assertClosedWhenIdleFor TimeSpan.Zero clock session
 
-/// How often the connection may look for running operations before the test gives up on the one that has to end
-let private mostChecksForEnd = 28
-
-/// Moves the clock on from one check of the connection to the next, until a check finds no running operation, and returns the time that has passed.
-/// An operation still counts as running for a moment after it has taken the time of its end, and that moment is long on a busy computer
-let private untilNoneRuns (clock : ObservedClock) (session : Session) : Task<TimeSpan> = task {
-    // The connection needs the time at a check only when no operation runs
-    let noneRuns = TaskCompletionSource ()
-    clock.OnTimestamp <- noneRuns.TrySetResult >> ignore
-    let mutable checks = 0
-    while not noneRuns.Task.IsCompleted do
-        if checks = mostChecksForEnd then
-            fail "The operation still counts as running although it has ended"
-        if checks > 0 then
-            do! Task.Delay (timeout / float mostChecksForEnd)
-        do! session |> assertOpenAfter WebSocketConnectionLimits.ClockCheckInterval clock
-        checks <- checks + 1
+/// Does something after which the connection waits for its client while an operation runs, and returns once it does. No timer is set then, but the
+/// connection takes the time at which the wait starts
+let private untilWaitingDuringOperation (clock : ObservedClock) (action : unit -> unit) : Task = task {
+    let started = TaskCompletionSource TaskCreationOptions.RunContinuationsAsynchronously
+    clock.OnTimestamp <- started.TrySetResult >> ignore
+    action ()
+    do! waitForTask timeout "The connection does not wait for its client" started.Task
     clock.OnTimestamp <- ignore
-    return float checks * WebSocketConnectionLimits.ClockCheckInterval
 }
 
 [<Fact>]
@@ -131,17 +120,17 @@ let ``A connection is not idle while a subscription runs`` () : Task = task {
     let session = startConnectionWithClock clock TestSchema.executor (withIdleTimeout >> withOneOperation)
     use _ = session.Scope
     do! untilWaiting clock session (fun () -> initialize session)
+    let timers = clock.TimersFor WebSocketConnectionLimits.ClockCheckInterval
 
-    // Start a subscription that does not end by itself
-    do!
-        untilWaiting clock session (fun () ->
-            subscribe session "1" """subscription { watchMoon(id: "1") { id isMoon } }"""
-            Task.CompletedTask
-        )
+    // Start a subscription that does not end by itself, whose client only waits for events, for longer than it may be idle
+    let subscription = """subscription { watchMoon(id: "1") { id isMoon } }"""
+    do! untilWaitingDuringOperation clock (fun () -> subscribe session "1" subscription)
+    clock.Advance (3.0 * idleTimeout)
+    do! pingPong session
+    Assert.Equal (ValueNone, session.Socket.ServerCloseStatus)
 
-    // Its client only waits for events, for longer than it may be idle
-    for _ in 1..3 do
-        do! session |> assertOpenAfter idleTimeout clock
+    // The connection has not even set a timer meanwhile: each one would cost an exception a minute
+    Assert.Equal (timers, clock.TimersFor WebSocketConnectionLimits.ClockCheckInterval)
 
     // The client completes it. The connection runs the next operation only once the subscription has stopped
     do!
@@ -155,9 +144,6 @@ let ``A connection is not idle while a subscription runs`` () : Task = task {
             let! messages = receiveUntilTerminal session "2"
             Assert.Equal (MessageTypes.Complete, (List.last messages).Type)
         })
-
-    // The connection answers the next message only once it has removed the operation, which may still run for a moment after its last message
-    do! untilWaiting clock session (fun () -> pingPong session)
 
     // From then on the connection can be idle
     do! session |> assertClosedWhenIdle clock
@@ -173,21 +159,18 @@ let ``The time starts when the last operation ends, and not with the last messag
     do! untilWaiting clock session (fun () -> initialize session)
 
     // Start an operation that ends by itself, long after the last message of the client
+    do! untilWaitingDuringOperation clock (fun () -> subscribe session "1" "{ fast ... @defer { slow } }")
+    let! initial = receive session
+    Assert.Equal (MessageTypes.Next, initial.Type)
+    clock.Advance (3.0 * idleTimeout)
     do!
-        untilWaiting clock session (fun () -> task {
-            subscribe session "1" "{ fast ... @defer { slow } }"
-            let! initial = receive session
-            Assert.Equal (MessageTypes.Next, initial.Type)
-        })
-    do! session |> assertOpenAfter (3.0 * idleTimeout) clock
-    let ended = TaskCompletionSource TaskCreationOptions.RunContinuationsAsynchronously
-    clock.OnTimestamp <- ended.SetResult
-    slow.SetResult "slow"
-    do! waitForTask timeout "The operation did not record the time of its end" ended.Task
-    let! passed = session |> untilNoneRuns clock
+        untilWaiting clock session (fun () ->
+            slow.SetResult "slow"
+            Task.CompletedTask
+        )
 
     // The client has the whole time from then on
-    do! session |> assertClosedWhenIdleFor passed clock
+    do! session |> assertClosedWhenIdle clock
 }
 
 [<Fact>]
@@ -204,12 +187,10 @@ let ``The time starts with the last end of several operations, even when an earl
     use _ = session.Scope
     do! untilWaiting clock session (fun () -> initialize session)
     for number in 1..2 do
+        do! untilWaitingDuringOperation clock (fun () -> subscribe session $"%d{number}" "subscription { events }")
         do!
-            untilWaiting clock session (fun () ->
-                subscribe session $"%d{number}" "subscription { events }"
-                (fun () -> observers.Count = number)
-                |> waitUntil (fun () -> $"The subscription %d{number} did not start")
-            )
+            (fun () -> observers.Count = number)
+            |> waitUntil (fun () -> $"The subscription %d{number} did not start")
     let subscriptions = observers.ToArray ()
 
     // The first one ends, but does not get to record the time that it has taken
@@ -223,19 +204,49 @@ let ``The time starts with the last end of several operations, even when an earl
     do! waitForTask timeout "The first subscription did not end" firstEnded.Task
 
     // The second one ends half an hour later, and records that
-    do! session |> assertOpenAfter (TimeSpan.FromMinutes 30.0) clock
+    clock.Advance (TimeSpan.FromMinutes 30.0)
     let secondEnded = TaskCompletionSource TaskCreationOptions.RunContinuationsAsynchronously
     clock.OnTimestamp <- secondEnded.SetResult
     subscriptions[1].OnCompleted ()
     do! waitForTask timeout "The second subscription did not end" secondEnded.Task
     clock.OnTimestamp <- ignore
-    let beforeFirst = TimeSpan.FromMinutes 1.0
-    do! session |> assertOpenAfter beforeFirst clock
 
-    // Now the first one does too. The client still has the whole time from the end of the second one
-    canRecord.Set ()
-    let! passed = session |> untilNoneRuns clock
-    do! session |> assertClosedWhenIdleFor (beforeFirst + passed) clock
+    // A minute later the first one does too. The client still has the whole time from the end of the second one
+    let passed = TimeSpan.FromMinutes 1.0
+    clock.Advance passed
+    do!
+        untilWaiting clock session (fun () ->
+            canRecord.Set ()
+            Task.CompletedTask
+        )
+    do! session |> assertClosedWhenIdleFor passed clock
+}
+
+[<Fact>]
+let ``A message that comes at the moment when the connection would be closed keeps it open`` () : Task = task {
+    // Open a connection that may be idle for an hour
+    let clock = ObservedClock ()
+    let session = startConnectionWithClock clock TestSchema.executor withIdleTimeout
+    use _ = session.Scope
+    do! untilWaiting clock session (fun () -> initialize session)
+
+    // The client sends a ping while the connection asks whether the time has passed. The server has queued it once it asks for the next message
+    let receives = session.Socket.StartedReceives
+    clock.OnTimestamp <-
+        fun () ->
+            clock.OnTimestamp <- ignore
+            session.Socket.EnqueueText """{"type":"ping"}"""
+            SpinWait.SpinUntil ((fun () -> session.Socket.StartedReceives > receives), timeout) |> ignore
+    clock.Advance idleTimeout
+
+    // The connection answers it and stays open
+    let! pong = receive session
+    Assert.Equal (MessageTypes.Pong, pong.Type)
+    do! pingPong session
+    Assert.Equal (ValueNone, session.Socket.ServerCloseStatus)
+
+    // Close the connection
+    do! closeFromClient session
 }
 
 [<Fact>]

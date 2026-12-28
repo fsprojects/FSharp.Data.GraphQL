@@ -49,6 +49,7 @@ type FakeWebSocket () =
     // Written by the server's reader, read by the test
     let mutable deliveredBytes = 0L
     let mutable deliveredMessages = 0
+    let mutable startedReceives = 0
     // Written by the server's sender, read by the test
     let mutable sentFrames = 0
     // Set while the client does not read: the sends wait for it
@@ -99,6 +100,9 @@ type FakeWebSocket () =
     /// How many whole text messages the server has received so far
     member _.DeliveredMessages = Volatile.Read &deliveredMessages
 
+    /// How many times the server has asked for the next frame of the client so far, which it does once it has queued the message before
+    member _.StartedReceives = Volatile.Read &startedReceives
+
     /// The status the server closed the socket with; a close frame of the client does not change it
     override _.CloseStatus = serverCloseStatus |> ValueOption.toNullable
 
@@ -144,6 +148,7 @@ type FakeWebSocket () =
     /// Gives the server the next frame of the client, or as much of it as fits into the buffer and the rest with the next calls. Waits while
     /// the client has sent nothing, without regard to the cancellation token, and fails once the socket was aborted
     override _.ReceiveAsync (buffer : ArraySegment<byte>, _ : CancellationToken) : Task<WebSocketReceiveResult> = task {
+        Interlocked.Increment &startedReceives |> ignore
         let deliver (bytes : ReadOnlyMemory<byte>) =
             let count = min bytes.Length buffer.Count
             bytes.Slice(0, count).CopyTo (Memory<byte> (buffer.Array, buffer.Offset, count))

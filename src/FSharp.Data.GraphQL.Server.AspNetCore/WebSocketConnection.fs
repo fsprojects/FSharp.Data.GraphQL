@@ -261,9 +261,9 @@ type internal GraphQLWebSocketConnection<'Root>
     let active = Dictionary<SubscriptionId, int>()
     let mutable nextGeneration = 0
     // When the client has last completed a subscription that ran, as a timestamp of the time provider
-    let mutable lastCompletionAt = 0L
+    let mutable lastCompletionAt = timeProvider.GetTimestamp ()
     // When the last worker has ended, as a timestamp of the time provider. Written by the workers, read by the control loop
-    let mutable lastWorkerEndAt = 0L
+    let mutable lastWorkerEndAt = timeProvider.GetTimestamp ()
 
     /// Keeps the time at which a worker ends, unless another one has ended later: the workers may store their times in another order than they took
     /// them in
@@ -471,9 +471,10 @@ type internal GraphQLWebSocketConnection<'Root>
         elif active.Count >= maxActiveOperations then
             return! rejectSubscribe id (GQLProblemDetails.Create (limitReached ()))
         else
-            // No operation is started for a client that does not read what waits for it
-            do! waitForClient (outbound.WaitForRoomAsync lifetimeToken)
             let! hasWorkerRoom = waitForWorkerRoom ()
+            // No operation is started for a client that does not read what waits for it. Asked for last, as the events of other subscriptions may
+            // take the room while the operation waits for one to stop
+            do! waitForClient (outbound.WaitForRoomAsync lifetimeToken)
             // An operation that has waited behind another one, or for room, must not run once the client may not be served any more
             if mayNotBeServed () then
                 return false
@@ -595,22 +596,28 @@ type internal GraphQLWebSocketConnection<'Root>
             let mutable isIdle = false
             while not isIdle && not available.IsCompleted do
                 // Asked for before the time of the last end, which a worker writes before it is completed
-                let isRunning = workers.Values |> Seq.exists (fun handle -> not handle.Worker.IsCompleted)
-                let idle =
-                    if isRunning then
-                        TimeSpan.Zero
-                    else
-                        timeProvider.GetElapsedTime (max waitStarted (Volatile.Read &lastWorkerEndAt))
-                if idle >= idleTimeout then
-                    isIdle <- true
+                let running =
+                    workers.Values
+                    |> Seq.map _.Worker
+                    |> Seq.where (fun worker -> not worker.IsCompleted)
+                    |> Seq.toArray
+                if running.Length > 0 then
+                    // The client is not idle before the last of them ends, so the clock does not matter until then
+                    let! _ = Task.WhenAny [| available :> Task; yield! running |]
+                    ()
                 else
-                    try
-                        let wait = WebSocketConnectionLimits.nextClockCheck (idleTimeout - idle)
-                        let! _ = available.WaitAsync (wait, timeProvider, CancellationToken.None)
-                        ()
-                    with :? TimeoutException ->
-                        ()
-            if isIdle then
+                    let idle = timeProvider.GetElapsedTime (max waitStarted (Volatile.Read &lastWorkerEndAt))
+                    if idle >= idleTimeout then
+                        isIdle <- true
+                    else
+                        try
+                            let wait = WebSocketConnectionLimits.nextClockCheck (idleTimeout - idle)
+                            let! _ = available.WaitAsync (wait, timeProvider, CancellationToken.None)
+                            ()
+                        with :? TimeoutException ->
+                            ()
+            // A message may have come while the clock was asked, and the queue knows it before the wait for it does
+            if isIdle && inbox.Reader.Count = 0 then
                 logger.LogInformation ("Closing the connection of a client that has been idle for {timeout}", idleTimeout)
                 return ClientIdle
             else

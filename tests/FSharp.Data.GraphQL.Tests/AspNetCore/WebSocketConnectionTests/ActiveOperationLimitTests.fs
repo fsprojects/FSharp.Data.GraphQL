@@ -1,7 +1,9 @@
 module FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketConnectionTests.ActiveOperationLimitTests
 
 open System
+open System.Collections.Concurrent
 open System.Net.WebSockets
+open System.Reactive.Disposables
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
@@ -207,6 +209,51 @@ let ``An operation that waits for a completed subscription to stop does not star
     do! waitForTask timeout "The connection did not end with the application" session.Run
     do! session.Run
     Assert.Equal (1, source.Started)
+}
+
+[<Fact>]
+let ``An operation that has waited for a completed subscription to stop does not start before the client reads what waits for it`` () : Task = task {
+    // Open a connection that may run two operations at once, and whose subscriptions do not stop until the test lets them
+    use stopGate = new ManualResetEventSlim ()
+    let clock = ObservedClock ()
+    let observers = ConcurrentQueue<IObserver<obj>> ()
+    let source =
+        { new IObservable<obj> with
+            member _.Subscribe observer =
+                observers.Enqueue observer
+                Disposable.Create (fun () -> stopGate.Wait ()) }
+    let struct (operations, countOperations) = countingOperations ()
+    let session =
+        startConnectionWithClock clock (TestSchema.createExecutorWithSource source) (withMaxActiveOperations 2 >> countOperations)
+    use _ = session.Scope
+    do! initialize session
+    subscribe session "1" "subscription { events }"
+    subscribe session "2" "subscription { events }"
+    do! (fun () -> observers.Count = 2) |> waitUntil (fun () -> "The subscriptions did not start")
+
+    // Replace the second one, and let an event of the first one fill the queue of a client that has stopped reading
+    completeFromClient session "2"
+    subscribe session "3" "subscription { events }"
+    do!
+        (fun () -> clock.TimersFor WebSocketConnectionLimits.SubscriptionStopTimeout = 1)
+        |> waitUntil (fun () -> "The third subscription does not wait for the second one to stop")
+    session.Socket.BlockSends ()
+    (Seq.head observers).OnNext (String ('x', WebSocketConnectionLimits.OutgoingQueueByteLimit))
+    do!
+        (fun () -> session.Socket.HasWaitingSend)
+        |> waitUntil (fun () -> "The event is not on its way to the client")
+
+    // Nothing shows that the third one goes on waiting once the second one has stopped, so it gets some time to start by mistake
+    stopGate.Set ()
+    do! Task.Delay 200
+    Assert.Equal (2, operations.Value)
+
+    // It starts once the client reads
+    session.Socket.ResumeSends ()
+    do! (fun () -> operations.Value = 3) |> waitUntil (fun () -> "The third subscription did not start")
+
+    // Close the connection
+    do! closeFromClient session
 }
 
 [<Theory>]
