@@ -25,9 +25,24 @@ let Boundary = "graphql-test-boundary"
 [<Literal>]
 let MultipartContentType = MediaTypeNames.Multipart.FormData + "; boundary=" + Boundary
 
+[<Literal>]
+let ValidOperations = """{"query":"{ hero(id: \"1000\") { id } }"}"""
+
+/// The form field that maps files to the variables they stand for, as the GraphQL multipart request specification names it
+[<Literal>]
+let MapField = "map"
+
+[<Literal>]
+let ValidMap = """{"0":["variables.file"]}"""
+
 /// One form field of a multipart body, terminated by the line break that precedes the next boundary
 let formPart (name : string) (value : string) =
     $"--%s{Boundary}\r\n{HeaderNames.ContentDisposition}: form-data; name=\"%s{name}\"\r\n\r\n%s{value}\r\n"
+
+/// One file of a multipart body, terminated by the line break that precedes the next boundary
+let filePart (name : string) (fileName : string) (content : string) =
+    $"--%s{Boundary}\r\n{HeaderNames.ContentDisposition}: form-data; name=\"%s{name}\"; filename=\"%s{fileName}\"\r\n"
+    + $"{HeaderNames.ContentType}: {MediaTypeNames.Text.Plain}\r\n\r\n%s{content}\r\n"
 
 let closingBoundary = $"--%s{Boundary}--\r\n"
 
@@ -54,6 +69,15 @@ let formRequest (multipart : bool) (fields : struct (string * string) array) =
             fields
             |> Seq.map (fun struct (name, value) -> urlEncodedField name value)
         struct (MediaTypeNames.Application.FormUrlEncoded, String.Join ("&", encodedFields))
+
+/// The parts of a request that the client of this repository sends: operations, a map keyed by index,
+/// and the file named by its upload name rather than by its map key, so the server must not insist on the
+/// two matching.
+let clientStyleParts (map : string) = [|
+    formPart RequestBody.OperationsField ValidOperations
+    formPart MapField map
+    filePart "3f2b7a90-upload" "notes.txt" Marker
+|]
 
 /// <summary>What a client gets, as <see cref="executeOutcome"/> returns it</summary>
 type WrittenResponse = (struct {| StatusCode : int; ContentType : string; Body : string |})
@@ -106,6 +130,11 @@ let assertStatus (expectedStatus : int) (response : WrittenResponse) =
     if response.StatusCode <> expectedStatus then
         fail $"Expected status %d{expectedStatus}, but the response has status %d{response.StatusCode} and body:\n%s{response.Body}"
 
+/// <summary>Asserts that the response holds the hero that <see cref="ValidOperations"/> asks for</summary>
+let assertExecuted (response : WrittenResponse) =
+    assertStatus StatusCodes.Status200OK response
+    Assert.Contains ("\"1000\"", response.Body, StringComparison.Ordinal)
+
 /// Asserts the response is a problem details document with the given status and title
 let assertProblem (expectedStatus : int) (expectedTitle : string) (response : WrittenResponse) =
     assertStatus expectedStatus response
@@ -124,6 +153,11 @@ let assertProblem (expectedStatus : int) (expectedTitle : string) (response : Wr
 
     if status <> expectedStatus then
         fail $"Expected the problem status %d{expectedStatus}, but it is %d{status} in:\n%s{response.Body}"
+
+/// The detail of a problem details response
+let problemDetail (response : WrittenResponse) : string =
+    use document = JsonDocument.Parse response.Body
+    document.RootElement.GetProperty("detail").GetString () |> nonNull
 
 let assertDoesNotEcho (text : string) (response : WrittenResponse) =
     if response.Body.Contains (text, StringComparison.Ordinal) then

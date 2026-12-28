@@ -134,6 +134,9 @@
     <Compile Include="AspNetCore/SerializationTests.fs" />
     <Compile Include="AspNetCore/RequestHandlerExtensibilityTests.fs" />
     <Compile Include="AspNetCore/RequestBodyTests/Common.fs" />
+    <Compile Include="AspNetCore/RequestBodyTests/ExecutionTests.fs" />
+    <Compile Include="AspNetCore/RequestBodyTests/UnreadableBodyTests.fs" />
+    <Compile Include="AspNetCore/RequestBodyTests/LimitTests.fs" />
     <Compile Include="AspNetCore/RequestBodyTests/InvalidContentTests.fs" />
     <Compile Include="AspNetCore/IncrementalDeliveryTests.fs" />
     <Compile Include="AspNetCore/IncrementalDeliveryEndToEndTests.fs" />

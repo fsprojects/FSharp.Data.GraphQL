@@ -20,9 +20,16 @@ type HttpContext with
     /// as the GraphQL multipart request specification defines. The body of a form request without that field is taken for the JSON.
     /// </summary>
     /// <remarks>
-    /// A body that is not JSON of the expected shape is answered with a 400 problem details result. The result never repeats the
-    /// body. It quotes at most the first 256 characters of the reason the deserializer gives, because such a reason can name parts
-    /// of the body.
+    /// <para>
+    /// Recognized problems with the body are answered with a problem details result:
+    /// 400 for a body that is not JSON of the expected shape, for a malformed form, for a body that ends before its declared
+    /// length, and for a body that the request decompression middleware cannot decompress;
+    /// 413 for a body over the server's request body size limit.
+    /// </para>
+    /// <para>
+    /// The result never repeats the body. It quotes at most the first 256 characters of the reason the deserializer
+    /// or the form reader gives, because such a reason can name parts of the body.
+    /// </para>
     /// </remarks>
     /// <typeparam name="'T">Type to deserialize to</typeparam>
     /// <param name="expectedJson">An example of the expected JSON, which a 400 result shows the client.</param>
@@ -52,6 +59,7 @@ type HttpContext with
                 }
 
             return! JsonSerializer.DeserializeAsync<'T>(jsonStream, serializerOptions, ctx.RequestAborted)
-        with :? JsonException as ex ->
-            return! Error (RequestBody.invalidJson request expectedJson ex.Message)
+        with
+        | :? JsonException as ex -> return! Error (RequestBody.invalidJson request expectedJson ex.Message)
+        | RequestBody.UnreadableBody request problem -> return! Error problem
     }
