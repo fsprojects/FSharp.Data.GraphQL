@@ -5,7 +5,6 @@ open System.Buffers
 open System.Collections.Immutable
 open System.Diagnostics
 open System.Net.WebSockets
-open System.Text
 open System.Text.Json
 open System.Text.Unicode
 open System.Threading
@@ -133,13 +132,8 @@ type internal WebSocketMessageReader
                 let explanation = $"Message exceeds the maximum size of %d{maxMessageSize} bytes"
                 return Error (InvalidMessage (int WebSocketCloseStatus.MessageTooBig, explanation))
             else
-                if Debugger.IsAttached then
-                    let message =
-                        completeMessage
-                        |> Seq.filter (fun x -> x > 0uy)
-                        |> Seq.toArray
-                        |> Encoding.UTF8.GetString
-                    logger.LogInformation ("-> Request: {request}", message)
+                // Only the size, as a connection_init message may hold the credentials of the client
+                logger.LogTrace ("Received a message of {size} bytes", completeMessage.Count)
                 if completeMessage.Span.ContainsAnyExcept 0uy then
                     return Ok (ValueSome (ImmutableArray.Create<byte> completeMessage.Span))
                 else
