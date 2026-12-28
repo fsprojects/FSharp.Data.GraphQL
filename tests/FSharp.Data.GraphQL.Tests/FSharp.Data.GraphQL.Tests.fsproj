@@ -141,6 +141,8 @@
     <Compile Include="AspNetCore/RequestBodyTests/ServerFailureTests.fs" />
     <Compile Include="AspNetCore/RequestBodyTests/InvalidContentTests.fs" />
     <Compile Include="AspNetCore/RequestLimitTests.fs" />
+    <Compile Include="AspNetCore/CsrfPreventionTests/Common.fs" />
+    <Compile Include="AspNetCore/CsrfPreventionTests/RequestMethodTests.fs" />
     <Compile Include="AspNetCore/IncrementalDeliveryTests.fs" />
     <Compile Include="AspNetCore/IncrementalDeliveryEndToEndTests.fs" />
     <Compile Include="AspNetCore/SubscriptionWorkerTests.fs" />

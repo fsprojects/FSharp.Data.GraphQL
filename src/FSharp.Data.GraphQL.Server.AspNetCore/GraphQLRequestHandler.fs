@@ -519,6 +519,24 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
         return (TypedResults.Ok response) :> IResult
     }
 
+    /// <summary>
+    /// Answers a CORS preflight instead of executing it, as it carries no operation.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="HandleAsync"/> calls this before it reads the request, so an override of <see cref="HandleAsync"/> that
+    /// does not call the base implementation should call this first too.
+    /// </remarks>
+    /// <returns>
+    /// <see cref="Ok"/> when the request may be executed, or <see cref="Error"/> with the response to answer it with instead:
+    /// <c>204 No Content</c> for a CORS preflight.
+    /// </returns>
+    member _.CheckCsrfPrevention () : Result<unit, IResult> =
+        // An override of HandleAsync that dispatched a preflight would answer it with the introspection of the schema
+        if CsrfPrevention.isCorsPreflight ctx.Request then
+            Error (TypedResults.NoContent () :> IResult)
+        else
+            Ok ()
+
     /// Handle the request and return the result: the GraphQL response, or a problem details result
     /// (usually 400 or 413) when the request body cannot be read as a GraphQL request. Other status codes supplied
     /// by the host or an overridden handler are preserved.
@@ -528,6 +546,7 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
         if ctx.RequestAborted.IsCancellationRequested then
             return TypedResults.Empty
         else
+            do! handler.CheckCsrfPrevention ()
             match! handler.CheckOperationType () with
             | IntrospectionQuery optionalAstDocument -> return! handler.ExecuteIntrospectionQuery optionalAstDocument
             | OperationQuery content -> return! handler.ExecuteOperation (content)
