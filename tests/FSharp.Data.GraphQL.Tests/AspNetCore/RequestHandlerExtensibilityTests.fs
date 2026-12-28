@@ -472,7 +472,8 @@ let ``POST operation is deserialized from a single read of its body`` () : Task 
 
     let call = Assert.Single recorder.OperationCalls
     Assert.Equal (persistedQueryText, call.Query)
-    Assert.Equal (body.Length, body.BytesRead)
+    // Whether there is a body at all is told by its first byte, which is read before
+    Assert.Equal (body.Length + 1L, body.BytesRead)
     assertOkResponse outcome
 }
 

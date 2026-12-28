@@ -66,8 +66,54 @@ type CountingStream (content : byte array) =
         bytesRead <- bytesRead + int64 read
         read
 
+/// A request body that reads from the given stream, or from the given content, but can only be read forward, as the body stream
+/// of Kestrel, so that the form reader buffers it
+type ForwardOnlyRequestBody (inner : Stream) =
+    inherit Stream ()
+
+    new (content : byte array) = new ForwardOnlyRequestBody (new MemoryStream (content))
+
+    override _.CanRead = true
+    override _.CanSeek = false
+    override _.CanWrite = false
+    override _.Length = raise (NotSupportedException ())
+
+    override _.Position
+        with get () = raise (NotSupportedException ())
+        and set _ = raise (NotSupportedException ())
+
+    override _.Flush () = ()
+    override _.Read (buffer : byte[], offset : int, count : int) : int = inner.Read (buffer, offset, count)
+    override _.Seek (_ : int64, _ : SeekOrigin) : int64 = raise (NotSupportedException ())
+    override _.SetLength (_ : int64) = raise (NotSupportedException ())
+    override _.Write (_ : byte[], _ : int, _ : int) = raise (NotSupportedException ())
+
+/// <summary>
+/// A stream over the given content that fails with the given error once it was read up to the given offset, as the body of a
+/// request does when the server breaks halfway through reading it
+/// </summary>
+type FailingMemoryStream (content : byte array, failAfter : int, error : exn) =
+    inherit MemoryStream (content)
+
+    override stream.Read (buffer : byte[], offset : int, count : int) : int =
+        let position = int stream.Position
+
+        if position >= failAfter then
+            raise error
+
+        base.Read (buffer, offset, min count (failAfter - position))
+
+/// <summary>
+/// A request body that the server refuses to read, as Kestrel's body stream does once a read breaks a server limit such as
+/// <see cref="Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerLimits.MaxRequestBodySize"/> or the connection ends too early
+/// </summary>
+let rejectedBody (error : exn) : Stream = new ForwardOnlyRequestBody (new FailingMemoryStream ([||], 0, error))
+
 /// A request body of the text that can be read again
 let bodyStream (body : string) : Stream = new MemoryStream (Encoding.UTF8.GetBytes body)
+
+/// A request body of the text that can only be read forward
+let forwardOnlyBodyStream (body : string) : Stream = new ForwardOnlyRequestBody (Encoding.UTF8.GetBytes body)
 
 // Handlers
 
