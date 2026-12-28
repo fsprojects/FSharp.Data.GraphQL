@@ -211,6 +211,31 @@ let ``Should be able to execute a query using context, sending an input field wi
     result |> SimpleOperation.validateResult (Some input)
 }
 
+module NullableIdOperation =
+    let operation =
+        Provider.Operation<"""query IdQuery($input: Input) {
+            echo(input: $input) {
+              single {
+                stringId
+                stringIdOption
+                guidIdOption
+              }
+            }
+          }"""> ()
+
+/// The client once failed to read a nullable ID that has a value (#244)
+[<Fact; Trait("Execution", "Async")>]
+let ``Should be able to read nullable IDs with and without a value`` () : Task = task {
+    let single = InputField ("A", 2, System.Uri ("http://localhost:1234"), EmptyGuidAsString, stringOption = "id-1")
+
+    let! result = NullableIdOperation.operation.AsyncRun (context, Input (single))
+
+    result.Errors |> Assert.Empty
+    let output = result.Data.Value.Echo.Value.Single.Value
+    output.StringId |> equals "A"
+    output.StringIdOption |> equals (Some "id-1")
+    output.GuidIdOption |> equals None
+}
 module SingleRequiredUploadOperation =
     let operation =
         Provider.Operation<"""mutation SingleUpload($file: File!) {
