@@ -141,11 +141,10 @@ let rec __Type =
                             | ValueSome name ->
                                 let found = findIntrospected ctx name
                                 match ctx.TryArg "includeDeprecated" with
-                                | ValueNone
-                                | ValueSome false -> found.EnumValues |> ValueOption.map Array.toSeq
-                                | ValueSome true ->
+                                | ValueSome true -> found.EnumValues |> ValueOption.map Array.toSeq
+                                | _ ->
                                     found.EnumValues
-                                    |> ValueOption.map (fun x -> upcast (x |> Array.filter (fun f -> not f.IsDeprecated)))
+                                    |> ValueOption.map (fun x -> upcast (x |> Array.filter (fun v -> not v.IsDeprecated)))
                 )
                 Define.Field (
                     "inputFields",
