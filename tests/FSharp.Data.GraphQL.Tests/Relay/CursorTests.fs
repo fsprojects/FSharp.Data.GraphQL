@@ -8,6 +8,7 @@ module FSharp.Data.GraphQL.Tests.Relay.CursorTests
 open System
 open System.Collections.Immutable
 open System.Text.Json
+open System.Threading.Tasks
 open Xunit
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Types
@@ -223,11 +224,11 @@ let executeLetters (after : string) =
         getMockInputContext,
         variables = variables
     )
-    |> sync
 
 [<Fact>]
-let ``Connection field pages after a cursor ofOffset wrote`` () =
-    let result = executeLetters (Cursor.ofOffset 1)
+let ``Connection field pages after a cursor ofOffset wrote`` () : Task = task {
+    let! result = executeLetters (Cursor.ofOffset 1)
+
     ensureDirect result <| fun data errors ->
         empty errors
         data
@@ -241,6 +242,7 @@ let ``Connection field pages after a cursor ofOffset wrote`` () =
                 ]
             ]
         )
+}
 
 [<Theory>]
 [<InlineData("", "an empty string")>]
@@ -254,11 +256,13 @@ let ``Connection field pages after a cursor ofOffset wrote`` () =
 [<InlineData("YXJyYXljb25uZWN0aW9uOiAx", "a leading space in the offset")>]
 // arrayconnection:2147483648
 [<InlineData("YXJyYXljb25uZWN0aW9uOjIxNDc0ODM2NDg=", "an offset that overflows Int32")>]
-let ``Connection field reports a GraphQL error for a malformed after cursor`` (cursor : string, reason : string) =
-    let result = executeLetters cursor
+let ``Connection field reports a GraphQL error for a malformed after cursor`` (cursor : string, reason : string) : Task = task {
+    let! result = executeLetters cursor
+
     ensureDirect result <| fun data errors ->
         match errors with
         | [ error ] when error.Message = "Invalid cursor" -> ()
         | _ -> fail $"Expected the single error 'Invalid cursor' for a cursor with {reason} ('{cursor}'), but got %A{errors}"
         errors |> hasErrorAtPath [ box "letters" ] "Invalid cursor"
         data |> equals (upcast NameValueLookup.ofList [ "letters", null ])
+}

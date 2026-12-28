@@ -8,6 +8,7 @@ module FSharp.Data.GraphQL.Tests.Relay.NodeTests
 open System
 open System.Collections.Immutable
 open System.Text.Json
+open System.Threading.Tasks
 open Xunit
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Types
@@ -184,12 +185,13 @@ let ``fromGlobalId reads back the type name and local ID toGlobalId wrote`` (typ
 [<InlineData("/zox", "bytes that are not UTF-8")>]
 // person:4, well-formed but naming no person
 [<InlineData("cGVyc29uOjQ=", "a local ID that matches no object")>]
-let ``Node field returns null without errors for a malformed or unknown global ID`` (id : string, reason : string) =
+let ``Node field returns null without errors for a malformed or unknown global ID`` (id : string, reason : string) : Task = task {
     // The ID goes through a variable, so that any string reaches the resolver unchanged by GraphQL string escaping
     let variables = ImmutableDictionary<string, JsonElement>.Empty.Add ("id", JsonSerializer.SerializeToElement id)
-    let result =
+    let! result =
         Executor(schema).AsyncExecute ("query ($id: ID!) { node(id: $id) { id } }", getMockInputContext, variables = variables)
-        |> sync
+
     ensureDirect result <| fun data errors ->
         Assert.Empty errors
         data |> equals (upcast NameValueLookup.ofList [ "node", null ])
+}
