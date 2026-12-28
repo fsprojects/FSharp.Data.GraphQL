@@ -4,6 +4,7 @@ open System
 open System.Threading
 open System.Threading.Tasks
 open Microsoft.AspNetCore.Http
+open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Hosting
 open Microsoft.Extensions.Logging
 open Microsoft.Extensions.Options
@@ -24,6 +25,11 @@ type GraphQLWebSocketMiddleware<'Root>
     ) =
 
     let options = options.Value
+
+    let timeProvider =
+        match serviceProvider.GetService<TimeProvider> () with
+        | null -> TimeProvider.System
+        | timeProvider -> timeProvider
 
     // Checked when the pipeline is built: checked once a socket is accepted, it would abort every connection without a close code
     do
@@ -51,6 +57,7 @@ type GraphQLWebSocketMiddleware<'Root>
                         options,
                         serviceProvider,
                         logger,
+                        timeProvider,
                         WebSocketConnectionLimits.GracefulCloseTimeout,
                         WebSocketConnectionLimits.StalledClientTimeout,
                         connectionLifetime.Token

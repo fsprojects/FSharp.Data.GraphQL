@@ -51,6 +51,7 @@ module ServiceCollectionExtensions =
             EndpointUrl = endpointUrl
             ConnectionInitTimeout = TimeSpan.FromMilliseconds (GraphQLOptionsDefaults.WebSocketConnectionInitTimeoutInMs)
             ConnectionInitHandler = ValueNone
+            CloseOnAuthenticationExpiration = false
             CustomPingHandler = ValueNone
             MaxReceiveMessageSize = GraphQLOptionsDefaults.WebSocketMaxReceiveMessageSize
         }

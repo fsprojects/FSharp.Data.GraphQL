@@ -19,6 +19,11 @@ type ConnectionInitResult =
     /// </summary>
     | Accepted of payload : JsonDocument voption
     /// <summary>
+    /// The client may run operations until its credentials expire, such as at the end of the lifetime of its token. The connection is then closed as
+    /// <see cref="GraphQLTransportWSOptions.CloseOnAuthenticationExpiration"/> describes, whether that option is set or not.
+    /// </summary>
+    | AcceptedUntil of expires : DateTimeOffset * payload : JsonDocument voption
+    /// <summary>
     /// The connection is closed with <see cref="FSharp.Data.GraphQL.Shared.WebSockets.CustomWebSocketStatus.Forbidden"/> (4403) and the
     /// reason, such as <c>Forbidden</c>, which the client can read.
     /// </summary>
@@ -81,6 +86,25 @@ type GraphQLTransportWSOptions = {
     /// every client that the handshake has let through may run them, and the payload is ignored.
     /// </summary>
     ConnectionInitHandler : ConnectionInitHandler voption
+    /// <summary>
+    /// Whether a connection is closed once the authentication of its handshake has expired; <see langword="false"/> by default, as in SignalR.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The time is <see cref="Microsoft.AspNetCore.Authentication.AuthenticationProperties.ExpiresUtc"/> of the authentication result, which cookie
+    /// and JWT bearer authentication set. A handshake without it, such as an anonymous one, does not expire. The time is read once, so the renewal of
+    /// a cookie by a later request does not move it.
+    /// </para>
+    /// <para>
+    /// The connection is closed with <see cref="FSharp.Data.GraphQL.Shared.WebSockets.CustomWebSocketStatus.Forbidden"/> (4403). Its subscriptions
+    /// end at once and no further operation starts, but an operation in progress still gets its result.
+    /// </para>
+    /// <para>
+    /// A <see cref="ConnectionInitHandler"/> that sets <see cref="HttpContext.User"/> replaces the authentication of the handshake, so it has to give
+    /// the time itself, with <see cref="ConnectionInitResult.AcceptedUntil"/>.
+    /// </para>
+    /// </remarks>
+    CloseOnAuthenticationExpiration : bool
     CustomPingHandler : PingHandler voption
     /// <summary>
     /// The maximum size in bytes of a message a client may send, <see cref="GraphQLOptionsDefaults.WebSocketMaxReceiveMessageSize"/> by default.

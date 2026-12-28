@@ -39,6 +39,9 @@ let Anonymous = "anonymous"
 /// The user with the name
 let userOf (name : string) = ClaimsPrincipal (ClaimsIdentity ([| Claim (ClaimTypes.Name, name) |], SchemeName))
 
+/// How long the authentication of a user is valid
+let AuthenticationLifetime = TimeSpan.FromHours 1.0
+
 /// Signs a request in as the user that its Authorization header names
 type HeaderAuthenticationHandler (options : IOptionsMonitor<AuthenticationSchemeOptions>, logger : ILoggerFactory, encoder : UrlEncoder) =
     inherit AuthenticationHandler<AuthenticationSchemeOptions> (options, logger, encoder)
@@ -46,7 +49,9 @@ type HeaderAuthenticationHandler (options : IOptionsMonitor<AuthenticationScheme
     override this.HandleAuthenticateAsync () =
         match this.Request.Headers.Authorization.ToString () with
         | "" -> AuthenticateResult.NoResult ()
-        | user -> AuthenticateResult.Success (AuthenticationTicket (userOf user, SchemeName))
+        | user ->
+            let properties = AuthenticationProperties (ExpiresUtc = this.TimeProvider.GetUtcNow () + AuthenticationLifetime)
+            AuthenticateResult.Success (AuthenticationTicket (userOf user, properties, SchemeName))
         |> Task.FromResult
 
 /// The name of the user of the request
@@ -178,26 +183,42 @@ let private receiveMessage (socket : WebSocket) : Task<ReceivedMessage> = task {
     return deserializeMessage (Encoding.UTF8.GetString (buffer, 0, received.Count))
 }
 
-/// Sends the connection_init message, whose decision the application closes the connection with; returns the status of the close
-let initializeRejected (connectionInit : string) (socket : WebSocket) : Task<WebSocketCloseStatus voption> = task {
-    do! sendText socket connectionInit
+/// Waits until the application closes the connection, failing when it sends a message instead; returns the status of the close
+let receiveClose (socket : WebSocket) : Task<WebSocketCloseStatus voption> = task {
     use cancellation = new CancellationTokenSource (timeout)
     let! received = socket.ReceiveAsync (Memory<byte> (Array.zeroCreate 4096), cancellation.Token)
     equals WebSocketMessageType.Close received.MessageType
     return socket.CloseStatus |> ValueOption.ofNullable
 }
 
-/// Initializes the connection with the connection_init message and runs the operation, which has one field; returns the value of the field
-let runOperationAfter (connectionInit : string) (socket : WebSocket) (operation : string) : Task<string | null> = task {
+/// Sends the connection_init message of a client that the application rejects; returns the status that it closes the connection with
+let initializeRejected (connectionInit : string) (socket : WebSocket) : Task<WebSocketCloseStatus voption> = task {
+    do! sendText socket connectionInit
+    return! receiveClose socket
+}
+
+/// Sends the connection_init message of a client that the application accepts
+let initializeWith (connectionInit : string) (socket : WebSocket) : Task = task {
     do! sendText socket connectionInit
     let! acknowledgement = receiveMessage socket
     acknowledgement.Type |> equals MessageTypes.ConnectionAck
+}
 
+/// Runs the operation, which has one field, on an initialized connection; returns the value of the field
+let runInitialized (socket : WebSocket) (operation : string) : Task<string | null> = task {
     do! sendText socket (JsonSerializer.Serialize {| id = "1"; ``type`` = MessageTypes.Subscribe; payload = {| query = operation |} |})
     let! next = receiveMessage socket
     next.Type |> equals MessageTypes.Next
+    let! complete = receiveMessage socket
+    complete.Type |> equals MessageTypes.Complete
     let field = Seq.exactlyOne ((wantValueSome next.Payload).GetProperty("data").EnumerateObject ())
     return field.Value.GetString ()
+}
+
+/// Initializes the connection with the connection_init message and runs the operation, which has one field; returns the value of the field
+let runOperationAfter (connectionInit : string) (socket : WebSocket) (operation : string) : Task<string | null> = task {
+    do! initializeWith connectionInit socket
+    return! runInitialized socket operation
 }
 
 /// Initializes the connection and runs the operation, which has one field; returns the value of the field

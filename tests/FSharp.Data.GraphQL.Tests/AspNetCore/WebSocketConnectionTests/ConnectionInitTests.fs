@@ -16,11 +16,6 @@ open FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketConnectionTests.Common
 // The handler of connection_init, which decides whether a client may run operations. That the user it sets is the one of the
 // operations is a matter of the HTTP context, so the tests of the endpoint show it.
 
-let private withConnectionInitHandler (handler : ConnectionInitHandler) (options : GraphQLOptions<Root>) = {
-    options with
-        WebsocketOptions = { options.WebsocketOptions with ConnectionInitHandler = ValueSome handler }
-}
-
 [<Fact>]
 let ``Without a handler every client is accepted and the acknowledgement has no payload`` () : Task = task {
     // Open a connection
