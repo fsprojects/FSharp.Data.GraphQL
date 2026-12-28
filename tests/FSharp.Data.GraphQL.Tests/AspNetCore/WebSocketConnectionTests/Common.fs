@@ -1,9 +1,11 @@
 module internal FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketConnectionTests.Common
 
 open System
+open System.Collections.Concurrent
 open System.Diagnostics
 open System.IO
 open System.Net.WebSockets
+open System.Reactive.Disposables
 open System.Text
 open System.Text.Json
 open System.Text.Json.Serialization
@@ -209,6 +211,59 @@ type ReceivedMessage = {
     Payload : JsonElement voption
 }
 
+/// A clock that the test sets, and that shows what the connection waits for. A test that moves it on before the connection waits would only have
+/// the wait start later
+type ObservedClock () =
+    inherit FakeTimeProvider ()
+
+    let timers = ConcurrentDictionary<TimeSpan, int> ()
+
+    /// Called whenever a timestamp was taken, before its taker gets it
+    member val OnTimestamp : unit -> unit = ignore with get, set
+
+    /// How many timers were set so far to end after the time
+    member _.TimersFor (dueTime : TimeSpan) =
+        match timers.TryGetValue dueTime with
+        | true, count -> count
+        | false, _ -> 0
+
+    override _.CreateTimer (callback, state, dueTime, period) =
+        let timer = base.CreateTimer (callback, state, dueTime, period)
+        timers.AddOrUpdate (dueTime, 1, (fun _ count -> count + 1)) |> ignore
+        timer
+
+    override this.GetTimestamp () =
+        let timestamp = base.GetTimestamp ()
+        this.OnTimestamp ()
+        timestamp
+
+/// The source of subscriptions that have no events, and stop only once the gate is open
+type SlowlyStoppingSource (stopGate : ManualResetEventSlim) =
+
+    let counters = obj ()
+    let mutable started = 0
+    let mutable running = 0
+    let mutable mostAtOnce = 0
+
+    /// How many subscriptions have started so far
+    member _.Started = lock counters (fun () -> started)
+
+    /// How many subscriptions there were at once at most, with those that were stopping
+    member _.MostAtOnce = lock counters (fun () -> mostAtOnce)
+
+    interface IObservable<obj> with
+
+        member _.Subscribe _ =
+            lock counters (fun () ->
+                started <- started + 1
+                running <- running + 1
+                mostAtOnce <- max mostAtOnce running
+            )
+            Disposable.Create (fun () ->
+                stopGate.Wait ()
+                lock counters (fun () -> running <- running - 1)
+            )
+
 /// The services of an application that executes requests with the given executor
 let buildServices (executor : Executor<Root>) =
     let services = ServiceCollection ()
@@ -317,9 +372,25 @@ let startConnectionLoggingWithClock
         executor
         configure
 
+/// Starts a connection that ends when the token is cancelled, and tells the time by the clock, which the test sets
+let startEndingConnectionWithClock
+    (connectionToken : CancellationToken)
+    (clock : TimeProvider)
+    (executor : Executor<Root>)
+    (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>)
+    =
+    startConnectionWithTimeouts
+        NullLogger.Instance
+        clock
+        connectionToken
+        WebSocketConnectionLimits.GracefulCloseTimeout
+        WebSocketConnectionLimits.StalledClientTimeout
+        executor
+        configure
+
 /// Starts a connection that tells the time by the clock, which the test sets
 let startConnectionWithClock (clock : TimeProvider) (executor : Executor<Root>) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
-    startConnectionLoggingWithClock NullLogger.Instance clock executor configure
+    startEndingConnectionWithClock CancellationToken.None clock executor configure
 
 /// Starts a connection that writes its log to the logger
 let startConnectionLogging (logger : ILogger) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =

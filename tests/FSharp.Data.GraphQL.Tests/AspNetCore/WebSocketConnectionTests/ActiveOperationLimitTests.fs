@@ -109,64 +109,104 @@ let ``An id that is in use closes the connection with 4409 at the limit too`` ()
     Assert.Equal (ValueSome (enum<WebSocketCloseStatus> CustomWebSocketStatus.SubscriberAlreadyExists), session.Socket.ServerCloseStatus)
 }
 
-/// A schema with a subscription to a source that takes its time to stop
-module private SlowlyStoppingSchema =
+// Subscriptions that the client has completed, but whose source has not stopped yet
 
-    open FSharp.Data.GraphQL
-    open FSharp.Data.GraphQL.Types
-
-    let private rootType = Define.Object<Root> ("SubscriptionRoot", [ Define.Field ("id", StringType, fun _ root -> root.RequestId) ])
-
-    /// Creates an executor that counts how often its source is subscribed to, and whose source stops only once the gate is open
-    let createExecutor (stopGate : ManualResetEventSlim) =
-        let subscribers = ref 0
-        let source =
-            { new IObservable<obj> with
-                member _.Subscribe _ =
-                    Interlocked.Increment subscribers |> ignore
-                    { new IDisposable with
-                        member _.Dispose () = stopGate.Wait () } }
-        let provider =
-            { new ISubscriptionProvider with
-                member _.AsyncRegister _ = async.Return ()
-                member _.Add _ _ _ = source
-                member _.AsyncPublish _ _ = async.Return ()
-                member _.AsyncPublishTag _ _ _ = async.Return () }
-        let subscription =
-            Define.SubscriptionObject<Root> (
-                "Subscription",
-                [ Define.SubscriptionField ("events", rootType, StringType, (fun _ _ (event : string) -> Some event)) ]
-            )
-        let query = Define.Object<Root> ("Query", [ Define.Field ("id", StringType, fun _ root -> root.RequestId) ])
-        let config = { SchemaConfig.Default with SubscriptionProvider = provider }
-        struct (subscribers, Executor (Schema<Root> (query, subscription = subscription, config = config)))
+/// Starts the only subscription that the connection may run, completes it, and starts another one, which waits for the first one to stop
+let private replaceSubscription (clock : ObservedClock) (source : SlowlyStoppingSource) (session : Session) : Task = task {
+    subscribe session "1" "subscription { events }"
+    do! (fun () -> source.Started = 1) |> waitUntil (fun () -> "The first subscription did not start")
+    completeFromClient session "1"
+    subscribe session "2" "subscription { events }"
+    do!
+        (fun () -> clock.TimersFor WebSocketConnectionLimits.SubscriptionStopTimeout = 1)
+        |> waitUntil (fun () -> "The second subscription does not wait for the first one to stop")
+}
 
 /// A client could otherwise run any number of them by completing each one right after its start
 [<Fact>]
 let ``A subscription that has not stopped yet after its client completed it keeps the next one waiting`` () : Task = task {
     // Open a connection that may run one operation at once, and whose subscriptions do not stop until the test lets them
-    use stopGate = new ManualResetEventSlim (false)
-    let struct (subscribers, executor) = SlowlyStoppingSchema.createExecutor stopGate
-    let session = startConnectionWith executor (withMaxActiveOperations 1)
+    use stopGate = new ManualResetEventSlim ()
+    let clock = ObservedClock ()
+    let source = SlowlyStoppingSource stopGate
+    let session = startConnectionWithClock clock (TestSchema.createExecutorWithSource source) (withMaxActiveOperations 1)
     use _ = session.Scope
     do! initialize session
-    subscribe session "1" "subscription { events }"
-    do! (fun () -> subscribers.Value = 1) |> waitUntil (fun () -> "The first subscription did not start")
 
-    // Complete it and start another one, which does not start while the first one stops
-    completeFromClient session "1"
-    subscribe session "2" "subscription { events }"
-    // Whatever the server would start, it starts in this time: both messages are already in the socket
-    do! Task.Delay 200
-    Assert.Equal (1, subscribers.Value)
-
-    // The client is not refused the second one, since it runs no other
+    // Replace a subscription with another one, which is not refused, since the client runs no other
+    do! session |> replaceSubscription clock source
     stopGate.Set ()
-    do! (fun () -> subscribers.Value = 2) |> waitUntil (fun () -> "The second subscription did not start once the first one had stopped")
+    do! (fun () -> source.Started = 2) |> waitUntil (fun () -> "The second subscription did not start once the first one had stopped")
     do! pingPong session
+
+    // It has not started before the first one had stopped
+    Assert.Equal (1, source.MostAtOnce)
 
     // Close the connection
     do! closeFromClient session
+}
+
+[<Fact>]
+let ``An operation is refused when a completed subscription does not stop in time, and the others and the connection go on`` () : Task = task {
+    // Open a connection that may run two operations at once, and whose subscriptions do not stop until the test lets them
+    let limit = 2
+    use stopGate = new ManualResetEventSlim ()
+    let clock = ObservedClock ()
+    let source = SlowlyStoppingSource stopGate
+    let session = startConnectionWithClock clock (TestSchema.createExecutorWithSource source) (withMaxActiveOperations limit)
+    use _ = session.Scope
+    do! initialize session
+    subscribe session "1" "subscription { events }"
+    subscribe session "2" "subscription { events }"
+    do! (fun () -> source.Started = limit) |> waitUntil (fun () -> "The subscriptions did not start")
+
+    // Replace the first one, which has all the time it may take to stop
+    completeFromClient session "1"
+    subscribe session "3" "subscription { events }"
+    do!
+        (fun () -> clock.TimersFor WebSocketConnectionLimits.SubscriptionStopTimeout = 1)
+        |> waitUntil (fun () -> "The third subscription does not wait for the first one to stop")
+    clock.Advance WebSocketConnectionLimits.SubscriptionStopTimeout
+    do! assertRejected session "3" limit
+
+    // The next operation is refused without another wait, for which the clock would have to move on, and the connection is still in order
+    subscribe session "4" "subscription { events }"
+    do! assertRejected session "4" limit
+    do! pingPong session
+    Assert.Equal (limit, source.Started)
+
+    // Once they can stop, there is room again
+    stopGate.Set ()
+    completeFromClient session "2"
+    subscribe session "5" "subscription { events }"
+    do! (fun () -> source.Started = limit + 1) |> waitUntil (fun () -> "No subscription started once the others had stopped")
+    do! pingPong session
+    Assert.Equal (limit, source.MostAtOnce)
+
+    // Close the connection
+    do! closeFromClient session
+}
+
+[<Fact>]
+let ``An operation that waits for a completed subscription to stop does not start when the connection ends at that moment`` () : Task = task {
+    // Open a connection that may run one operation at once, and whose subscriptions do not stop until the test lets them
+    use application = new CancellationTokenSource ()
+    use stopGate = new ManualResetEventSlim ()
+    let clock = ObservedClock ()
+    let source = SlowlyStoppingSource stopGate
+    let session = startEndingConnectionWithClock application.Token clock (TestSchema.createExecutorWithSource source) (withMaxActiveOperations 1)
+    use _ = session.Scope
+    do! initialize session
+
+    // Replace a subscription with another one, and stop the application right after the first one has ended: that is when its time is taken
+    do! session |> replaceSubscription clock source
+    clock.OnTimestamp <- application.Cancel
+    stopGate.Set ()
+
+    // The connection ends without the second one
+    do! waitForTask timeout "The connection did not end with the application" session.Run
+    do! session.Run
+    Assert.Equal (1, source.Started)
 }
 
 [<Theory>]
