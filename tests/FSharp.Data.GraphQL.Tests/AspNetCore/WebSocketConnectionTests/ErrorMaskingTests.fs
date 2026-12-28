@@ -291,7 +291,8 @@ let ``A GraphQL error thrown while an operation starts ends only that operation 
     let! messages = receiveUntilTerminal session "1"
     let error = Assert.Single messages
     error.Type |> equals MessageTypes.Error
-    (payloadOf error).EnumerateArray ()
+    payloadOf error
+    |> _.EnumerateArray()
     |> single
     |> messageOf
     |> equals "The root is closed"
