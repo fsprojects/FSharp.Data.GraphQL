@@ -57,10 +57,34 @@ let private assertClosedAfter (time : TimeSpan) (clock : ObservedClock) (session
     Assert.Equal ("Idle timeout", session.Socket.CloseStatusDescription)
 }
 
-/// Checks that a connection that is idle from now on is closed once the time has passed, neither before nor after
-let private assertClosedWhenIdle (clock : ObservedClock) (session : Session) : Task = task {
-    do! session |> assertOpenAfter almostIdleTimeout clock
+/// Checks that a connection that has been idle for the time is closed once the rest of the idle timeout has passed, neither before nor after
+let private assertClosedWhenIdleFor (passed : TimeSpan) (clock : ObservedClock) (session : Session) : Task = task {
+    do! session |> assertOpenAfter (almostIdleTimeout - passed) clock
     do! session |> assertClosedAfter (idleTimeout - almostIdleTimeout) clock
+}
+
+/// Checks that a connection that is idle from now on is closed once the time has passed, neither before nor after
+let private assertClosedWhenIdle (clock : ObservedClock) (session : Session) : Task = assertClosedWhenIdleFor TimeSpan.Zero clock session
+
+/// How often the connection may look for running operations before the test gives up on the one that has to end
+let private mostChecksForEnd = 28
+
+/// Moves the clock on from one check of the connection to the next, until a check finds no running operation, and returns the time that has passed.
+/// An operation still counts as running for a moment after it has taken the time of its end, and that moment is long on a busy computer
+let private untilNoneRuns (clock : ObservedClock) (session : Session) : Task<TimeSpan> = task {
+    // The connection needs the time at a check only when no operation runs
+    let noneRuns = TaskCompletionSource ()
+    clock.OnTimestamp <- noneRuns.TrySetResult >> ignore
+    let mutable checks = 0
+    while not noneRuns.Task.IsCompleted do
+        if checks = mostChecksForEnd then
+            fail "The operation still counts as running although it has ended"
+        if checks > 0 then
+            do! Task.Delay (timeout / float mostChecksForEnd)
+        do! session |> assertOpenAfter WebSocketConnectionLimits.ClockCheckInterval clock
+        checks <- checks + 1
+    clock.OnTimestamp <- ignore
+    return float checks * WebSocketConnectionLimits.ClockCheckInterval
 }
 
 [<Fact>]
@@ -132,6 +156,9 @@ let ``A connection is not idle while a subscription runs`` () : Task = task {
             Assert.Equal (MessageTypes.Complete, (List.last messages).Type)
         })
 
+    // The connection answers the next message only once it has removed the operation, which may still run for a moment after its last message
+    do! untilWaiting clock session (fun () -> pingPong session)
+
     // From then on the connection can be idle
     do! session |> assertClosedWhenIdle clock
 }
@@ -157,10 +184,10 @@ let ``The time starts when the last operation ends, and not with the last messag
     clock.OnTimestamp <- ended.SetResult
     slow.SetResult "slow"
     do! waitForTask timeout "The operation did not record the time of its end" ended.Task
-    clock.OnTimestamp <- ignore
+    let! passed = session |> untilNoneRuns clock
 
     // The client has the whole time from then on
-    do! session |> assertClosedWhenIdle clock
+    do! session |> assertClosedWhenIdleFor passed clock
 }
 
 [<Fact>]
@@ -202,13 +229,13 @@ let ``The time starts with the last end of several operations, even when an earl
     subscriptions[1].OnCompleted ()
     do! waitForTask timeout "The second subscription did not end" secondEnded.Task
     clock.OnTimestamp <- ignore
-    do! session |> assertOpenAfter (TimeSpan.FromMinutes 1.0) clock
+    let beforeFirst = TimeSpan.FromMinutes 1.0
+    do! session |> assertOpenAfter beforeFirst clock
 
     // Now the first one does too. The client still has the whole time from the end of the second one
     canRecord.Set ()
-    do! session |> assertOpenAfter (TimeSpan.FromMinutes 28.0) clock
-    do! session |> assertOpenAfter (TimeSpan.FromMinutes 30.0) clock
-    do! session |> assertClosedAfter (TimeSpan.FromMinutes 1.0) clock
+    let! passed = session |> untilNoneRuns clock
+    do! session |> assertClosedWhenIdleFor (beforeFirst + passed) clock
 }
 
 [<Fact>]
