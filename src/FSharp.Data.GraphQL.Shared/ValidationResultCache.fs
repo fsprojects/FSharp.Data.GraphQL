@@ -215,7 +215,7 @@ module internal DocumentHashing =
         struct (acc.State, acc.Size)
 
 /// <summary>
-/// Gives each instance of a schema and of its introspection a number, by which a <see cref="ValidationResultKey"/>
+/// Gives each instance of an introspection and of a type map a number, by which a <see cref="ValidationResultKey"/>
 /// identifies what a document is validated against.
 /// </summary>
 /// <remarks>
@@ -241,11 +241,11 @@ module private SchemaNumbering =
 /// </summary>
 /// <remarks>
 /// <para>
-/// Two keys are equal only when they are for the same schema instance, with the same introspection, hold structurally
-/// equal documents and are for the same number of reported errors, so a cache never serves the result of one document for
-/// another, nor the result for one schema for another, nor the errors that one executor reports for those of another. The
-/// introspection changes when a schema does, and two schemas can share one while their types differ in what it does not
-/// tell, such as the literals that a scalar accepts.
+/// Two keys are equal only when they are for the same instances of the introspection and of the types of a schema, hold
+/// structurally equal documents and are for the same number of reported errors, so a cache never serves the result of one
+/// document for another, nor the result for one schema for another, nor the errors that one executor reports for those of
+/// another. These two are all that a validation reads from a schema. The introspection alone is not enough: two schemas can
+/// share it while their types differ in what it does not tell, such as the literals that a scalar accepts.
 /// </para>
 /// <para>
 /// Hash codes only bucket the keys: to find a key, a cache compares it with every key of the same hash code. If clients
@@ -270,9 +270,9 @@ type ValidationResultKey =
     /// the instance would keep a schema alive that the application has dropped.
     val private introspectionNumber : int64
 
-    /// The number of the schema instance the document is validated against, or zero for a schema that is known by its
+    /// The number of the instance of the types the document is validated against, or zero for a schema that is known by its
     /// introspection only
-    val private schemaNumber : int64
+    val private typeMapNumber : int64
 
     /// The number of errors that the validation of the document reports, which its result depends on. It is not a part of the
     /// hash code: a server uses a few such numbers at most, so it only has to tell a few keys of one document apart.
@@ -288,13 +288,13 @@ type ValidationResultKey =
 
     val private hashCode : int
 
-    private new (schemaNumber : int64, introspection : IntrospectionSchema, document : Document, maxValidationErrors : int) =
+    private new (introspection : IntrospectionSchema, typeMapNumber : int64, document : Document, maxValidationErrors : int) =
         let struct (documentHash, documentSize) = DocumentHashing.hashAndMeasure document
         let introspectionNumber = SchemaNumbering.numberOf introspection
-        let hash = DocumentHashing.mix (DocumentHashing.mix documentHash (uint64 introspectionNumber)) (uint64 schemaNumber)
+        let hash = DocumentHashing.mix (DocumentHashing.mix documentHash (uint64 introspectionNumber)) (uint64 typeMapNumber)
         {
             introspectionNumber = introspectionNumber
-            schemaNumber = schemaNumber
+            typeMapNumber = typeMapNumber
             maxValidationErrors = maxValidationErrors
             Document = document
             DocumentSize = documentSize
@@ -302,15 +302,12 @@ type ValidationResultKey =
         }
 
     /// <summary>Creates the key of the result of validating the document against the schema.</summary>
-    /// <param name="schema">The schema the document is validated against.</param>
-    /// <param name="introspection">
-    /// The introspection of the schema that the validation uses. A schema that changes returns another one, so it is read from
-    /// <see cref="Types.ISchema.Introspected"/> once, for both the key and the validation.
-    /// </param>
+    /// <param name="introspection">The introspection of the schema, the same instance that the validation gets.</param>
+    /// <param name="typeMap">The types of the schema, the same instance that the validation gets.</param>
     /// <param name="document">The validated document.</param>
     /// <param name="maxValidationErrors">The number of errors that the validation of the document reports.</param>
-    new (schema : Types.ISchema, introspection : IntrospectionSchema, document : Document, maxValidationErrors : int) =
-        ValidationResultKey (SchemaNumbering.numberOf schema, introspection, document, maxValidationErrors)
+    new (introspection : IntrospectionSchema, typeMap : Types.TypeMap, document : Document, maxValidationErrors : int) =
+        ValidationResultKey (introspection, SchemaNumbering.numberOf typeMap, document, maxValidationErrors)
 
     /// <summary>
     /// Creates the key of the result of validating the document against a schema that is known by its introspection only,
@@ -320,7 +317,7 @@ type ValidationResultKey =
     /// <param name="schema">The introspection of the schema the document is validated against.</param>
     /// <param name="document">The validated document.</param>
     new (schema : IntrospectionSchema, document : Document) =
-        ValidationResultKey (0L, schema, document, DocumentLimitsDefaults.MaxValidationErrors)
+        ValidationResultKey (schema, 0L, document, DocumentLimitsDefaults.MaxValidationErrors)
 
     /// <summary>Creates a key with the given hash code, so that tests can make the keys of different documents collide.</summary>
     /// <param name="schema">The introspection of the schema the document is validated against.</param>
@@ -330,7 +327,7 @@ type ValidationResultKey =
         let struct (_, documentSize) = DocumentHashing.hashAndMeasure document
         {
             introspectionNumber = SchemaNumbering.numberOf schema
-            schemaNumber = 0L
+            typeMapNumber = 0L
             maxValidationErrors = DocumentLimitsDefaults.MaxValidationErrors
             Document = document
             DocumentSize = documentSize
@@ -338,8 +335,8 @@ type ValidationResultKey =
         }
 
     /// <summary>
-    /// Indicates whether both keys are for the same schema instances and the same number of reported errors, and hold
-    /// structurally equal documents.
+    /// Indicates whether both keys are for the same instances of the introspection and of the types and for the same number of
+    /// reported errors, and hold structurally equal documents.
     /// </summary>
     /// <param name="other">The key to compare with.</param>
     member key.Equals (other : ValidationResultKey | null) =
@@ -348,7 +345,7 @@ type ValidationResultKey =
         | other ->
             key.hashCode = other.hashCode
             && key.introspectionNumber = other.introspectionNumber
-            && key.schemaNumber = other.schemaNumber
+            && key.typeMapNumber = other.typeMapNumber
             && key.maxValidationErrors = other.maxValidationErrors
             // Requests with the same query text usually parse it again, which makes equal documents that are not the same instance
             && (obj.ReferenceEquals (key.Document, other.Document)

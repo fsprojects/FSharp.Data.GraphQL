@@ -1,6 +1,7 @@
 /// The executor with the cache: every document gets the result of its own validation against the schema it is executed with
 module FSharp.Data.GraphQL.Tests.ValidationCacheTests.ExecutorTests
 
+open System
 open System.Collections
 open System.Collections.Generic
 open Microsoft.Extensions.Caching.Memory
@@ -99,37 +100,37 @@ let ``Executor caches validation results in a keyed memory cache of the service 
 
     Assert.Equal (1, (memoryCache :?> MemoryCache).Count)
 
-/// A schema whose introspected representation and types are those of the schemas currently set, as a custom schema can change
-/// them
-let private replaceableSchema (schema : ISchema<unit>) (introspected : ISchema ref) (types : ISchema ref) = {
+/// A custom schema that gets its introspected representation from one schema and everything else from another one, each time
+/// that it is asked for them
+let private customSchema (getSchema : unit -> ISchema<unit>) (getIntrospected : unit -> ISchema) = {
     new ISchema<unit> with
-        member _.Query = schema.Query
-        member _.Mutation = schema.Mutation
-        member _.Subscription = schema.Subscription
+        member _.Query = getSchema().Query
+        member _.Mutation = getSchema().Mutation
+        member _.Subscription = getSchema().Subscription
     interface ISchema with
-        member _.TypeMap = types.Value.TypeMap
-        member _.Query = (schema :> ISchema).Query
-        member _.Mutation = (schema :> ISchema).Mutation
-        member _.Subscription = (schema :> ISchema).Subscription
-        member _.Directives = schema.Directives
-        member _.TryFindType typeName = schema.TryFindType typeName
-        member _.GetPossibleTypes typeDef = schema.GetPossibleTypes typeDef
-        member _.IsPossibleType abstractDef objectDef = schema.IsPossibleType abstractDef objectDef
-        member _.Introspected = introspected.Value.Introspected
-        member _.ParseError path error = schema.ParseError path error
-        member _.SubscriptionProvider = schema.SubscriptionProvider
-        member _.LiveFieldSubscriptionProvider = schema.LiveFieldSubscriptionProvider
+        member _.TypeMap = getSchema().TypeMap
+        member _.Query = (getSchema () :> ISchema).Query
+        member _.Mutation = (getSchema () :> ISchema).Mutation
+        member _.Subscription = (getSchema () :> ISchema).Subscription
+        member _.Directives = getSchema().Directives
+        member _.TryFindType typeName = getSchema().TryFindType typeName
+        member _.GetPossibleTypes typeDef = getSchema().GetPossibleTypes typeDef
+        member _.IsPossibleType abstractDef objectDef = getSchema().IsPossibleType abstractDef objectDef
+        member _.Introspected = getIntrospected().Introspected
+        member _.ParseError path error = getSchema().ParseError path error
+        member _.SubscriptionProvider = getSchema().SubscriptionProvider
+        member _.LiveFieldSubscriptionProvider = getSchema().LiveFieldSubscriptionProvider
     interface IEnumerable<NamedDef> with
-        member _.GetEnumerator () = (schema :> IEnumerable<NamedDef>).GetEnumerator()
+        member _.GetEnumerator () = (getSchema () :> IEnumerable<NamedDef>).GetEnumerator()
     interface IEnumerable with
-        member _.GetEnumerator () = (schema :> IEnumerable).GetEnumerator()
+        member _.GetEnumerator () = (getSchema () :> IEnumerable).GetEnumerator()
 }
 
-/// <summary>A schema whose argument <c>x</c> is of a custom scalar of the given name that accepts the given literals</summary>
-let private scalarSchema (name : string) (acceptedLiterals : InputLiteralKinds) =
+/// <summary>A schema whose argument <c>x</c> is of a custom scalar that accepts the given literals</summary>
+let private decimalSchema (acceptedLiterals : InputLiteralKinds) =
     let decimalType =
         Define.Scalar<decimal> (
-            name = name,
+            name = "Decimal",
             coerceInput = (fun _ -> Ok 0m : Result<decimal, string>),
             coerceOutput = (unbox<decimal> >> Some),
             acceptedLiterals = acceptedLiterals
@@ -139,12 +140,12 @@ let private scalarSchema (name : string) (acceptedLiterals : InputLiteralKinds) 
 [<Fact>]
 let ``Schemas that share their introspection do not share validation results`` () =
     // The introspection does not tell the literals that a scalar accepts, and a custom schema can return that of another one
-    let numberSchema = scalarSchema "Decimal" InputLiteralKinds.Int
-    let stringSchema = scalarSchema "Decimal" InputLiteralKinds.String
-    let introspected = ref (numberSchema :> ISchema)
+    let numberSchema = decimalSchema InputLiteralKinds.Int
+    let stringSchema = decimalSchema InputLiteralKinds.String
     let cache = MemoryValidationResultCache () :> IValidationResultCache
-    let numberExecutor = Executor (replaceableSchema numberSchema introspected (ref (numberSchema :> ISchema)), [], ValueSome cache)
-    let stringExecutor = Executor (replaceableSchema stringSchema introspected (ref (stringSchema :> ISchema)), [], ValueSome cache)
+    let numberExecutor = Executor (numberSchema, [], ValueSome cache)
+    let stringExecutor =
+        Executor (customSchema (fun () -> stringSchema) (fun () -> numberSchema), [], ValueSome cache)
     let document = parse "{ f(x: 1) }"
 
     numberExecutor.CreateExecutionPlan document
@@ -153,38 +154,77 @@ let ``Schemas that share their introspection do not share validation results`` (
     |> ensureRejected "the document against the scalar that accepts a String literal only"
 
 [<Fact>]
-let ``Schema that changes before the validation does not get its result cached for the old introspection`` () =
-    // The scalars have different names: a validation with the introspection of one schema and the types of the other one does not
-    // find the scalar among the types and accepts any literal for it
-    let intSchema = scalarSchema "Number" InputLiteralKinds.Int
-    let booleanSchema = scalarSchema "Flag" InputLiteralKinds.Boolean
-    let current = ref (intSchema :> ISchema)
+let ``Validation results are cached for a schema that makes a new introspection and new types on every call`` () =
+    let createIntSchema () = createSchema (Define.Input ("x", Nullable IntType)) :> ISchema<unit>
     let cache = MemoryValidationResultCache () :> IValidationResultCache
-    // The executor has created the key when it calls the cache, and the cache has not started the validation yet
-    let changingCache = {
+    let validations = ref 0
+    let countingCache = {
         new IValidationResultCache with
             member _.GetOrAdd producer key =
-                current.Value <- booleanSchema
-                cache.GetOrAdd producer key
+                let countingProducer () =
+                    validations.Value <- validations.Value + 1
+                    producer ()
+                cache.GetOrAdd countingProducer key
     }
-    let document = parse "{ f(x: true) }"
+    let schema = customSchema createIntSchema (fun () -> createIntSchema ())
+    let executor = Executor (schema, [], ValueSome countingCache)
 
-    let changingExecutor = Executor (replaceableSchema intSchema current current, [], ValueSome changingCache)
-    changingExecutor.CreateExecutionPlan document
-    |> ensureRejected "a Boolean literal for the scalar that accepts an Int literal only, which the argument had when the key was created"
-    changingExecutor.CreateExecutionPlan document
-    |> ensureAccepted "the document after the argument got the scalar that accepts a Boolean literal"
+    executor.CreateExecutionPlan "{ f(x: 1) }"
+    |> ensureAccepted "the document"
+    executor.CreateExecutionPlan "{ f(x: 1) }"
+    |> ensureAccepted "the document requested again"
+
+    Assert.Equal (1, validations.Value)
 
 [<Fact>]
-let ``Executor validates against the current introspected schema`` () =
+let ``Executor reads a custom schema again after its introspection has failed`` () =
     let schema = createSchema (Define.Input ("x", Nullable IntType)) :> ISchema<unit>
-    let current = ref (schema :> ISchema)
-    let executor = Executor (replaceableSchema schema current current)
-    let document = parse "{ f(x: true) }"
+    let reads = ref 0
+    let getIntrospected () =
+        reads.Value <- reads.Value + 1
+        if reads.Value = 1 then
+            invalidOp "The introspection is not available yet"
+        schema :> ISchema
+    let executor = Executor (customSchema (fun () -> schema) getIntrospected)
 
-    executor.CreateExecutionPlan document
-    |> ensureRejected "a Boolean literal for an Int argument"
+    Assert.Throws<InvalidOperationException> (fun () -> executor.CreateExecutionPlan "{ f(x: 1) }" |> ignore)
+    |> ignore
+    executor.CreateExecutionPlan "{ f(x: 1) }"
+    |> ensureAccepted "the document requested again"
+    executor.CreateExecutionPlan "{ f(x: 2) }"
+    |> ensureAccepted "another document"
 
-    current.Value <- createSchema (Define.Input ("x", Nullable BooleanType))
-    executor.CreateExecutionPlan document
-    |> ensureAccepted "the document after the argument became a Boolean one"
+    // The introspection that was read is kept
+    Assert.Equal (2, reads.Value)
+
+/// <summary>A schema with the single field <c>f(x): String</c>, which returns the text of its argument</summary>
+let private echoSchema (argument : InputFieldDef) =
+    let query =
+        Define.Object<unit> (
+            "Query",
+            [ Define.Field ("f", StringType, "Returns the text of x", [ argument ], fun ctx () -> string ctx.Args["x"]) ]
+        )
+    Schema (query) :> ISchema<unit>
+
+let private ensureReturns (expected : string) (result : Async<GQLExecutionResult>) =
+    ensureDirect (sync result) <| fun data errors ->
+        empty errors
+        data |> equals (upcast NameValueLookup.ofList [ "f", upcast expected ])
+
+[<Fact>]
+let ``Changed schema is validated and executed by a new executor and not validated by the old one`` () =
+    let current = ref (echoSchema (Define.Input ("x", IntType)))
+    let schema = customSchema (fun () -> current.Value) (fun () -> current.Value)
+    let executor = Executor (schema)
+    executor.AsyncExecute ("{ f(x: 1) }", getMockInputContext)
+    |> ensureReturns "1"
+
+    current.Value <- echoSchema (Define.Input ("x", BooleanType))
+    let newExecutor = Executor (schema)
+
+    // The old executor has compiled the Int argument. The document is another one, so its result is not cached yet
+    executor.CreateExecutionPlan "{ f(x: true) }"
+    |> ensureRejected "a Boolean literal for the argument that the executor has compiled as an Int one"
+    // An argument read as an Int one would give another text
+    newExecutor.AsyncExecute ("{ f(x: true) }", getMockInputContext)
+    |> ensureReturns "True"

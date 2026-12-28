@@ -470,6 +470,10 @@ and ILiveFieldSubscriptionProvider =
 
 /// Interface used for receiving information about a whole
 /// schema and type system defined within it.
+/// An executor compiles a schema once, when it is created, and validates documents against what the schema was at its first
+/// request, so a schema that has changed needs a new executor. It must also return new instances of its introspection and of its
+/// type map instead of changing the ones that it has returned: validation results are cached for these instances, and
+/// executors can share a cache.
 and ISchema =
     interface
         inherit seq<NamedDef>
@@ -507,9 +511,7 @@ and ISchema =
         /// abstract type.
         abstract IsPossibleType : AbstractDef -> ObjectDef -> bool
 
-        /// Returns an introspected representation of current schema. It must be the same instance until the schema changes, and
-        /// a new one after that, while the instances already returned stay as they are: validation results are cached for the
-        /// instance, so with a new one on every call they would never be found, and with a changed one they would be outdated.
+        /// Returns an introspected representation of current schema.
         abstract Introspected : Introspection.IntrospectionSchema
 
         /// Returns a function called when errors occurred during query execution.

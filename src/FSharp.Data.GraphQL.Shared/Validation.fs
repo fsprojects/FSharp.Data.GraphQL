@@ -268,8 +268,7 @@ module Ast =
         static member FromSchema (schema : ISchema) : SchemaInfo = SchemaInfo.FromSchema (schema.Introspected, schema.TypeMap)
 
         /// <summary>
-        /// Does what the other overload does with an introspection and types that the caller has already read from the schema,
-        /// which can return others the next time.
+        /// Does what the other overload does with an introspection and types that the caller has already read from the schema.
         /// </summary>
         static member internal FromSchema (introspection : IntrospectionSchema, typeMap : TypeMap) : SchemaInfo = {
             SchemaInfo.FromIntrospectionSchema introspection with
@@ -4921,8 +4920,8 @@ module Ast =
 
     /// <summary>
     /// Does what <see cref="validateDocumentWithMaxErrors"/> does and also checks the literals of a custom scalar against the
-    /// ones that it declares in <see cref="ScalarDef.AcceptedLiterals"/>. The caller reads the introspection and the types from
-    /// the schema, so that it knows what the result is for, even if the schema changes before the validation runs.
+    /// ones that it declares in <see cref="ScalarDef.AcceptedLiterals"/>. It takes the introspection and the types of the schema
+    /// instead of the schema, so that the caller knows exactly what the result is for.
     /// </summary>
     let internal validateDocumentAgainstSchemaWithMaxErrors
         (maxErrors : int)

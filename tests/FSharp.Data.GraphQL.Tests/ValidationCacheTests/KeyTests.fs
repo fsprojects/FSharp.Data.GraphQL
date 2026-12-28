@@ -82,10 +82,22 @@ let ``Keys of one document and two schema instances with equal hash codes are di
     Assert.NotEqual (first, second)
 
 [<Fact>]
-let ``Keys of one document and two numbers of reported errors are different`` () =
-    let schema = createSchema (Define.Input ("x", Nullable IntType))
+let ``Keys of one document and one introspection with two instances of the types are different`` () =
+    let schema = createSchema (Define.Input ("x", Nullable IntType)) :> ISchema
+    let otherSchema = createSchema (Define.Input ("x", Nullable IntType)) :> ISchema
     let document = parse "{ f(x: 1) }"
-    let keyFor maxValidationErrors = ValidationResultKey (schema, introspected schema, document, maxValidationErrors)
+    let keyFor (typeMap : TypeMap) =
+        ValidationResultKey (schema.Introspected, typeMap, document, DocumentLimitsDefaults.MaxValidationErrors)
+
+    Assert.NotEqual (keyFor schema.TypeMap, keyFor otherSchema.TypeMap)
+    Assert.NotEqual (keyFor schema.TypeMap, ValidationResultKey (schema.Introspected, document))
+    Assert.Equal (keyFor schema.TypeMap, keyFor schema.TypeMap)
+
+[<Fact>]
+let ``Keys of one document and two numbers of reported errors are different`` () =
+    let schema = createSchema (Define.Input ("x", Nullable IntType)) :> ISchema
+    let document = parse "{ f(x: 1) }"
+    let keyFor maxValidationErrors = ValidationResultKey (schema.Introspected, schema.TypeMap, document, maxValidationErrors)
     let first = keyFor 5
     let second = keyFor 10
     // Only the equality of the keys tells the numbers apart
@@ -94,24 +106,30 @@ let ``Keys of one document and two numbers of reported errors are different`` ()
     Assert.NotEqual (first, second)
     Assert.Equal (first, keyFor 5)
 
-/// <summary>Creates the key of a schema that nothing else refers to, with a weak reference to the schema</summary>
+/// Creates the key of a schema that nothing else refers to, with weak references to the introspection and to the types of the
+/// schema
 [<MethodImpl(MethodImplOptions.NoInlining)>]
 let private keyOfDroppedSchema () =
-    let schema = introspected (createSchema (Define.Input ("x", Nullable IntType)))
-    struct (WeakReference<IntrospectionSchema> schema, ValidationResultKey (schema, parse "{ f(x: 1) }"))
+    let schema = createSchema (Define.Input ("x", Nullable IntType)) :> ISchema
+    let introspection = schema.Introspected
+    let typeMap = schema.TypeMap
+    let key = ValidationResultKey (introspection, typeMap, parse "{ f(x: 1) }", DocumentLimitsDefaults.MaxValidationErrors)
+    struct (WeakReference<IntrospectionSchema> introspection, WeakReference<TypeMap> typeMap, key)
 
 [<Fact>]
 let ``Key does not keep its schema alive`` () =
     // A cache holds the keys of its entries after the application has dropped a schema, and the schema takes far more memory
     // than the documents and errors that the cache counts
-    let struct (schema, key) = keyOfDroppedSchema ()
+    let struct (introspection, typeMap, key) = keyOfDroppedSchema ()
 
     GC.Collect ()
     GC.WaitForPendingFinalizers ()
     GC.Collect ()
 
-    let isAlive, _ = schema.TryGetTarget ()
-    Assert.False (isAlive, "Expected the schema to be collected while its key is alive")
+    let isIntrospectionAlive, _ = introspection.TryGetTarget ()
+    let areTypesAlive, _ = typeMap.TryGetTarget ()
+    Assert.False (isIntrospectionAlive, "Expected the introspection of the schema to be collected while its key is alive")
+    Assert.False (areTypesAlive, "Expected the types of the schema to be collected while its key is alive")
     GC.KeepAlive key
 
 /// <summary>Creates the key of the document <c>{ f(x: value) }</c>, whatever of the value the parser can read</summary>

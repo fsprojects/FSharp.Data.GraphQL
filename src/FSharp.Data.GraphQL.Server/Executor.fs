@@ -5,6 +5,7 @@ open System.Collections.Concurrent
 open System.Collections.Immutable
 open System.Runtime.InteropServices
 open System.Text.Json
+open System.Threading
 open FsToolkit.ErrorHandling
 
 open FSharp.Data.GraphQL.Types
@@ -66,7 +67,10 @@ type ExecutorMiddleware([<Struct>] ?compile, [<Struct>] ?postCompile, [<Struct>]
 /// The execution process can be customized through usage of middlewares.
 /// </summary>
 type Executor<'Root>
-    /// <param name="schema">The schema to compile, and to plan and execute operations on.</param>
+    /// <param name="schema">
+    /// The schema to compile, and to plan and execute operations on. It is compiled once, so a schema that has changed needs a
+    /// new executor.
+    /// </param>
     /// <param name="middlewares">
     /// The middlewares that customize the compilation of the schema, and the planning and the execution of operations.
     /// </param>
@@ -132,6 +136,15 @@ type Executor<'Root>
         match Validation.Types.validateTypeMap schema.TypeMap with
         | Success -> ()
         | ValidationError errors -> raise (GQLMessageException (String.Join("\n", errors)))
+
+    // What documents are validated against. It is read once, like the schema is compiled once: fields and arguments that the
+    // schema got later could pass validation, but would have nothing to execute them. It is not read before the first request,
+    // because the middlewares of an executor that is created later for the same schema can still add arguments to its fields, and
+    // the introspection of a schema is made once. Only a pair that was read is kept: if a custom schema throws, the next request
+    // reads it again, while `lazy` would keep the exception for all of them. Concurrent first requests can read it more than
+    // once, but all of them get the pair of the first one that succeeds
+    let validatedSchema =
+        Lazy<_> ((fun () -> struct (schema.Introspected, schema.TypeMap)), LazyThreadSafetyMode.PublicationOnly)
 
     let eval (executionPlan: ExecutionPlan, data: 'Root voption, variables: ImmutableDictionary<string, JsonElement>, getInputContext : InputExecutionContextProvider): Async<GQLExecutionResult> =
         let documentId = executionPlan.DocumentId
@@ -206,17 +219,12 @@ type Executor<'Root>
                         )]
                 do!
                     // The document itself is the key, not its documentId: that is a hash code, which another document can share.
-                    // The cache identifies the schema by its instance and by that of its introspection, which it can replace
-                    // when it changes, instead of hashing the whole of it, so executors that share a cache never take the results
-                    // of each other's schemas. The result depends on the number of errors that it reports as well, so executors
-                    // with different limits do not get the results of each other either
-                    // What the validation uses of the schema is read here, once: if the schema changed between the key and the
-                    // validation, the result for the new introspection, or for the old one with the new types, would be cached for
-                    // the old introspection. The introspection is read first: if the schema changes right after that, the result is
-                    // cached for the old introspection, which no later request looks up
-                    let introspection = schema.Introspected
-                    let typeMap = schema.TypeMap
-                    let key = ValidationResultKey (schema, introspection, ast, maxValidationErrors)
+                    // The cache identifies the schema by the instances of its introspection and of its types, which are all that
+                    // the validation gets of it, instead of hashing the whole of it, so executors that share a cache never take the
+                    // results of each other's schemas. The result depends on the number of errors that it reports as well, so
+                    // executors with different limits do not get the results of each other either
+                    let struct (introspection, typeMap) = validatedSchema.Value
+                    let key = ValidationResultKey (introspection, typeMap, ast, maxValidationErrors)
                     let producer =
                         fun () -> Validation.Ast.validateDocumentAgainstSchemaWithMaxErrors maxValidationErrors introspection typeMap ast
                     validationCache.GetOrAdd producer key
