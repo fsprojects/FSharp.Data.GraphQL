@@ -158,6 +158,7 @@
     <Compile Include="AspNetCore/WebSocketConnectionTests/BackPressureTests.fs" />
     <Compile Include="AspNetCore/WebSocketConnectionTests/ConnectionEndTests.fs" />
     <Compile Include="AspNetCore/WebSocketConnectionTests/SenderQueueTests.fs" />
+    <Compile Include="AspNetCore/WebSocketConnectionTests/ErrorMaskingTests.fs" />
     <Compile Include="TaskSeqFieldTests.fs" />
     <Compile Include="ValidationDoSTests\Common.fs" />
     <Compile Include="ValidationDoSTests\FragmentCycleTests.fs" />

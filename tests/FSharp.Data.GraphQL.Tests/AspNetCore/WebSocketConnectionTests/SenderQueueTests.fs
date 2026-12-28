@@ -13,7 +13,7 @@ open FSharp.Data.GraphQL.Shared.WebSockets
 open FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketConnectionTests.Common
 
 /// A queue with room for the given number of small messages
-let private senderQueueFor (messages : int) = SenderQueue (serializerOptions, messages * 1024, NullLogger.Instance)
+let private senderQueueFor (messages : int) = SenderQueue (serializerOptions, messages * 1024, true, NullLogger.Instance)
 
 /// Queues the message as the producers of a connection do
 let private enqueue (queue : SenderQueue) (cancellationToken : CancellationToken) (message : ServerMessage) : Task = task {

@@ -154,7 +154,7 @@ type GraphQLOptions<'Root> = {
     /// </summary>
     CsrfPrevention : CsrfPreventionOptions voption
     /// <summary>
-    /// Whether an error caused by an unexpected exception reaches an HTTP client with a generic message instead of the
+    /// Whether an error caused by an unexpected exception reaches the client with a generic message instead of the
     /// exception's own message; <see langword="true"/> by default.
     /// </summary>
     /// <remarks>
@@ -169,13 +169,13 @@ type GraphQLOptions<'Root> = {
     /// <para>
     /// A masked error gets the message <c>Unexpected error</c> and keeps its <c>path</c>, its <c>locations</c> and its
     /// <c>kind</c> extension, but no other extension. Its exception is logged instead: the exceptions of the errors in one
-    /// response are logged once at the error level, with their number, their first paths and the first exception, so that a
-    /// client cannot multiply the entries of the log, and each one at the debug level.
+    /// response or message are logged once at the error level, with their number, their first paths and the first
+    /// exception, so that a client cannot multiply the entries of the log, and each one at the debug level.
     /// </para>
     /// <para>
-    /// Masking applies to HTTP responses only. Over <c>graphql-transport-ws</c> the errors in the <c>next</c> messages still
-    /// carry the messages of unexpected exceptions, while a request error that an exception caused and a failure of a
-    /// subscription's source are reported as <c>Unexpected error during subscription</c>, whatever the value is.
+    /// Masking applies to HTTP responses and to the <c>next</c> and <c>error</c> messages of <c>graphql-transport-ws</c>,
+    /// the incremental payloads of <c>@defer</c> and <c>@stream</c> included. An unexpected failure of a subscription's
+    /// source is reported as <c>Unexpected error during subscription</c> while masking is on.
     /// </para>
     /// <para>
     /// Whatever the value is, the exceptions are logged in that way, and an error of an <see cref="IGQLError"/> exception

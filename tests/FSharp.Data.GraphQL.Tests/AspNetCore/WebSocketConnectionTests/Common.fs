@@ -12,6 +12,7 @@ open System.Threading.Channels
 open System.Threading.Tasks
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.DependencyInjection
+open Microsoft.Extensions.Logging
 open Microsoft.Extensions.Logging.Abstractions
 open Microsoft.Extensions.Options
 
@@ -214,6 +215,7 @@ let buildServices (executor : Executor<Root>) =
     services.BuildServiceProvider ()
 
 let private startConnectionWithTimeouts
+    (logger : ILogger)
     (connectionToken : CancellationToken)
     (gracefulCloseTimeout : TimeSpan)
     (stalledClientTimeout : TimeSpan)
@@ -232,7 +234,7 @@ let private startConnectionWithTimeouts
             socket,
             options,
             serviceProvider,
-            NullLogger.Instance,
+            logger,
             gracefulCloseTimeout,
             stalledClientTimeout,
             connectionToken
@@ -245,14 +247,31 @@ let startEndingConnectionWith
     (executor : Executor<Root>)
     (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>)
     =
-    startConnectionWithTimeouts connectionToken gracefulCloseTimeout WebSocketConnectionLimits.StalledClientTimeout executor configure
+    startConnectionWithTimeouts
+        NullLogger.Instance
+        connectionToken
+        gracefulCloseTimeout
+        WebSocketConnectionLimits.StalledClientTimeout
+        executor
+        configure
 
 /// Starts a connection that gives up on a client that takes nothing for the time, once nothing shows whether the client has left
 let startConnectionForStalledClient (stalledClientTimeout : TimeSpan) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
     startConnectionWithTimeouts
+        NullLogger.Instance
         CancellationToken.None
         WebSocketConnectionLimits.GracefulCloseTimeout
         stalledClientTimeout
+        TestSchema.executor
+        configure
+
+/// Starts a connection that writes its log to the logger
+let startConnectionLogging (logger : ILogger) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
+    startConnectionWithTimeouts
+        logger
+        CancellationToken.None
+        WebSocketConnectionLimits.GracefulCloseTimeout
+        WebSocketConnectionLimits.StalledClientTimeout
         TestSchema.executor
         configure
 
