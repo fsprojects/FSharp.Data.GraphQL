@@ -480,6 +480,23 @@ type Schema<'Root>
 /// </summary>
 module internal ExecutorSchema =
 
+    /// What an executor has to know about the origin of its schema
+    [<Struct>]
+    type private SchemaOrigin =
+        /// A schema of the library itself, which never returns anything else
+        | LibrarySchema
+        /// Any other schema, which can return something else later, with the introspection that it had when the executor was created
+        | CustomSchema of introspection : IntrospectionSchema
+
+    /// Finds out the origin of the schema. This reads the introspection of a custom schema, but not the one of a library schema,
+    /// which is expensive to make and can turn out not to be needed
+    let private originOf (schema : ISchema<'Root>) =
+        // A type derived from the schema of the library can return something else as well, so only the type itself counts
+        if Type.(=) (schema.GetType (), typeof<Schema<'Root>>) then
+            LibrarySchema
+        else
+            CustomSchema schema.Introspected
+
     /// A copy of the schema with the given types. A custom schema is asked for the rest of it only here
     let private copy (schema : ISchema<'Root>) (types : TypeMap) =
         let config = {
@@ -535,11 +552,9 @@ module internal ExecutorSchema =
     /// <param name="compile">Compiles the schema that it gets, whose types it can change.</param>
     /// <param name="schema">The schema of the executor.</param>
     let compile (compile : ISchema<'Root> -> unit) (schema : ISchema<'Root>) : ISchema<'Root> =
-        // Only a schema of the library itself is known to never return anything else, a type derived from it can do that. The
-        // introspection of a custom one is read together with the types, for both to be of one state of the schema
-        let isCustom = not (Type.(=) (schema.GetType (), typeof<Schema<'Root>>))
+        // The types and the introspection of a custom schema are read one right after the other, for both to be of one state of it
         let types = schema.TypeMap
-        let ownIntrospection = if isCustom then ValueSome schema.Introspected else ValueNone
+        let origin = originOf schema
 
         let compiled = copy schema (types.Copy ())
         compile compiled
@@ -547,11 +562,11 @@ module internal ExecutorSchema =
         // The schema is created anew, as a middleware can have asked the compiled one for what it makes of its types only once
         let compiledTypes = (compiled :> ISchema).TypeMap
         let isChanged = not (compiledTypes.HasSameTypes types)
-        match ownIntrospection with
-        | ValueNone when isChanged -> compiled.WithTypes (compiledTypes, ValueNone)
-        | ValueNone -> schema
-        | ValueSome own when isChanged ->
+        match struct (origin, isChanged) with
+        | struct (LibrarySchema, false) -> schema
+        | struct (LibrarySchema, true) -> compiled.WithTypes (compiledTypes, ValueNone)
+        | struct (CustomSchema own, false) -> compiled.WithTypes (types, ValueSome own)
+        | struct (CustomSchema own, true) ->
             let introspect types = (compiled.WithTypes (types, ValueNone) :> ISchema).Introspected
             let introspection = updateIntrospection own (introspect types) (introspect compiledTypes)
             compiled.WithTypes (compiledTypes, ValueSome introspection)
-        | ValueSome own -> compiled.WithTypes (types, ValueSome own)
