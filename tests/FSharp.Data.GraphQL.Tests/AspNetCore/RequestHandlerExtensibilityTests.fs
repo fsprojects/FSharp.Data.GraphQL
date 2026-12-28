@@ -8,7 +8,9 @@ open System.Text.Json
 open System.Text.Json.Serialization
 open System.Threading.Tasks
 open Microsoft.AspNetCore.Http
+open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Logging
+open Microsoft.Extensions.Logging.Abstractions
 open Microsoft.Extensions.Options
 open Xunit
 
@@ -520,11 +522,20 @@ let ``POST with a persisted query hash whose body fills the buffer of the deseri
         do! assertPersistedQueryNotSupported recorder ctx outcome
     }
 
-/// Executes the request body through the default handler with the options adjusted by configure, and returns the JSON that
-/// an HTTP client receives
-let private executeBodyOverHttp (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) (body : string) : Task<string> = task {
+/// Executes the request body through the default handler with the options adjusted by configure, writes what the server logs to
+/// the logger, and returns the JSON that an HTTP client receives
+let private executeBodyLogging
+    (logger : ILogger)
+    (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>)
+    (body : string)
+    : Task<string> = task {
     let struct (handler, _, ctx, scope) =
         createConfiguredHandlerFor<DefaultGraphQLRequestHandler<Root>> configure (fun ctx ->
+            ctx.RequestServices.GetRequiredService<ILoggerFactory>().AddProvider
+                { new ILoggerProvider with
+                    member _.CreateLogger _ = logger
+                    member _.Dispose () = ()
+                }
             ctx.Request.Method <- HttpMethods.Post
             setJsonBody body ctx.Request
         )
@@ -535,6 +546,9 @@ let private executeBodyOverHttp (configure : GraphQLOptions<Root> -> GraphQLOpti
     let! response = executeOutcome ctx outcome
     return response.Body
 }
+
+/// As executeBodyLogging, for a test that does not look at the log
+let private executeBodyOverHttp configure (body : string) = executeBodyLogging NullLogger.Instance configure body
 
 /// As executeBodyOverHttp, with the body of an operation without variables
 let private executeOverHttp configure (query : string) = executeBodyOverHttp configure (requestBody query)
@@ -601,6 +615,29 @@ let ``An unexpected exception of a scalar that reads a variable reaches an HTTP 
     Assert.DoesNotContain (TestSchema.SecretDetail, json)
     Assert.Equal (ErrorMasking.UnexpectedErrorMessage, messageOf (wantSingleError json))
 }
+
+[<Theory>]
+[<InlineData("""{ "query": "{ count(values: [\"x\"]) }" }""")>]
+[<InlineData("""{ "query": "query q($values: [String!]!) { count(values: $values) }", "variables": { "values": ["x"] } }""")>]
+let ``An unexpected exception of a collection that takes the items of a list reaches an HTTP client as a generic error and is logged``
+    (body : string)
+    : Task =
+    task {
+        // Send a list whose collection fails
+        let logger = RecordingLogger ()
+        let! json = executeBodyLogging logger (fun options -> { options with SchemaExecutor = TestSchema.collectionFailureExecutor }) body
+
+        // The client does not learn why
+        Assert.DoesNotContain (TestSchema.SecretDetail, json)
+        Assert.Equal (ErrorMasking.UnexpectedErrorMessage, messageOf (wantSingleError json))
+
+        // The server does
+        let struct (_, errorEntry) =
+            logger.Entries
+            |> Seq.filter (fun struct (level, _) -> level = LogLevel.Error)
+            |> Assert.Single
+        Assert.Contains ("Masked 1 unexpected error(s)", errorEntry, StringComparison.Ordinal)
+    }
 
 [<Fact>]
 let ``A variable with text that is not valid Unicode is reported to an HTTP client as its error, not as an unexpected one`` () : Task = task {

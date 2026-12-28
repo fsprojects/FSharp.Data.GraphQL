@@ -365,3 +365,30 @@ module TestSchema =
                 )
             )
         )
+
+    /// A collection that fails to take any items with an unexpected exception, as one that looks them up in a backend would
+    type FailingCollection (items : string seq) =
+        inherit ResizeArray<string> (items)
+        do raise (InvalidOperationException SecretDetail)
+
+    /// An executor whose only field takes a list that is collected into the failing collection, so that every request with a value
+    /// for it is rejected with an error of the input that the unexpected exception of the collection caused. Its schema has a query
+    /// root of its own for the reason above.
+    let collectionFailureExecutor =
+        let valuesType : ListOfDef<string, FailingCollection> = ListOf StringType
+        Executor (
+            Schema<Root> (
+                Define.Object<Root> (
+                    "Query",
+                    [
+                        Define.Field (
+                            "count",
+                            IntType,
+                            "The number of the values",
+                            [ Define.Input ("values", valuesType) ],
+                            fun ctx _ -> (ctx.Arg<FailingCollection> "values").Count
+                        )
+                    ]
+                )
+            )
+        )
