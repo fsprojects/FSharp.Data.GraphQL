@@ -281,20 +281,24 @@ let startConnectionLoggingWith (logger : ILogger) (executor : Executor<Root>) (c
         executor
         configure
 
-/// Starts a connection that tells the time by the clock, which the test sets
-let startConnectionWithClock (clock : TimeProvider) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
+/// Starts a connection that tells the time by the clock, which the test sets, and executes operations with the executor
+let startConnectionWithClockAnd (clock : TimeProvider) (executor : Executor<Root>) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
     startConnectionWithTimeouts
         NullLogger.Instance
         clock
         CancellationToken.None
         WebSocketConnectionLimits.GracefulCloseTimeout
         WebSocketConnectionLimits.StalledClientTimeout
-        TestSchema.executor
+        executor
         configure
 
 /// Starts a connection that writes its log to the logger
 let startConnectionLogging (logger : ILogger) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
     startConnectionLoggingWith logger TestSchema.executor configure
+
+/// Starts a connection that tells the time by the clock, which the test sets
+let startConnectionWithClock (clock : TimeProvider) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
+    startConnectionWithClockAnd clock TestSchema.executor configure
 
 let startConnectionWith (executor : Executor<Root>) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
     startEndingConnectionWith CancellationToken.None WebSocketConnectionLimits.GracefulCloseTimeout executor configure

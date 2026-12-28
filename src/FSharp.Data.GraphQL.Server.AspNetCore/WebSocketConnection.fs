@@ -191,8 +191,15 @@ type internal GraphQLWebSocketConnection<'Root>
     // Cancelled when the connection has to end: with the request, the application or the authentication of the client
     let lifetime = CancellationTokenSource.CreateLinkedTokenSource connectionToken
     let lifetimeToken = lifetime.Token
-    // Ends the lifetime once the authentication of the client expires; returns whether it has. Set when the client is accepted
-    let mutable expiration = Task.FromResult false
+    // When the authentication of the client expires, and the wait that ends the lifetime then. Both are set when the client is accepted
+    let mutable authenticationExpires : DateTimeOffset voption = ValueNone
+    let mutable expiration = Task.CompletedTask
+
+    /// Whether the authentication of the client has expired. The clock may tell it before the wait for that time has ended: a wait does not notice
+    /// at once that the clock was set or that the computer was asleep
+    let isExpired () =
+        authenticationExpires
+        |> ValueOption.exists (fun expires -> expires <= timeProvider.GetUtcNow ())
 
     let outbound =
         SenderQueue (options.SerializerOptions, WebSocketConnectionLimits.OutgoingQueueByteLimit, options.MaskUnexpectedErrors, logger)
@@ -335,46 +342,58 @@ type internal GraphQLWebSocketConnection<'Root>
         else
             // No operation is started for a client that does not read what waits for it
             do! waitForClient (outbound.WaitForRoomAsync lifetimeToken)
-            try
-                let operationName = query.OperationName |> Skippable.toValueOption
-                let variables = query.Variables |> Skippable.toValueOption
-                let root = options.RootFactory httpContext
-                let! executionResult =
-                    options.SchemaExecutor.AsyncExecute (
-                        query.Query,
-                        getInputContext,
-                        root,
-                        ?variables = variables,
-                        ?operationName = operationName
-                    )
-                match executionResult.Content with
-                | Direct (data, errors) ->
-                    // An execution result, whose data is null when a non-null root field failed during execution;
-                    // still a result, so it is sent as Next + Complete like any other, not as the terminal Error
-                    logExecutionErrors id errors
-                    do! send (Next (id, SubscriptionExecutionResult.Create (data, errors)))
-                    // The graphql-transport-ws protocol requires Complete after the single Next of a query or mutation
-                    do! send (Complete id)
-                | RequestError problemDetails ->
-                    logErrors "The operation with id '{id}' was rejected with {count} request error(s):\n{errors}" id problemDetails
-                    // The request was rejected before execution, so it is not a result: the protocol requires it to be
-                    // sent as the terminal Error message instead of a Next followed by Complete, or a client would
-                    // read it as a successful result with null data. The sender queue masks the errors that unexpected
-                    // exceptions caused, as it does those of every other message
-                    do! send (ServerError (id, problemDetails))
-                | Deferred (data, errors, events) ->
-                    logExecutionErrors id errors
-                    // The operation may end before the errors are sent, so they are masked, and their exceptions logged, right away
-                    let errors = maskErrors options.MaskUnexpectedErrors logger errors
-                    let events = events |> Observable.map (maskDeferredEvent options.MaskUnexpectedErrors logger)
-                    startWorker id events (DeferredPayloads (logger, data, errors)) ValueNone
-                | Stream events ->
-                    let events = events |> Observable.map (maskSubscriptionEvent options.MaskUnexpectedErrors logger)
-                    startWorker id events (StreamPayloads logger) (ValueSome WebSocketConnectionLimits.SubscriptionEventQueueCapacity)
-            with ex ->
-                logger.LogError (ex, "Unexpected error during subscription with id '{id}'", id)
-                do! send (ServerError (id, problemDetailsOfObservableError options.MaskUnexpectedErrors ex))
-            return true
+            // An operation that has waited behind another one, or for room, must not run once the client may not be served any more
+            if isExpired () then
+                return false
+            else
+                try
+                    let operationName = query.OperationName |> Skippable.toValueOption
+                    let variables = query.Variables |> Skippable.toValueOption
+                    let root = options.RootFactory httpContext
+                    let! executionResult =
+                        options.SchemaExecutor.AsyncExecute (
+                            query.Query,
+                            getInputContext,
+                            root,
+                            ?variables = variables,
+                            ?operationName = operationName
+                        )
+                    match executionResult.Content with
+                    | Direct (data, errors) ->
+                        // An execution result, whose data is null when a non-null root field failed during execution;
+                        // still a result, so it is sent as Next + Complete like any other, not as the terminal Error
+                        logExecutionErrors id errors
+                        do! send (Next (id, SubscriptionExecutionResult.Create (data, errors)))
+                        // The graphql-transport-ws protocol requires Complete after the single Next of a query or mutation
+                        do! send (Complete id)
+                    | RequestError problemDetails ->
+                        logErrors "The operation with id '{id}' was rejected with {count} request error(s):\n{errors}" id problemDetails
+                        // The request was rejected before execution, so it is not a result: the protocol requires it to be
+                        // sent as the terminal Error message instead of a Next followed by Complete, or a client would
+                        // read it as a successful result with null data. The sender queue masks the errors that unexpected
+                        // exceptions caused, as it does those of every other message
+                        do! send (ServerError (id, problemDetails))
+                    | Deferred (data, errors, events) ->
+                        logExecutionErrors id errors
+                        // The operation may end before the errors are sent, so they are masked, and their exceptions logged, right away
+                        let errors = maskErrors options.MaskUnexpectedErrors logger errors
+                        let events = events |> Observable.map (maskDeferredEvent options.MaskUnexpectedErrors logger)
+                        let payloads = DeferredPayloads (logger, data, errors) :> ISubscriptionPayloads<_>
+                        // The connection ends, so what is deferred is not delivered. The client still gets the result of what has run, as it does
+                        // without a deferred part: it would not know otherwise that its mutation has had an effect
+                        if lifetimeToken.IsCancellationRequested || isExpired () then
+                            match payloads.Initial () with
+                            | ValueSome initial -> do! send (Next (id, initial))
+                            | ValueNone -> ()
+                        else
+                            startWorker id events payloads ValueNone
+                    | Stream events ->
+                        let events = events |> Observable.map (maskSubscriptionEvent options.MaskUnexpectedErrors logger)
+                        startWorker id events (StreamPayloads logger) (ValueSome WebSocketConnectionLimits.SubscriptionEventQueueCapacity)
+                with ex ->
+                    logger.LogError (ex, "Unexpected error during subscription with id '{id}'", id)
+                    do! send (ServerError (id, problemDetailsOfObservableError options.MaskUnexpectedErrors ex))
+                return true
     }
 
     /// Handles one client message; returns whether the connection keeps running.
@@ -525,8 +544,8 @@ type internal GraphQLWebSocketConnection<'Root>
         else
             ValueNone
 
-    /// Ends the lifetime of the connection at the given time; returns whether it has, or false when the connection has ended before
-    let endLifetimeAt (expires : DateTimeOffset) : Task<bool> = task {
+    /// Ends the lifetime of the connection at the given time, unless the connection has ended before
+    let endLifetimeAt (expires : DateTimeOffset) : Task = task {
         try
             let mutable remaining = expires - timeProvider.GetUtcNow ()
             while remaining > TimeSpan.Zero do
@@ -536,9 +555,8 @@ type internal GraphQLWebSocketConnection<'Root>
                 remaining <- expires - timeProvider.GetUtcNow ()
             logger.LogInformation "Closing the connection, since the authentication of its client has expired"
             lifetime.Cancel ()
-            return true
         with :? OperationCanceledException ->
-            return false
+            ()
     }
 
     /// Queues the close that tells the client that its authentication has expired
@@ -549,11 +567,11 @@ type internal GraphQLWebSocketConnection<'Root>
     let acceptClient (payload : JsonDocument voption) : Task<bool> = task {
         /// Acknowledges the client, unless its authentication has expired already
         let acknowledge (expires : DateTimeOffset voption) (payload : JsonDocument voption) : Task<bool> = task {
-            match expires with
-            | ValueSome expires when expires <= timeProvider.GetUtcNow () ->
+            authenticationExpires <- expires
+            if isExpired () then
                 closeExpired ()
                 return false
-            | _ ->
+            else
                 expires |> ValueOption.iter (fun expires -> expiration <- endLifetimeAt expires)
                 logger.LogDebug ($"Valid {nameof ConnectionInit} received! Responding with ACK!")
                 do! send (ConnectionAck payload)
@@ -660,14 +678,18 @@ type internal GraphQLWebSocketConnection<'Root>
         // Nothing reads the inbox any more: completing it fails a write the reader is waiting on for room, which would
         // otherwise never end, and makes the reader stop
         inbox.Writer.TryComplete () |> ignore
+        // Cancels the workers, and ends the wait for the expiration, unless that is what has ended the connection
+        lifetime.Cancel ()
+        do! expiration
+        // Not once the workers have stopped, since a source that is slow to stop would keep the client from learning that it has to authenticate
+        // again. A cancelled worker queues nothing more
+        if isExpired () then
+            closeExpired ()
         // Workers are stopped before the sender queue is completed. One that has just reported its end may still find it
         // completed, but its last message would only follow the close, after which nothing is sent
         do! shutdownWorkers ()
-        // Ends the wait for the expiration, unless that is what has ended the connection
-        lifetime.Cancel ()
-        let! expired = expiration
-        // Ignored by the sender when a protocol close already went out
-        if expired then closeExpired () else closeNormally ()
+        // Ignored by the sender when another close already went out
+        closeNormally ()
         outbound.Complete ()
         // A client that reads still gets what waits for it, and then the close. Not cancelled at once when the connection is, since
         // that would turn every graceful close into an abort, but a client that does not read must not hold the connection either
