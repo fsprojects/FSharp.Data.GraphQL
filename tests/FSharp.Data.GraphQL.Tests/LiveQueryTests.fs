@@ -30,6 +30,16 @@ type PlanetDto = { Id : string; Name : string }
 /// The property of its identity differs from the default name of it in the case of the letters
 type Asteroid = { id : string; Name : string }
 
+/// Its indexers are properties named Item, which reflection cannot tell from each other by the name
+type Shelf (id : string) =
+    member _.Id = id
+
+    member _.Item
+        with get (index : int) = $"{id}{index}"
+
+    member _.Item
+        with get (name : string) = $"{id}{name}"
+
 type Body =
     | PlanetBody of Planet
     | StarBody of Star
@@ -92,6 +102,16 @@ let AsteroidType =
         ]
     )
 
+let ShelfType =
+    Define.Object<Shelf>(
+        "Shelf",
+        [
+            Define.Field ("id", StringType, fun _ (shelf : Shelf) -> shelf.Id)
+            Define.Field ("Item", StringType, fun _ (shelf : Shelf) -> shelf[0])
+            Define.Field ("item", StringType, fun _ (shelf : Shelf) -> shelf[0])
+        ]
+    )
+
 let BodyType =
     Define.Union (
         "Body",
@@ -114,6 +134,7 @@ let QueryType =
             Define.Field ("named", NamedType, fun _ () -> deathStar :> INamed)
             Define.Field ("body", BodyType, fun _ () -> PlanetBody deathStar)
             Define.Field ("asteroid", AsteroidType, fun _ () -> { id = "c"; Name = "Ceres" })
+            Define.Field ("shelf", ShelfType, fun _ () -> Shelf "a")
         ]
     )
 
@@ -285,3 +306,23 @@ let ``LiveQueryMiddleware tells that a published field has no property`` () =
         let error = Assert.Throws<MissingMemberException>(fun () -> provider.Publish "Planet" "title" moon)
 
         Assert.Contains ("has no property for the live field 'Planet.title'", error.Message)
+
+[<Theory>]
+[<InlineData("Item")>]
+[<InlineData("item")>]
+let ``LiveQueryMiddleware does not take an indexer for the property of a field`` (fieldName : string) =
+    let struct (executor, provider) = createMiddlewareExecutor ()
+
+    let result =
+        executor.AsyncExecute ($"{{ shelf {{ {fieldName} @live }} }}", getMockInputContext)
+        |> sync
+
+    ensureDeferred result
+    <| fun _ errors deferred ->
+        empty errors
+        use _ = Observer.create deferred
+        waitFor (fun () -> provider.HasSubscribers "Shelf" fieldName) 10 "Timeout while waiting for the live subscription"
+
+        let error = Assert.Throws<MissingMemberException>(fun () -> provider.Publish "Shelf" fieldName (Shelf "a"))
+
+        Assert.Contains ($"has no property for the live field 'Shelf.{fieldName}'", error.Message)

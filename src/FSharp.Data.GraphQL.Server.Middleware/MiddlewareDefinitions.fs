@@ -175,11 +175,17 @@ type internal LiveQueryMiddleware (identityNameResolver : IdentityNameResolver) 
     // The property with the very name of the field comes first. A field is usually named in camel case after the property that
     // holds its value, such as isMoon after IsMoon, so without such a property the case of the letters is ignored
     let tryFindProperty (objectType : Type) (fieldName : string) =
-        match objectType.GetProperty fieldName with
-        | null ->
+        // An indexer takes an argument, so it holds the value of no field. GetProperty would throw for overloaded ones
+        let properties =
             objectType.GetProperties ()
-            |> Seq.vtryFind (fun property -> property.Name.Equals (fieldName, StringComparison.OrdinalIgnoreCase))
-        | property -> ValueSome property
+            |> Seq.where (fun property -> property.GetIndexParameters().Length = 0)
+
+        let tryFind (comparison : StringComparison) =
+            properties
+            |> Seq.vtryFind (fun property -> property.Name.Equals (fieldName, comparison))
+
+        tryFind StringComparison.Ordinal
+        |> ValueOption.orElseWith (fun () -> tryFind StringComparison.OrdinalIgnoreCase)
 
     // The property of the type of the schema is found once. A published object can be of another type, such as a DTO,
     // whose property is then found by its own type
