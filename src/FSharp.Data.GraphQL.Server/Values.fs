@@ -313,29 +313,38 @@ let private createListCollection (listDef : InputDef) (itemType : Type) : obj ->
 /// </remarks>
 let private createCollectionError (failure : exn) : IGQLError =
     let describe (reason : string) = $"The items of the list cannot be collected: %s{reason}"
-    match box failure with
-    // Its message for clients may be another one than that of the exception
-    | :? IGQLError as error -> IGQLError.create (describe error.Message)
-    | :? GraphQLException
-    | :? ArgumentException -> IGQLError.create (describe failure.Message)
-    | _ ->
-        { new IGQLExceptionError with
-            member _.Message = describe failure.Message
-            member _.Exception = failure
-        }
+    match clientMessageOf failure with
+    // The message of the exception itself may be for the server only, and the masking replaces it only when it is the whole message
+    // of an error, so it must not get behind the prefix
+    | ValueSome clientMessage -> IGQLError.create (describe clientMessage)
+    | ValueNone ->
+        match failure with
+        | :? ArgumentException -> IGQLError.create (describe failure.Message)
+        | _ ->
+            { new IGQLExceptionError with
+                member _.Message = describe failure.Message
+                member _.Exception = failure
+            }
 
-/// Builds a collection, and returns an error instead of throwing when the collection type fails to take the items. Reflection
-/// reports the failure of a constructor, a builder or an Add method as a TargetInvocationException, which says nothing of what
-/// has failed.
+/// <summary>
+/// The exception behind a <see cref="TargetInvocationException"/>, with which reflection reports the failure of what it has called,
+/// and which says nothing of what has failed. The called method may use reflection itself, so there may be several of them.
+/// </summary>
+let rec private unwrapInvocationFailure (failure : exn) : exn =
+    match failure with
+    | :? TargetInvocationException as invocationFailure ->
+        match invocationFailure.InnerException with
+        | null -> failure
+        | inner -> unwrapInvocationFailure inner
+    | _ -> failure
+
+/// Builds a collection, and returns an error instead of throwing when the collection type fails to take the items. Its
+/// constructor, its builder or its Add method is called through reflection.
 let private tryBuild (create : obj -> obj) (items : obj) : Result<obj, IGQLError> =
     try
         Ok (create items)
-    with :? TargetInvocationException as error ->
-        let failure =
-            match error.InnerException with
-            | null -> error :> exn
-            | inner -> inner
-        Error (createCollectionError failure)
+    with :? TargetInvocationException as failure ->
+        Error (createCollectionError (unwrapInvocationFailure failure))
 
 /// The message about a null for a field of an input object that must have a value.
 let private describeNullField (fieldName : string) (fieldDef : InputDef) =

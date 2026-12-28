@@ -637,7 +637,33 @@ let ``An unexpected exception of a collection that takes the items of a list rea
             |> Seq.filter (fun struct (level, _) -> level = LogLevel.Error)
             |> Assert.Single
         Assert.Contains ("Masked 1 unexpected error(s)", errorEntry, StringComparison.Ordinal)
+        let struct (_, loggedException) =
+            logger.Exceptions
+            |> Seq.filter (fun struct (level, _) -> level = LogLevel.Error)
+            |> Assert.Single
+        let collectionFailure = Assert.IsType<InvalidOperationException> loggedException
+        Assert.Equal (TestSchema.SecretDetail, collectionFailure.Message)
     }
+
+[<Theory>]
+[<InlineData("""{ "query": "{ count(values: [\"refused\"]) }" }""")>]
+[<InlineData("""{ "query": "query q($values: [String!]!) { count(values: $values) }", "variables": { "values": ["refused"] } }""")>]
+let ``An aggregate of GraphQL errors of a collection reaches an HTTP client with their messages and without its own`` (body : string) : Task = task {
+    // Send a list that its collection refuses
+    let logger = RecordingLogger ()
+    let! json = executeBodyLogging logger (fun options -> { options with SchemaExecutor = TestSchema.collectionFailureExecutor }) body
+
+    // The client learns why, but does not get the text that the aggregate has for the server
+    Assert.DoesNotContain (TestSchema.SecretDetail, json)
+    Assert.EndsWith (
+        $"The items of the list cannot be collected: %s{TestSchema.DeliberateFailureMessage}",
+        messageOf (wantSingleError json),
+        StringComparison.Ordinal
+    )
+
+    // Nothing has failed on the server
+    Assert.Empty logger.Exceptions
+}
 
 [<Fact>]
 let ``A variable with text that is not valid Unicode is reported to an HTTP client as its error, not as an unexpected one`` () : Task = task {

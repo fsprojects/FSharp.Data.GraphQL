@@ -422,9 +422,10 @@ let ``Masking replaces the message of an error caused by a backend exception and
 
 [<Fact>]
 let ``Masking disabled keeps the message of an error caused by a backend exception and logs its exception once`` () =
+    let backendFailure = InvalidOperationException "sensitive backend failure"
     let original : GQLProblemDetails = {
         Message = "sensitive backend failure"
-        Exception = ValueSome (InvalidOperationException "sensitive backend failure")
+        Exception = ValueSome backendFailure
         Path = Include [ box "hero"; box "secret" ]
         Locations = Include [ { Line = 1; Column = 3 } ]
         Extensions = Include (readOnlyDict [ CustomErrorFields.Kind, box ErrorKind.Execution; "connectionString", box "Password=secret" ])
@@ -438,6 +439,8 @@ let ``Masking disabled keeps the message of an error caused by a backend excepti
     let entries = logger.Entries |> Seq.toArray
     let struct (_, errorEntry) = entries |> Array.filter (fun struct (level, _) -> level = LogLevel.Error) |> Assert.Single
     Assert.Contains ("Sending 1 unexpected error(s) to the client unmasked", errorEntry, StringComparison.Ordinal)
+    let struct (_, loggedException) = logger.Exceptions |> Seq.filter (fun struct (level, _) -> level = LogLevel.Error) |> Assert.Single
+    Assert.Same (backendFailure, loggedException)
     Assert.DoesNotContain (entries, fun struct (_, entry) -> entry.Contains ("Masked", StringComparison.Ordinal))
 
 [<Fact>]

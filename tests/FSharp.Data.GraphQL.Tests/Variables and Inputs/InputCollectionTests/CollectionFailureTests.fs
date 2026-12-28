@@ -4,6 +4,7 @@ module FSharp.Data.GraphQL.Tests.InputCollectionTests.CollectionFailureTests
 
 open System
 open System.Collections.Generic
+open System.Reflection
 open Xunit
 
 open FSharp.Data.GraphQL
@@ -18,13 +19,31 @@ type DeclaredRefusal (clientMessage : string, detail : string) =
 
 let private backendFailure : exn = InvalidOperationException "The backend of the words has failed"
 
+/// An aggregate that has an unexpected exception next to a refusal
+let private partlyUnexpectedFailure : exn =
+    AggregateException ("The words have failed", GQLMessageException "The word is reserved", backendFailure)
+
+/// The exception as a collection that calls another method through reflection, which does the same, gets it
+let private viaReflection (failure : exn) : exn = TargetInvocationException (TargetInvocationException failure)
+
 /// Fails in the way that the word names, and takes any other word
 let private check (word : string) =
     match word with
     | "backend" -> raise backendFailure
+    | "reflected backend" -> raise (viaReflection backendFailure)
+    | "partly backend" -> raise partlyUnexpectedFailure
     | "unknown" -> raise (ArgumentException "The word is not known")
     | "reserved" -> raise (GQLMessageException "The word is reserved")
     | "secret" -> raise (DeclaredRefusal ("The word is not public", "The word is on the list of the backend"))
+    | "reflected unknown" -> raise (viaReflection (ArgumentException "The word is not known"))
+    | "reflected reserved" -> raise (viaReflection (GQLMessageException "The word is reserved"))
+    | "reserved and secret" ->
+        AggregateException (
+            "The backend has two reasons",
+            GQLMessageException "The word is reserved",
+            DeclaredRefusal ("The word is not public", "The word is on the list of the backend")
+        )
+        |> raise
     | _ -> ()
 
 /// Words that are checked by the constructor of the collection
@@ -116,17 +135,29 @@ let ``Collection whose items are all taken must be passed to the resolver`` () =
         ]
     execute query "{}" |> ensureData expected
 
-[<Fact>]
-let ``Unexpected exception of a collection must be kept by the error of its list`` () =
-    ensureErrors "backend"
+[<Theory>]
+[<InlineData("backend")>]
+[<InlineData("reflected backend")>]
+let ``Unexpected exception of a collection must be kept by the error of its list`` (word : string) =
+    ensureErrors word
     <| fun source path error ->
         ensureCoercionErrorAt source path "The items of the list cannot be collected: The backend of the words has failed" error
         Assert.Same (backendFailure, wantValueSome error.Exception)
+
+[<Fact>]
+let ``Aggregate of a collection with an unexpected exception must be kept by the error of its list`` () =
+    ensureErrors "partly backend"
+    <| fun source path error ->
+        ensureCoercionErrorAt source path $"The items of the list cannot be collected: %s{partlyUnexpectedFailure.Message}" error
+        Assert.Same (partlyUnexpectedFailure, wantValueSome error.Exception)
 
 [<Theory>]
 [<InlineData("unknown", "The word is not known")>]
 [<InlineData("reserved", "The word is reserved")>]
 [<InlineData("secret", "The word is not public")>]
+[<InlineData("reflected unknown", "The word is not known")>]
+[<InlineData("reflected reserved", "The word is reserved")>]
+[<InlineData("reserved and secret", "The word is reserved; The word is not public")>]
 let ``Collection that refuses its items must be reported with the reason and without an exception`` (word : string, reason : string) =
     ensureErrors word
     <| fun source path error ->

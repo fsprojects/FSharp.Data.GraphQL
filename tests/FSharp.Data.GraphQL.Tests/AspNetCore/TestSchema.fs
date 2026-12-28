@@ -366,14 +366,23 @@ module TestSchema =
             )
         )
 
-    /// A collection that fails to take any items with an unexpected exception, as one that looks them up in a backend would
+    /// The item that the failing collection refuses on purpose
+    [<Literal>]
+    let RefusedItem = "refused"
+
+    /// A collection that fails to take any items with an unexpected exception, as one that looks them up in a backend would. It
+    /// refuses one item on purpose, with an aggregate whose own text is not meant for clients
     type FailingCollection (items : string seq) =
         inherit ResizeArray<string> (items)
-        do raise (InvalidOperationException SecretDetail)
+        do
+            if items |> Seq.contains RefusedItem then
+                raise (AggregateException (SecretDetail, GQLMessageException DeliberateFailureMessage))
+            else
+                raise (InvalidOperationException SecretDetail)
 
     /// An executor whose only field takes a list that is collected into the failing collection, so that every request with a value
-    /// for it is rejected with an error of the input that the unexpected exception of the collection caused. Its schema has a query
-    /// root of its own for the reason above.
+    /// for it is rejected with an error of the input that the exception of the collection caused. Its schema has a query root of its
+    /// own for the reason above.
     let collectionFailureExecutor =
         let valuesType : ListOfDef<string, FailingCollection> = ListOf StringType
         Executor (
