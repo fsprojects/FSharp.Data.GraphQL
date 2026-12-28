@@ -22,13 +22,23 @@ type HttpContext with
     /// <remarks>
     /// <para>
     /// Recognized problems with the body are answered with a problem details result:
-    /// 400 for a body that is not JSON of the expected shape, for a malformed form, for a body that ends before its declared
-    /// length, and for a body that the request decompression middleware cannot decompress;
-    /// 413 for a body over the server's request body size limit.
+    /// 400 for a body that is not JSON of the expected shape, for a body the form reader cannot parse, and for a body that the
+    /// request decompression middleware cannot decompress;
+    /// 413 for a body over the server's request body size limit or over a
+    /// <see cref="Microsoft.AspNetCore.Http.Features.FormOptions"/> limit. A header line that exceeds a remaining
+    /// header budget of 100 may instead receive 400 because the form reader reports it identically to an oversized
+    /// malformed delimiter line.
+    /// The form buffer limit only applies when the form reader installs the buffer.
     /// </para>
     /// <para>
     /// The result never repeats the body. It quotes at most the first 256 characters of the reason the deserializer
     /// or the form reader gives, because such a reason can name parts of the body.
+    /// </para>
+    /// <para>
+    /// A failure of the server while it reads the body, such as the file system failing under the temporary file that
+    /// buffers an upload because the disk is full or the temporary directory is missing, is no problem with the body.
+    /// It is not answered but propagates as the exception it is, for the exception handling of the application and
+    /// the logging of the server to deal with.
     /// </para>
     /// </remarks>
     /// <typeparam name="'T">Type to deserialize to</typeparam>
@@ -43,9 +53,9 @@ type HttpContext with
 
         try
             let! jsonStream =
-                task {
+                taskResult {
                     if request.HasFormContentType then
-                        let! form = request.ReadFormAsync(ctx.RequestAborted)
+                        let! form = RequestForm.readFormAsync ctx.RequestAborted request
                         match form.TryGetValue(RequestBody.OperationsField) with
                         | true, values when values.Count > 0 ->
                             let bytes = System.Text.Encoding.UTF8.GetBytes(values[0])

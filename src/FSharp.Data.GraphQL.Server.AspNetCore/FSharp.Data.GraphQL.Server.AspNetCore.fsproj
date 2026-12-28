@@ -29,6 +29,7 @@
     <Compile Include="GraphQLWebsocketMiddleware.fs" />
     <Compile Include="Parser.fs" />
     <Compile Include="RequestBody.fs" />
+    <Compile Include="RequestForm.fs" />
     <Compile Include="HttpContext.fs" />
     <Compile Include="GraphQLRequestHandler.fs" />
     <Compile Include="ServiceCollectionExtensions.fs" />
