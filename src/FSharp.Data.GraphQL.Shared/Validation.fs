@@ -223,13 +223,27 @@ module Ast =
                 )
                 |> ValueOption.defaultValue InputLiteralKinds.Any
                 |> ValueSome
-            // An input object has at least one field, so a type without fields is a custom input type, such as ObjectListFilter
+            // An input object has at least one field, so a type without fields is a custom input type, such as ObjectListFilter as
+            // earlier versions of this library publish it
             | ValueNone, TypeKind.INPUT_OBJECT ->
                 match x.TryGetTypeByRef tref |> ValueOption.bind _.InputFields with
                 | ValueNone
                 | ValueSome [||] -> ValueSome InputLiteralKinds.Any
                 | ValueSome _ -> ValueNone
             | ValueNone, _ -> ValueNone
+
+        /// <summary>
+        /// Whether the type is a custom input type, which reads its values by itself as a scalar does, though its literals hold
+        /// the fields of an input. Its introspection tells a scalar, so only its definition tells the two apart. Without the
+        /// definitions, a type that takes such a literal and is published as an input object is one.
+        /// </summary>
+        member internal x.IsCustomInput (tref : IntrospectionTypeRef) =
+            match x.TypeMap, tref.Name with
+            | ValueSome typeMap, ValueSome name ->
+                match typeMap.TryFind name with
+                | ValueSome (:? InputCustomDef) -> true
+                | _ -> false
+            | _ -> tref.Kind = TypeKind.INPUT_OBJECT
 
         /// Gets the information about a schema that only the introspection tells, so any literal of a custom scalar is accepted.
         static member FromIntrospectionSchema (schema : IntrospectionSchema) : SchemaInfo =
@@ -2812,9 +2826,10 @@ module Ast =
             | VariableName variableName -> action variableName name
             | ListValue items when isToWalk () -> items |> List.iter (forEachVariable typeRef action name)
             | ObjectValue fields when isToWalk () ->
+                let isCustomInput = schemaInfo.IsCustomInput typeRef
                 fields
                 |> Map.iter (fun fieldName fieldValue ->
-                    let useName : string | null = if typeRef.Kind = TypeKind.INPUT_OBJECT then fieldName else name
+                    let useName : string | null = if isCustomInput then fieldName else name
                     forEachVariable typeRef action useName fieldValue
                 )
             | _ -> ()

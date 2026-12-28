@@ -345,8 +345,9 @@ type Schema<'Root> (query: ObjectDef<'Root>, [<Struct>] ?mutation: ObjectDef<'Ro
                 getPossibleTypes idef
                 |> Array.map (fun tdef -> Map.find tdef.Name namedTypes)
             IntrospectionType.Interface(idef.Name, idef.Description, fields, possibleTypes)
+        // A custom input type reads its values by itself. It has no fields, which an input object must have, so it is a scalar
         | InputCustom inCustDef ->
-            IntrospectionType.InputObject(inCustDef.Name, inCustDef.Description, [||])
+            IntrospectionType.Scalar(inCustDef.Name, inCustDef.Description)
         | _ -> failwithf "Unexpected value of typedef: %O" typedef
 
     let introspectSchema (types : TypeMap) : IntrospectionSchema =
@@ -360,7 +361,7 @@ type Schema<'Root> (query: ObjectDef<'Root>, [<Struct>] ?mutation: ObjectDef<'Ro
                 | Union x -> typeName, { Kind = TypeKind.UNION; Name = ValueSome typeName; Description = x.Description; OfType = ValueNone }
                 | Enum x -> typeName, { Kind = TypeKind.ENUM; Name = ValueSome typeName; Description = x.Description; OfType = ValueNone }
                 | Interface x -> typeName, { Kind = TypeKind.INTERFACE; Name = ValueSome typeName; Description = x.Description; OfType = ValueNone }
-                | InputCustom x -> typeName, { Kind = TypeKind.INPUT_OBJECT; Name = ValueSome typeName; Description = x.Description; OfType = ValueNone }
+                | InputCustom x -> typeName, { Kind = TypeKind.SCALAR; Name = ValueSome typeName; Description = x.Description; OfType = ValueNone }
                 | _ -> failwithf "Unexpected value of typedef: %O" typedef)
             |> Map.ofSeq
         let itypes =

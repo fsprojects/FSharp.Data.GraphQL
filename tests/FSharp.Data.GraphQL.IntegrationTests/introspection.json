@@ -1464,7 +1464,7 @@
                   "name": "filter",
                   "description": null,
                   "type": {
-                    "kind": "INPUT_OBJECT",
+                    "kind": "SCALAR",
                     "name": "ObjectListFilter",
                     "ofType": null
                   },
@@ -1781,11 +1781,11 @@
           "possibleTypes": null
         },
         {
-          "kind": "INPUT_OBJECT",
+          "kind": "SCALAR",
           "name": "ObjectListFilter",
           "description": "The `Filter` scalar type represents a filter on one or more fields of an object in an object list. The filter is represented by a JSON object where the fields are the complemented by specific suffixes to represent a query.",
           "fields": null,
-          "inputFields": [],
+          "inputFields": null,
           "interfaces": null,
           "enumValues": null,
           "possibleTypes": null
