@@ -537,10 +537,71 @@ let private executeBodyOverHttp (configure : GraphQLOptions<Root> -> GraphQLOpti
     return response.Body
 }
 
+/// As executeBodyOverHttp, with the body of an operation without variables
+let private executeOverHttp configure (query : string) = executeBodyOverHttp configure (requestBody query)
+
 /// The only error of the GraphQL response
 let private wantSingleError (json : string) : JsonElement =
     use response = JsonDocument.Parse json
     (errorsOf response.RootElement |> single).Clone ()
+
+[<Fact>]
+let ``An unexpected exception of a resolver reaches an HTTP client as a generic error at its path`` () : Task = task {
+    let! json = executeOverHttp id """{ hero(id: "1000") { name unexpectedFailure } }"""
+
+    Assert.DoesNotContain (TestSchema.SecretDetail, json)
+    let error = wantSingleError json
+    Assert.Equal (ErrorMasking.UnexpectedErrorMessage, messageOf error)
+    pathOf error |> equals [ "hero"; "unexpectedFailure" ]
+}
+
+[<Fact>]
+let ``An unexpected exception of a resolver keeps its message over HTTP when masking is disabled`` () : Task = task {
+    let! json =
+        executeOverHttp (fun options -> { options with MaskUnexpectedErrors = false }) """{ hero(id: "1000") { name unexpectedFailure } }"""
+
+    let error = wantSingleError json
+    Assert.Equal (TestSchema.SecretDetail, messageOf error)
+    pathOf error |> equals [ "hero"; "unexpectedFailure" ]
+}
+
+[<Fact>]
+let ``A GraphQL error of an exception declaring another message for clients reaches an HTTP client with that message when masking is disabled`` () : Task = task {
+    let! json =
+        executeOverHttp (fun options -> { options with MaskUnexpectedErrors = false }) """{ hero(id: "1000") { name divergentFailure } }"""
+
+    Assert.DoesNotContain (TestSchema.SecretDetail, json)
+    Assert.Equal (TestSchema.DivergentClientMessage, messageOf (wantSingleError json))
+}
+
+[<Fact>]
+let ``A GraphQL error a resolver raises on purpose keeps its message over HTTP`` () : Task = task {
+    let! json = executeOverHttp id """{ hero(id: "1000") { name deliberateFailure } }"""
+
+    let error = wantSingleError json
+    Assert.Equal (TestSchema.DeliberateFailureMessage, messageOf error)
+    pathOf error |> equals [ "hero"; "deliberateFailure" ]
+}
+
+[<Fact>]
+let ``A request error caused by an unexpected exception reaches an HTTP client as a generic error, as over WebSocket`` () : Task = task {
+    let! json =
+        executeOverHttp (fun options -> { options with SchemaExecutor = TestSchema.requestFailureExecutor }) """{ hero(id: "1000") { name } }"""
+
+    Assert.DoesNotContain (TestSchema.SecretDetail, json)
+    // A response to a request error carries no data
+    Assert.DoesNotContain ("\"data\"", json, StringComparison.Ordinal)
+    Assert.Equal (ErrorMasking.UnexpectedErrorMessage, messageOf (wantSingleError json))
+}
+
+[<Fact>]
+let ``An unexpected exception of a scalar that reads a variable reaches an HTTP client as a generic error`` () : Task = task {
+    let body = """{ "query": "query q($value: Failing!) { echo(value: $value) }", "variables": { "value": "x" } }"""
+    let! json = executeBodyOverHttp (fun options -> { options with SchemaExecutor = TestSchema.scalarFailureExecutor }) body
+
+    Assert.DoesNotContain (TestSchema.SecretDetail, json)
+    Assert.Equal (ErrorMasking.UnexpectedErrorMessage, messageOf (wantSingleError json))
+}
 
 [<Fact>]
 let ``A variable with text that is not valid Unicode is reported to an HTTP client as its error, not as an unexpected one`` () : Task = task {
@@ -548,4 +609,15 @@ let ``A variable with text that is not valid Unicode is reported to an HTTP clie
     let! json = executeBodyOverHttp id body
 
     Assert.Equal ("A variable '$id' contains text that is not valid Unicode.", messageOf (wantSingleError json))
+}
+
+[<Fact>]
+let ``A GraphQL error of an exception declaring another message for clients reaches an HTTP client with that message`` () : Task = task {
+    // The default ParseError of a schema reports an exception by its own message, which an IGQLError keeps for the server
+    let! json = executeOverHttp id """{ hero(id: "1000") { name divergentFailure } }"""
+
+    Assert.DoesNotContain (TestSchema.SecretDetail, json)
+    let error = wantSingleError json
+    Assert.Equal (TestSchema.DivergentClientMessage, messageOf error)
+    pathOf error |> equals [ "hero"; "divergentFailure" ]
 }

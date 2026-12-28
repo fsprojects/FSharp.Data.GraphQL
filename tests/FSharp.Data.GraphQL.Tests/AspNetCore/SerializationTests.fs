@@ -4,11 +4,14 @@ open System
 open System.Collections.Generic
 open System.Text.Json
 open System.Text.Json.Serialization
+open Microsoft.Extensions.Logging
+open Microsoft.Extensions.Logging.Abstractions
 
 open Xunit
 
 open FSharp.Data.GraphQL.Ast
 open FSharp.Data.GraphQL.Shared
+open FSharp.Data.GraphQL.Server.AspNetCore.ErrorMasking
 open FSharp.Data.GraphQL.Server.AspNetCore.ObservableErrorHandling
 open FSharp.Data.GraphQL.Shared.WebSockets
 
@@ -395,3 +398,90 @@ let ``Request error sanitization preserves GraphQL-facing errors`` () =
     let expected = GQLProblemDetails.OfError (GQLMessageException "Visible to client")
     let actual = sanitizeRequestError expected
     Assert.Equal (expected, actual)
+
+[<Fact>]
+let ``Masking replaces the message of an error caused by a backend exception and keeps its path, locations and kind only`` () =
+    let original : GQLProblemDetails = {
+        Message = "sensitive backend failure"
+        Exception = ValueSome (InvalidOperationException "sensitive backend failure")
+        Path = Include [ box "hero"; box "secret" ]
+        Locations = Include [ { Line = 1; Column = 3 } ]
+        Extensions = Include (readOnlyDict [ CustomErrorFields.Kind, box ErrorKind.Execution; "connectionString", box "Password=secret" ])
+    }
+
+    let masked = maskProblemDetails true NullLogger.Instance original
+
+    Assert.Equal (UnexpectedErrorMessage, masked.Message)
+    Assert.Equal (original.Path, masked.Path)
+    Assert.Equal (original.Locations, masked.Locations)
+    Assert.True (masked.Exception.IsValueNone, "A masked error must not carry the exception it masks")
+    let extensions = masked.Extensions |> Skippable.toValueOption |> wantValueSome
+    Assert.Equal (box ErrorKind.Execution, extensions[CustomErrorFields.Kind])
+    // A masked error keeps only the kind extension
+    Assert.DoesNotContain ("connectionString", extensions.Keys)
+
+[<Fact>]
+let ``Masking disabled keeps the message of an error caused by a backend exception and logs its exception once`` () =
+    let original : GQLProblemDetails = {
+        Message = "sensitive backend failure"
+        Exception = ValueSome (InvalidOperationException "sensitive backend failure")
+        Path = Include [ box "hero"; box "secret" ]
+        Locations = Include [ { Line = 1; Column = 3 } ]
+        Extensions = Include (readOnlyDict [ CustomErrorFields.Kind, box ErrorKind.Execution; "connectionString", box "Password=secret" ])
+    }
+    let logger = RecordingLogger ()
+
+    let kept = maskProblemDetails false logger original
+
+    Assert.Equal ({ original with Exception = ValueNone }, kept)
+    Assert.True (kept.Exception.IsValueNone, "An error whose exception is logged must not carry it into a second pass")
+    let entries = logger.Entries |> Seq.toArray
+    let struct (_, errorEntry) = entries |> Array.filter (fun struct (level, _) -> level = LogLevel.Error) |> Assert.Single
+    Assert.Contains ("Sending 1 unexpected error(s) to the client unmasked", errorEntry, StringComparison.Ordinal)
+    Assert.DoesNotContain (entries, fun struct (_, entry) -> entry.Contains ("Masked", StringComparison.Ordinal))
+
+[<Fact>]
+let ``Masking keeps an error caused by a GraphQL-facing exception`` () =
+    let expected = GQLProblemDetails.OfError (GQLMessageException "Visible to client")
+    let actual = maskProblemDetails true NullLogger.Instance expected
+    Assert.Equal (expected, actual)
+
+/// An error reported by the message of its exception, as the default ParseError of a schema reports it
+let private reportedByExceptionMessage (ex : exn) = GQLProblemDetails.Create (ex.Message, ex)
+
+[<Fact>]
+let ``Masking reports a GraphQL exception by the message it declares for clients`` () =
+    let original = reportedByExceptionMessage (DivergentGraphQLException ("Visible to client", "sensitive backend failure"))
+    let masked = maskProblemDetails true NullLogger.Instance original
+    Assert.Equal ("Visible to client", masked.Message)
+
+[<Fact>]
+let ``Masking disabled applies the message that an exception declares for clients`` () =
+    let original = reportedByExceptionMessage (DivergentGraphQLException ("Visible to client", "sensitive backend failure"))
+    let kept = maskProblemDetails false NullLogger.Instance original
+    Assert.Equal ("Visible to client", kept.Message)
+
+[<Fact>]
+let ``Masking reports an aggregate by the messages of its exceptions only when every one of them is GraphQL-facing`` () =
+    let masked (innerExceptions : exn list) =
+        let original = reportedByExceptionMessage (AggregateException ("sensitive wrapper", innerExceptions))
+        (maskProblemDetails true NullLogger.Instance original).Message
+
+    Assert.Equal ("Visible to client", masked [ GQLMessageException "Visible to client" ])
+    Assert.Equal (
+        "Visible to client; Visible too",
+        masked [
+            DivergentGraphQLException ("Visible to client", "sensitive backend failure")
+            AggregateException ("sensitive nested wrapper", GQLMessageException "Visible too", GQLMessageException "Visible to client")
+        ]
+    )
+    Assert.Equal (UnexpectedErrorMessage, masked [ GQLMessageException "Visible to client"; InvalidOperationException "sensitive backend failure" ])
+    // A nested aggregate without exceptions says as little about its reason as the one that holds it
+    Assert.Equal (UnexpectedErrorMessage, masked [ GQLMessageException "Visible to client"; AggregateException "sensitive empty wrapper" ])
+    Assert.Equal (
+        "Visible to client; Declared for client",
+        masked [
+            GQLMessageException "Visible to client"
+            DeclaredAggregateException ("Declared for client", InvalidOperationException "sensitive backend failure")
+        ]
+    )

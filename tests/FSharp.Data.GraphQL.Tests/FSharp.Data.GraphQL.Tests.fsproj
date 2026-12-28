@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <TargetFramework>$(DotNetVersion)</TargetFramework>
@@ -131,6 +131,7 @@
     <Compile Include="LazyEnumerationExceptionTests.fs" />
     <Compile Include="AspNetCore/TestSchema.fs" />
     <Compile Include="AspNetCore/RequestHandlerHelpers.fs" />
+    <Compile Include="AspNetCore/RecordingLogger.fs" />
     <Compile Include="AspNetCore/InvalidMessageTests.fs" />
     <Compile Include="AspNetCore/SerializationTests.fs" />
     <Compile Include="AspNetCore/RequestHandlerExtensibilityTests.fs" />

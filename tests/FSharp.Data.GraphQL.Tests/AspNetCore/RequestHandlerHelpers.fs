@@ -253,3 +253,9 @@ let errorsOf (response : JsonElement) : JsonElement seq =
 
 /// The message of an error of a GraphQL response
 let messageOf (error : JsonElement) = error.GetProperty("message").GetString ()
+
+/// The path of an error of a GraphQL response to a field that no list contains
+let pathOf (error : JsonElement) =
+    error.GetProperty("path").EnumerateArray ()
+    |> Seq.map _.GetString()
+    |> Seq.toList
