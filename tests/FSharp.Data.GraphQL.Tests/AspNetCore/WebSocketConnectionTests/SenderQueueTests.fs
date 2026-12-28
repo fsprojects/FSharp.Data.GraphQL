@@ -117,12 +117,14 @@ let ``A message whose producer is cancelled once it has room is not queued and g
     do! (enqueue queue CancellationToken.None smallMessage).WaitAsync timeout
 }
 
-
 /// The message must be an error of the operation "1" with the text and without extensions
 let private ensureErrorWithoutExtensions (text : string) (message : ReceivedMessage) =
     message.Type |> equals MessageTypes.Error
     message.Id |> equals (ValueSome "1")
-    let error = (wantValueSome message.Payload).EnumerateArray () |> single
+    let error =
+        wantValueSome message.Payload
+        |> _.EnumerateArray()
+        |> single
     error.GetProperty("message").GetString () |> equals text
     Assert.False (hasProperty "extensions" error, $"Expected no extensions, but received: %s{error.GetRawText ()}")
 
@@ -162,15 +164,15 @@ let ``A subscription whose source fails with extensions that cannot be serialize
     let source = Observable.Throw<GQLSubscriptionResponseContent> (GQLMessageException ("The source is closed", extensions = unserializableExtensions ()))
     let worker =
         SubscriptionWorker<GQLSubscriptionResponseContent> (
-            "1",
-            0,
-            source,
-            StreamPayloads NullLogger.Instance,
-            ValueNone,
-            queue.PrepareAsync,
-            inbox.Writer,
-            true,
-            NullLogger.Instance
+            id = "1",
+            generation = 0,
+            source = source,
+            payloads = StreamPayloads NullLogger.Instance,
+            maxWaitingEvents = ValueNone,
+            prepareMessage = queue.PrepareAsync,
+            inbox = inbox.Writer,
+            maskUnexpectedErrors = true,
+            logger = NullLogger.Instance
         )
     do! (worker.RunAsync CancellationToken.None).WaitAsync timeout
 
