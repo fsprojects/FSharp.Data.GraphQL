@@ -707,9 +707,17 @@ type System.Linq.IQueryable<'Source> with
     /// such an argument fails with an <see cref="T:System.ArgumentException"/>.
     /// </param>
     /// <param name="applicators">Map of applicators used to define LINQ expression mutations based on GraphQL arguments.</param>
-    member this.Apply(info: ExecutionInfo, inputContext : InputExecutionContextProvider, ?variables: ImmutableDictionary<string, obj>, ?applicators: Map<string, ArgApplication>) : IQueryable<'Source> =
+    member this.Apply
+        (
+            info : ExecutionInfo,
+            inputContext : InputExecutionContextProvider,
+            [<Struct>] ?variables : ImmutableDictionary<string, obj>,
+            [<Struct>] ?applicators : Map<string, ArgApplication>
+        )
+        : IQueryable<'Source>
+        =
         let apply =
             match applicators with
-            | None -> defaultArgApplicators
-            | Some a -> a |> Map.fold (fun acc key value -> Map.add (key.ToLowerInvariant()) value acc) defaultArgApplicators
-        toLinq info this inputContext (ValueOption.ofOption variables) apply
+            | ValueNone -> defaultArgApplicators
+            | ValueSome a -> a |> Map.fold (fun acc key value -> Map.add (key.ToLowerInvariant()) value acc) defaultArgApplicators
+        toLinq info this inputContext variables apply

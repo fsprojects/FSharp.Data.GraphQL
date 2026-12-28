@@ -153,10 +153,10 @@ type AstError =
     /// <summary>Creates a validation error.</summary>
     /// <param name="message">The message of the error.</param>
     /// <param name="path">The reversed path of the selection that the error is about.</param>
-    static member Create (message : string, ?path : FieldPath) : GQLProblemDetails = {
+    static member Create (message : string, [<Struct>] ?path : FieldPath) : GQLProblemDetails = {
         Message = message
         Exception = ValueNone
-        Path = path |> Skippable.ofOption |> Skippable.map List.rev
+        Path = path |> Skippable.ofValueOption |> Skippable.map List.rev
         Locations = Skip
         Extensions =
             Include (
@@ -165,6 +165,6 @@ type AstError =
             )
     }
 
-    static member AsResult (message : string, ?path : FieldPath) =
+    static member AsResult (message : string, [<Struct>] ?path : FieldPath) =
         [ AstError.Create (message, ?path = path) ]
         |> ValidationResult.ValidationError

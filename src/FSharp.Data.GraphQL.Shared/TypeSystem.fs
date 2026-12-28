@@ -558,8 +558,8 @@ and FieldExecuteMap (compiler : FieldExecuteCompiler) =
     /// If set to true, and an exists an entry with the <paramref name="typeName"/> and the name of the FieldDef,
     /// then it will be overwritten.
     /// </param>
-    member _.SetExecute (typeName : string, def : FieldDef, ?overwrite : bool) =
-        let overwrite = defaultArg overwrite false
+    member _.SetExecute (typeName : string, def : FieldDef, [<Struct>] ?overwrite : bool) =
+        let overwrite = defaultValueArg overwrite false
         let key = typeName, def.Name
         let compiled = compiler def
         let args = def.Args
@@ -575,8 +575,8 @@ and FieldExecuteMap (compiler : FieldExecuteCompiler) =
     /// </summary>
     /// <param name="def">The FieldDef that will have its execute function configured into the FieldExecuteMap.</param>
     /// <param name="overwrite">If set to true, and an exists an entry with the FieldDef name, then it will be overwritten.</param>
-    member this.SetExecute (def : FieldDef, ?overwrite : bool) =
-        let overwrite = defaultArg overwrite false
+    member this.SetExecute (def : FieldDef, [<Struct>] ?overwrite : bool) =
+        let overwrite = defaultValueArg overwrite false
         this.SetExecute ("", def, overwrite)
 
     /// <summary>
@@ -2223,8 +2223,8 @@ and TypeMap () =
     /// </summary>
     /// <param name="def">The NamedDef to be added to the type map. It's name will be used as the key.</param>
     /// <param name="overwrite">If set to true, and another NamedDef exists with the same name, it will be overwritten.</param>
-    member _.AddType (def : NamedDef, ?overwrite : bool) =
-        let overwrite = defaultArg overwrite false
+    member _.AddType (def : NamedDef, [<Struct>] ?overwrite : bool) =
+        let overwrite = defaultValueArg overwrite false
         let add name def overwrite =
             if not (map.ContainsKey (name)) then
                 map.Add (name, def)
@@ -2293,16 +2293,16 @@ and TypeMap () =
     /// </summary>
     /// <param name="defs">The NamedDef sequence to be added to the type map. Their names will be used as keys.</param>
     /// <param name="overwrite">If set to true, and another NamedDef exists with the same name on the sequence, it will be overwritten.</param>
-    member this.AddTypes (defs : NamedDef seq, ?overwrite : bool) =
-        let overwrite = defaultArg overwrite false
+    member this.AddTypes (defs : NamedDef seq, [<Struct>] ?overwrite : bool) =
+        let overwrite = defaultValueArg overwrite false
         defs |> Seq.iter (fun def -> this.AddType (def, overwrite))
 
     /// The entries of the map itself, which are enumerated without allocating a tuple for each of them, unlike those of ToSeq
     member internal _.Entries = map
 
     /// Converts this type map to a sequence of string * NamedDef values, with the first item being the key.
-    member _.ToSeq (?includeDefaultTypes : bool) =
-        let includeDefaultTypes = defaultArg includeDefaultTypes true
+    member _.ToSeq ([<Struct>] ?includeDefaultTypes : bool) =
+        let includeDefaultTypes = defaultValueArg includeDefaultTypes true
         let result = map |> Seq.map (fun kvp -> (kvp.Key, kvp.Value))
         if not includeDefaultTypes then
             result |> Seq.filter (fun (k, _) -> not (isDefaultType k))
@@ -2320,8 +2320,8 @@ and TypeMap () =
     /// </summary>
     /// <param name="name">The name of the NamedDef to be searched for.</param>
     /// <param name="includeDefaultTypes">If set to true, it will search for the NamedDef among the default types.</param>
-    member _.TryFind (name : string, ?includeDefaultTypes : bool) =
-        let includeDefaultTypes = defaultArg includeDefaultTypes false
+    member _.TryFind (name : string, [<Struct>] ?includeDefaultTypes : bool) =
+        let includeDefaultTypes = defaultValueArg includeDefaultTypes false
         if not includeDefaultTypes && isDefaultType name then
             ValueNone
         else
@@ -2334,8 +2334,8 @@ and TypeMap () =
     /// </summary>
     /// <param name="name">The name of the NamedDef to be searched for.</param>
     /// <param name="includeDefaultTypes">If set to true, it will search for the NamedDef among the default types.</param>
-    member this.TryFind<'Type when 'Type :> NamedDef> (name : string, ?includeDefaultTypes : bool) =
-        let includeDefaultTypes = defaultArg includeDefaultTypes false
+    member this.TryFind<'Type when 'Type :> NamedDef> (name : string, [<Struct>] ?includeDefaultTypes : bool) =
+        let includeDefaultTypes = defaultValueArg includeDefaultTypes false
         match this.TryFind (name, includeDefaultTypes) with
         | ValueSome item ->
             match item with
@@ -2347,8 +2347,8 @@ and TypeMap () =
     /// Gets all NamedDef's inside the map that are, or implements the specified type.
     /// </summary>
     /// <param name="includeDefaultTypes">If set to true, it will search for the NamedDef among the default types.</param>
-    member this.OfType<'Type when 'Type :> NamedDef> (?includeDefaultTypes : bool) =
-        let includeDefaultTypes = defaultArg includeDefaultTypes false
+    member this.OfType<'Type when 'Type :> NamedDef> ([<Struct>] ?includeDefaultTypes : bool) =
+        let includeDefaultTypes = defaultValueArg includeDefaultTypes false
         this.ToSeq ()
         |> Seq.filter (fun (name, _) -> not includeDefaultTypes && not (isDefaultType name))
         |> Seq.map (
@@ -2388,8 +2388,8 @@ and TypeMap () =
     /// Tries to find ObjectDef&lt;&apos;Val&gt; types inside the map, that have fields that are lists of &apos;Res type.
     /// </summary>
     /// <param name="includeDefaultTypes">If set to true, it will search for the NamedDef among the default types.</param>
-    member this.GetTypesWithListFields<'Val, 'Res> (?includeDefaultTypes : bool) =
-        let includeDefaultTypes = defaultArg includeDefaultTypes false
+    member this.GetTypesWithListFields<'Val, 'Res> ([<Struct>] ?includeDefaultTypes : bool) =
+        let includeDefaultTypes = defaultValueArg includeDefaultTypes false
         let toSeq map = map |> Map.toSeq |> Seq.map snd
         let map (f : FieldDef<'Val>) =
             let rec isList (fieldTypeDef : TypeDef) =
