@@ -30,7 +30,7 @@ type Startup private () =
         Startup ()
         then this.Configuration <- configuration
 
-    member _.ConfigureServices (services : IServiceCollection) : unit =
+    member this.ConfigureServices (services : IServiceCollection) : unit =
         services
             .AddAuthorization(fun options ->
                 options.AddPolicy (Policies.Dummy, fun policy -> policy.Requirements.Add (DummyRequirement ()))
@@ -40,6 +40,8 @@ type Startup private () =
                 )
             .AddScoped<IAuthorizationHandler, DummyHandler>()
             .AddScoped<IAuthorizationHandler, IsCharacterHandler>()
+            // Which sites may connect over WebSocket, and how long a client may leave a ping without an answer
+            .Configure<WebSocketOptions>(this.Configuration.GetSection "WebSockets")
             .AddOxpecker()
             .AddGraphQL<Root> (Schema.executor, rootFactory, configure = configure)
         |> ignore
@@ -57,9 +59,9 @@ type Startup private () =
         app
             //.UseGiraffeErrorHandler(errorHandler)
             .UseRouting()
-            .UseWebSockets()
-            .UseWebSocketsForGraphQL<Root>()
             .UseEndpoints (fun endpoints ->
+                // An API that is not open to everyone calls RequireAuthorization on this endpoint as well as on the HTTP one
+                endpoints.MapGraphQLWebSockets<Root> () |> ignore
                 // Simple declaration
                 //endpoints.MapOxpeckerEndpoint (HttpEndpoints.graphQL<Root>("/", id))
                 let handler =

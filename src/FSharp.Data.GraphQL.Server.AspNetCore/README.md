@@ -43,8 +43,8 @@ type Startup private () =
             clearResponse >=> setStatusCode 500
         app
             .UseGiraffeErrorHandler(errorHandler)
-            .UseWebSockets()
-            .UseWebSocketsForGraphQL<Root>() // STEP 2: using the GraphQL websocket middleware
+            .UseRouting()
+            .UseEndpoints(fun endpoints -> endpoints.MapGraphQLWebSockets<Root>() |> ignore) // STEP 2: mapping the GraphQL websocket endpoint
             .UseGiraffe (HttpHandlers.graphQL<Root>)
 
     member val Configuration : IConfiguration = null with get, set
@@ -163,8 +163,33 @@ services
 * A client that never reads on keeps its connection until it leaves or the application stops. While 16 messages of the client wait to be handled, or after one over the size limit, the server does not read from the socket and cannot see the client leave: a client that then takes nothing of what waits for it for 2 minutes is disconnected. To end such connections earlier, set a keep-alive timeout, which must leave a slow client enough time to read what waits for it and to answer the ping that follows:
 
 ```fsharp
-app.UseWebSockets (WebSocketOptions (KeepAliveTimeout = TimeSpan.FromSeconds 30.0))
+services.Configure<WebSocketOptions> (fun (options : WebSocketOptions) -> options.KeepAliveTimeout <- TimeSpan.FromSeconds 30.0)
 ```
+
+### Securing the WebSocket endpoint
+
+The WebSocket endpoint runs queries and mutations as well as subscriptions, so it needs the protection of the HTTP endpoint. `MapGraphQLWebSockets` returns the builder of the endpoint, which takes the same requirements as any other one. They apply to the handshake, before the client can send an operation:
+
+```fsharp
+services.Configure<WebSocketOptions> (fun (options : WebSocketOptions) ->
+    options.AllowedOrigins.Add "https://app.example.com"
+    options.KeepAliveTimeout <- TimeSpan.FromSeconds 30.0
+)
+```
+
+```fsharp
+app
+    .UseRouting()
+    .UseAuthentication()
+    .UseAuthorization()
+    .UseEndpoints(fun endpoints -> endpoints.MapGraphQLWebSockets<Root>().RequireAuthorization () |> ignore)
+```
+
+* **Authorization.** `UseAuthentication` and `UseAuthorization` stand between `UseRouting` and `UseEndpoints`. Without `UseAuthorization`, an endpoint that requires authorization fails every request. `UseWebSocketsForGraphQL`, the middleware that served WebSockets before, is not an endpoint, so it cannot require authorization. Unless the `FallbackPolicy` of the application does, anyone can run any query or mutation through it: replace it instead of calling both.
+* **Origins.** Browsers do not apply CORS to WebSockets, so `RequireCors` does not keep the pages of other sites out. With cookie or Windows authentication, any page that is open in the browser of a signed-in user can connect in the name of the user, unless `AllowedOrigins` lists the sites that may, with their scheme and port. The list includes the site of the application itself, and while it is empty every site may connect. Clients other than browsers send no origin and are not affected.
+* **Number of connections.** Kestrel does not limit the number of WebSockets unless `KestrelServerLimits.MaxConcurrentUpgradedConnections` is set. `RequireRateLimiting` limits how often clients connect, but not how many operations they send once they have.
+* **Clients that are gone.** `KeepAliveTimeout` ends the connection of a client that does not answer a ping in time. It is infinite by default.
+* **Authorization of single fields.** `RootFactory` is called for every operation with the `HttpContext` of the handshake. Give the root what the resolvers need to know about the user, and check it in the resolvers of the fields and in the filters of the subscriptions, which run for every event.
 
 ### Error masking
 
