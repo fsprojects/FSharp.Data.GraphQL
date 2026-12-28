@@ -6,6 +6,7 @@ open System.Diagnostics
 open System.IO
 open System.Net.WebSockets
 open System.Reactive.Disposables
+open System.Security.Claims
 open System.Text
 open System.Text.Json
 open System.Text.Json.Serialization
@@ -270,6 +271,19 @@ let buildServices (executor : Executor<Root>) =
     services.AddLogging () |> ignore
     services.AddGraphQL<Root> (executor, (fun _ -> { RequestId = "test" })) |> ignore
     services.BuildServiceProvider ()
+
+/// What the tests call a user that has not signed in
+[<Literal>]
+let Anonymous = "anonymous"
+
+/// The user with the name
+let userOf (name : string) = ClaimsPrincipal (ClaimsIdentity ([| Claim (ClaimTypes.Name, name) |], "Test"))
+
+/// The name of the user of the request
+let nameOfUser (context : HttpContext) =
+    match context.User.Identity with
+    | null -> Anonymous
+    | identity -> identity.Name |> ValueOption.ofObj |> ValueOption.defaultValue Anonymous
 
 /// Creates the middleware as an application does when it starts
 let createMiddleware (configure : GraphQLTransportWSOptions -> GraphQLTransportWSOptions) : unit =

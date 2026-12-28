@@ -18,9 +18,9 @@ let private withMaxActiveOperations (limit : int) (options : GraphQLOptions<Root
 }
 
 /// A subscription that does not end by itself
-let private endlessSubscription = """subscription { watchMoon(id: "1") { id isMoon } }"""
+let internal endlessSubscription = """subscription { watchMoon(id: "1") { id isMoon } }"""
 
-let private completeFromClient (session : Session) (id : string) =
+let internal completeFromClient (session : Session) (id : string) =
     session.Socket.EnqueueText (JsonSerializer.Serialize {| id = id; ``type`` = MessageTypes.Complete |})
 
 /// Checks that the next message rejects the operation with the id because of the limit
@@ -112,7 +112,7 @@ let ``An id that is in use closes the connection with 4409 at the limit too`` ()
 // Subscriptions that the client has completed, but whose source has not stopped yet
 
 /// Starts the only subscription that the connection may run, completes it, and starts another one, which waits for the first one to stop
-let private replaceSubscription (clock : ObservedClock) (source : SlowlyStoppingSource) (session : Session) : Task = task {
+let internal replaceSubscription (clock : ObservedClock) (source : SlowlyStoppingSource) (session : Session) : Task = task {
     subscribe session "1" "subscription { events }"
     do! (fun () -> source.Started = 1) |> waitUntil (fun () -> "The first subscription did not start")
     completeFromClient session "1"

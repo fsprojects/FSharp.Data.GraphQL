@@ -15,11 +15,11 @@ open FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketConnectionTests.Common
 // How a connection ends once the authentication of its client expires. The handler of connection_init tells when that is; the tests of
 // the endpoint take the time from the authentication of the handshake.
 
-let private acceptUntil (expires : DateTimeOffset) =
+let acceptUntil (expires : DateTimeOffset) =
     withConnectionInitHandler (fun _ _ _ -> Task.FromResult (ConnectionInitResult.AcceptedUntil (expires, ValueNone)))
 
 /// Calls the function for every operation that runs, before it does
-let private onOperation (action : unit -> unit) (options : GraphQLOptions<Root>) = {
+let onOperation (action : unit -> unit) (options : GraphQLOptions<Root>) = {
     options with
         RootFactory =
             fun context ->
@@ -28,7 +28,7 @@ let private onOperation (action : unit -> unit) (options : GraphQLOptions<Root>)
 }
 
 /// A clock that the test sets, and whose timers never fire, as those of a computer that has just woken up have not yet
-type private LateClock () =
+type LateClock () =
     inherit TimeProvider ()
 
     member val Now = DateTimeOffset.UnixEpoch with get, set

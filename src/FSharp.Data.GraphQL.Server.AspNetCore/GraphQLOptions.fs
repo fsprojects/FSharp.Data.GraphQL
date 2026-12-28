@@ -6,6 +6,7 @@ open System
 open System.Collections.Immutable
 open System.Text.Json
 open System.Threading
+open System.Threading.RateLimiting
 open System.Threading.Tasks
 open Microsoft.AspNetCore.Http
 
@@ -151,6 +152,23 @@ type GraphQLTransportWSOptions = {
     /// </para>
     /// </remarks>
     IdleTimeout : TimeSpan voption
+    /// <summary>
+    /// Limits how many operations clients may start, whichever connection they use; no limit by default. The rate limiting of the endpoint counts
+    /// only the handshakes.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Every operation takes a permit before it is executed. The limiter chooses the partition by the <see cref="HttpContext"/> of the handshake,
+    /// whose <see cref="HttpContext.User"/> is the one that the <see cref="ConnectionInitHandler"/> has set. An operation that gets no permit is not
+    /// executed but gets an <c>error</c> message, and the connection goes on. The permit is given back when the operation ends, which matters to a
+    /// <see cref="ConcurrencyLimiter"/>.
+    /// </para>
+    /// <para>
+    /// An operation never waits in the queue of the limiter: the connection could not handle the message meanwhile that completes a subscription and
+    /// gives its permit back. The application owns the limiter and disposes it.
+    /// </para>
+    /// </remarks>
+    OperationRateLimiter : PartitionedRateLimiter<HttpContext> voption
 }
 
 /// <summary>
