@@ -32,6 +32,7 @@ module GraphQLOptions =
     let [<Literal>] IndentedOptionsName = "Indented"
 
 type GraphQLTransportWSOptions = {
+    /// The path of the WebSocket endpoint, unless the endpoint is mapped to a pattern of its own.
     EndpointUrl : string
     ConnectionInitTimeout : TimeSpan
     CustomPingHandler : PingHandler voption

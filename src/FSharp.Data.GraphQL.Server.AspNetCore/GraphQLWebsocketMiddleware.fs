@@ -63,7 +63,8 @@ type GraphQLWebSocketMiddleware<'Root>
         else
             TypedResults.Problem (
                 title = "WebSocket connection expected.",
-                detail = $"'{options.WebsocketOptions.EndpointUrl}' endpoint only accepts WebSocket connections.",
+                // The path of the request, as the endpoint can be mapped to any pattern
+                detail = $"'{ctx.Request.Path}' endpoint only accepts WebSocket connections.",
                 statusCode = StatusCodes.Status400BadRequest
             )
             :> IResult
