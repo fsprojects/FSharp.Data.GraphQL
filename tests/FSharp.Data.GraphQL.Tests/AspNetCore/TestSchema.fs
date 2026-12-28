@@ -417,3 +417,22 @@ module TestSchema =
                 )
             )
         )
+
+    /// Creates an executor whose subscription "events" gets its events from the source
+    let createExecutorWithSource (source : IObservable<obj>) =
+        let provider =
+            { new ISubscriptionProvider with
+                member _.AsyncRegister _ = async.Return ()
+                member _.Add _ _ _ = source
+                member _.AsyncPublish _ _ = async.Return ()
+                member _.AsyncPublishTag _ _ _ = async.Return () }
+        let requestId = Define.Field ("requestId", StringType, fun _ (root : Root) -> root.RequestId)
+        let query = Define.Object<Root> ("Query", [ requestId ])
+        let rootType = Define.Object<Root> ("Root", [ requestId ])
+        let subscription =
+            Define.SubscriptionObject<Root> (
+                "Subscription",
+                [ Define.SubscriptionField ("events", rootType, StringType, (fun _ _ (event : string) -> Some event)) ]
+            )
+        let config = { SchemaConfig.Default with SubscriptionProvider = provider }
+        Executor (Schema<Root> (query, subscription = subscription, config = config))

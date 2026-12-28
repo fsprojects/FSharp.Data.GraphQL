@@ -307,6 +307,22 @@ let startConnection (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
 
 let start () = startConnection id
 
+/// Starts a connection that tells the time by the clock, which the test sets, and gives its client no more than the time to read what is left for it
+let startConnectionWithCloseTimeout
+    (gracefulCloseTimeout : TimeSpan)
+    (clock : TimeProvider)
+    (executor : Executor<Root>)
+    (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>)
+    =
+    startConnectionWithTimeouts
+        NullLogger.Instance
+        clock
+        CancellationToken.None
+        gracefulCloseTimeout
+        WebSocketConnectionLimits.StalledClientTimeout
+        executor
+        configure
+
 /// The options of the client. Those of the server do not fit, since they require every field of a record, and a message has no id or no
 /// payload when it does not need one
 let private clientSerializerOptions =

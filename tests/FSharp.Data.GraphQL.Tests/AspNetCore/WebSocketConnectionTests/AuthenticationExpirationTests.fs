@@ -8,10 +8,8 @@ open System.Threading.Tasks
 open Microsoft.Extensions.Time.Testing
 open Xunit
 
-open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Server.AspNetCore
 open FSharp.Data.GraphQL.Shared.WebSockets
-open FSharp.Data.GraphQL.Types
 open FSharp.Data.GraphQL.Tests.AspNetCore
 open FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketConnectionTests.Common
 
@@ -40,30 +38,17 @@ type private LateClock () =
     override _.CreateTimer (callback, state, _, _) =
         TimeProvider.System.CreateTimer (callback, state, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan)
 
-/// An executor whose subscription has a source that does not stop before the event is set
-let private slowToStopExecutor (released : ManualResetEventSlim) =
-    let source =
-        { new IObservable<obj> with
-            member _.Subscribe _ = Disposable.Create (fun () -> released.Wait ())
-        }
-    let provider =
-        { new ISubscriptionProvider with
-            member _.AsyncRegister _ = async.Return ()
-            member _.Add _ _ _ = source
-            member _.AsyncPublish _ _ = async.Return ()
-            member _.AsyncPublishTag _ _ _ = async.Return ()
-        }
-    let query = Define.Object<Root> ("Query", [ Define.Field ("requestId", StringType, fun _ root -> root.RequestId) ])
-    let rootType = Define.Object<Root> ("Root", [ Define.Field ("requestId", StringType, fun _ root -> root.RequestId) ])
-    let subscription =
-        Define.SubscriptionObject<Root> (
-            "Subscription",
-            [ Define.SubscriptionField ("watch", rootType, StringType, "Never has an event", [], (fun _ _ text -> Some text)) ]
-        )
-    Executor<Root> (
-        Schema<Root> (query, subscription = subscription, config = { SchemaConfig.Default with SubscriptionProvider = provider })
-    )
+/// The source of a subscription, whose observer the test gets, and which does not stop before the event is set
+type private HeldSource (released : ManualResetEventSlim) =
+    let mutable observer : IObserver<obj> voption = ValueNone
 
+    /// The observer of the subscription, once it has started
+    member _.Observer = observer
+
+    interface IObservable<obj> with
+        member _.Subscribe subscriber =
+            observer <- ValueSome subscriber
+            Disposable.Create (fun () -> released.Wait ())
 /// Checks that the connection was closed because of the authentication, and not for another reason
 let private assertExpired (session : Session) : Task = task {
     do! session.Run
@@ -175,9 +160,10 @@ let ``No operation runs once the authentication has expired, even when the timer
     Assert.Equal (0, operations.Value)
 }
 
-/// Without the result, the client would not know that a mutation with a deferred part has had an effect
+/// Without the result, the client would not know that a mutation with a deferred part has had an effect, and it would run it again after it has
+/// connected again if the operation were not complete
 [<Fact>]
-let ``An operation with a deferred part that is running when the authentication expires still sends its initial result`` () : Task = task {
+let ``An operation with a deferred part that is running when the authentication expires still sends its initial result and ends`` () : Task = task {
     // Open a connection whose authentication expires while an operation runs
     let clock = FakeTimeProvider ()
     let session =
@@ -199,6 +185,59 @@ let ``An operation with a deferred part that is running when the authentication 
     let payload = wantValueSome initial.Payload
     Assert.Equal ("Luke Skywalker", payload.GetProperty("data").GetProperty("hero").GetProperty("name").GetString ())
     Assert.True (payload.GetProperty("hasNext").GetBoolean (), "The initial result does not tell that the deferred part is missing")
+    let! complete = receive session
+    Assert.Equal (MessageTypes.Complete, complete.Type)
+    Assert.Equal (1 + 2, session.Socket.SentFrames)
+}
+
+[<Fact>]
+let ``A subscription does not start when the authentication expires while it is prepared`` () : Task = task {
+    // Open a connection whose authentication expires while an operation runs, before the timer for it ends
+    let clock = LateClock ()
+    use released = new ManualResetEventSlim (true)
+    let source = HeldSource released
+    let session =
+        startConnectionWithClockAnd
+            clock
+            (TestSchema.createExecutorWithSource source)
+            (acceptUntil (clock.Now.AddHours 1.0)
+             >> onOperation (fun () -> clock.Now <- clock.Now.AddHours 1.0))
+    use _ = session.Scope
+    do! initialize session
+
+    // Start a subscription, which ends the connection instead
+    subscribe session "1" "subscription { events }"
+    do! waitForTask timeout "The connection did not end with the authentication of its client" session.Run
+    do! assertExpired session
+    Assert.Equal (ValueNone, source.Observer)
+}
+
+[<Fact>]
+let ``A running subscription sends no event once the authentication has expired, even when the timer for it is late`` () : Task = task {
+    // Open a connection for an hour
+    let clock = LateClock ()
+    use released = new ManualResetEventSlim (true)
+    let source = HeldSource released
+    let session =
+        startConnectionWithClockAnd clock (TestSchema.createExecutorWithSource source) (acceptUntil (clock.Now.AddHours 1.0))
+    use _ = session.Scope
+    do! initialize session
+
+    // Start a subscription, which has an event
+    subscribe session "1" "subscription { events }"
+    do!
+        (fun () -> source.Observer.IsSome)
+        |> waitUntil (fun () -> "The subscription did not start")
+    let observer = wantValueSome source.Observer
+    observer.OnNext "in time"
+    let! next = receive session
+    Assert.Equal (MessageTypes.Next, next.Type)
+
+    // The next event comes after the computer has slept for longer than the authentication lasts. The connection ends instead of sending it
+    clock.Now <- clock.Now.AddHours 2.0
+    observer.OnNext "late"
+    do! waitForTask timeout "The connection did not end with the authentication of its client" session.Run
+    do! assertExpired session
     Assert.Equal (1 + 1, session.Socket.SentFrames)
 }
 
@@ -207,12 +246,13 @@ let ``A subscription that is slow to stop does not delay the close that tells th
     // Open a connection for an hour
     use released = new ManualResetEventSlim ()
     let clock = FakeTimeProvider ()
-    let session = startConnectionWithClockAnd clock (slowToStopExecutor released) (acceptUntil (clock.GetUtcNow().AddHours 1.0))
+    let executor = TestSchema.createExecutorWithSource (HeldSource released)
+    let session = startConnectionWithClockAnd clock executor (acceptUntil (clock.GetUtcNow().AddHours 1.0))
     use _ = session.Scope
     do! initialize session
 
     // Start a subscription whose source does not stop at once. The pong shows that the server has handled it
-    subscribe session "1" "subscription { watch }"
+    subscribe session "1" "subscription { events }"
     session.Socket.EnqueueText """{"type":"ping"}"""
     let! pong = receive session
     Assert.Equal (MessageTypes.Pong, pong.Type)
@@ -230,6 +270,39 @@ let ``A subscription that is slow to stop does not delay the close that tells th
     released.Set ()
     do! waitForTask timeout "The connection did not end after the source of its subscription had stopped" session.Run
     do! assertExpired session
+}
+
+[<Fact>]
+let ``A client that reads nothing does not hold an expired connection whose subscription is slow to stop`` () : Task = task {
+    // Open a connection for an hour
+    use released = new ManualResetEventSlim ()
+    let clock = FakeTimeProvider ()
+    let executor = TestSchema.createExecutorWithSource (HeldSource released)
+    let session =
+        startConnectionWithCloseTimeout (TimeSpan.FromMilliseconds 100.0) clock executor (acceptUntil (clock.GetUtcNow().AddHours 1.0))
+    use _ = session.Scope
+    do! initialize session
+
+    // Start a subscription whose source does not stop at once, and stop reading. The waiting pong shows that the server has handled both messages
+    session.Socket.BlockSends ()
+    subscribe session "1" "subscription { events }"
+    session.Socket.EnqueueText """{"type":"ping"}"""
+    do!
+        (fun () -> session.Socket.HasWaitingSend)
+        |> waitUntil (fun () -> "The server did not answer the ping")
+
+    // The socket is aborted while the source still runs, as the close cannot reach the client
+    do!
+        (fun () ->
+            clock.Advance (TimeSpan.FromMinutes 10.0)
+            session.Socket.State = WebSocketState.Aborted
+        )
+        |> waitUntil (fun () -> "The socket was not aborted while the source of its subscription was stopping")
+    Assert.False (session.Run.IsCompleted, "The connection has ended before the source of its subscription")
+
+    // The connection ends with the source
+    released.Set ()
+    do! waitForTask timeout "The connection did not end after the source of its subscription had stopped" session.Run
 }
 
 [<Fact>]

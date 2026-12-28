@@ -74,6 +74,25 @@ let ``A connection is closed with 4403 when the authentication of its handshake 
     Assert.InRange (clock.GetUtcNow (), connected + AuthenticationLifetime, connected + 23.0 * AuthenticationLifetime)
 }
 
+/// ASP.NET Core drops the result of the authentication, which tells when it expires, as soon as another user is set
+[<Fact>]
+let ``A handler of connection_init that sets the user does not prolong the authentication of the handshake`` () : Task = task {
+    // Start an application whose handler sets another user than the handshake
+    let clock = FakeTimeProvider ()
+    let setUser : ConnectionInitHandler = fun _ context _ ->
+        context.User <- userOf "leia"
+        Task.FromResult (ConnectionInitResult.Accepted ValueNone)
+    use! application =
+        startApplicationWithClock clock (fun options -> { closeOnExpiration options with ConnectionInitHandler = ValueSome setUser })
+    use! socket = application |> connectAs "luke"
+    let! user = runOperation socket UserQuery
+    Assert.Equal ("leia", user)
+
+    // The connection ends with the authentication of the handshake
+    let! status = receiveCloseLater clock socket
+    Assert.Equal (ValueSome (enum<WebSocketCloseStatus> CustomWebSocketStatus.Forbidden), status)
+}
+
 [<Fact>]
 let ``The connection of an anonymous client has no authentication that expires`` () : Task = task {
     // Start an application that closes the connections whose authentication expires, and lets anonymous clients in
