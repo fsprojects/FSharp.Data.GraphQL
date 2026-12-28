@@ -166,5 +166,15 @@ services
 app.UseWebSockets (WebSocketOptions (KeepAliveTimeout = TimeSpan.FromSeconds 30.0))
 ```
 
+### Error masking
+
+An error caused by an unexpected exception, such as an `InvalidOperationException` thrown by a resolver, reaches an HTTP client with the message `Unexpected error`, keeping its `path` and `locations`, while the exception itself is logged. Errors reported on purpose, such as a `GQLMessageException`, keep their messages. To see the original messages during development, turn the masking off:
+
+```fsharp
+services.AddGraphQL<Root>(Schema.executor, rootFactory, configure = (fun options -> { options with MaskUnexpectedErrors = false }))
+```
+
+The messages of the `graphql-transport-ws` subprotocol are not masked yet: a field error in a `next` message still carries the message of its exception.
+
 ### Client
 Using your favorite (or not :)) client library (e.g.: [Apollo Client](https://www.apollographql.com/docs/react/get-started), [Relay](https://relay.dev), [Strawberry Shake](https://chillicream.com/docs/strawberryshake/v13), [elm-graphql](https://github.com/dillonkearns/elm-graphql) ❤️), just point to `localhost:8086/graphql` (as per the example above) and, as long as the client implements the `graphql-transport-ws` subprotocol, subscriptions should work.

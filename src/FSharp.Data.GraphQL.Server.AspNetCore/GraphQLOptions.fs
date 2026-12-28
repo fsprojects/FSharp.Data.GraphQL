@@ -23,6 +23,9 @@ module GraphQLOptionsDefaults =
     /// <summary>The default of <see cref="GraphQLOptions{Root}.MaxExtensionsSize"/>: 64 KiB.</summary>
     let [<Literal>] MaxExtensionsSize = 64 * 1024
 
+    /// <summary>Whether errors caused by unexpected exceptions are masked by default; see <see cref="GraphQLOptions{Root}.MaskUnexpectedErrors"/>.</summary>
+    let [<Literal>] MaskUnexpectedErrors = true
+
 module GraphQLOptions =
 
     /// The name of the options that the trace log uses: the default ones with serializer options that indent
@@ -150,6 +153,40 @@ type GraphQLOptions<'Root> = {
     /// </para>
     /// </summary>
     CsrfPrevention : CsrfPreventionOptions voption
+    /// <summary>
+    /// Whether an error caused by an unexpected exception reaches an HTTP client with a generic message instead of the
+    /// exception's own message; <see langword="true"/> by default.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// An error is unexpected when its <see cref="GQLProblemDetails.Exception"/> is neither a
+    /// <see cref="GraphQLException"/> nor an <see cref="IGQLError"/>, such as a <see cref="GQLMessageException"/>,
+    /// nor an <see cref="AggregateException"/> of only such exceptions. An error without an exception, such as a
+    /// validation error or one added through
+    /// <see cref="FSharp.Data.GraphQL.Types.ResolveFieldContext.AddError(System.String)"/>, is never masked; neither is
+    /// an error that a custom <see cref="SchemaConfig.ParseError"/> returns without an exception.
+    /// </para>
+    /// <para>
+    /// A masked error gets the message <c>Unexpected error</c> and keeps its <c>path</c>, its <c>locations</c> and its
+    /// <c>kind</c> extension, but no other extension. Its exception is logged instead: the exceptions of the errors in one
+    /// response are logged once at the error level, with their number, their first paths and the first exception, so that a
+    /// client cannot multiply the entries of the log, and each one at the debug level.
+    /// </para>
+    /// <para>
+    /// Masking applies to HTTP responses only. Over <c>graphql-transport-ws</c> the errors in the <c>next</c> messages still
+    /// carry the messages of unexpected exceptions, while a request error that an exception caused and a failure of a
+    /// subscription's source are reported as <c>Unexpected error during subscription</c>, whatever the value is.
+    /// </para>
+    /// <para>
+    /// Whatever the value is, the exceptions are logged in that way, and an error of an <see cref="IGQLError"/> exception
+    /// that reports the message of the exception gets the message the exception declares for clients instead, while an
+    /// error of an <see cref="AggregateException"/> of only such exceptions gets the messages of the exceptions in it without
+    /// the text of the aggregate itself. With <see langword="false"/>, only the message of an error that an unexpected
+    /// exception caused stays that of the exception, and the log entries say that the errors were sent unmasked.
+    /// </para>
+    /// <para>Set it to <see langword="false"/> only for development: exception messages can disclose implementation details.</para>
+    /// </remarks>
+    MaskUnexpectedErrors : bool
 } with
 
     member internal this.RequestLimits : RequestLimits = {
