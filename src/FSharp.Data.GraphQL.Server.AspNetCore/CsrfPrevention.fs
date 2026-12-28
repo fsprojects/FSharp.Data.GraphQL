@@ -7,8 +7,6 @@ open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.Primitives
 open Microsoft.Net.Http.Headers
 
-open FSharp.Data.GraphQL
-
 /// <summary>
 /// Recognizes the requests a browser sends to another site without a CORS preflight, following the
 /// <see href="https://fetch.spec.whatwg.org/#cors-safelisted-request-header">CORS-safelisted request headers</see>
@@ -39,7 +37,7 @@ module internal CsrfPrevention =
 
     /// The extensions of the error of a blocked request. Shared by every such request, which is safe because the dictionary
     /// is immutable.
-    let blockedRequestExtensions = ImmutableDictionary.CreateRange (StringComparer.Ordinal, [ kvpObj "code" BlockedRequestCode ])
+    let blockedRequestExtensions = ImmutableDictionary.Create<string, obj>(StringComparer.Ordinal).Add ("code", BlockedRequestCode)
 
     /// Whether the request carries the header with a non-empty value
     let private hasHeader (headerName : string) (headers : IHeaderDictionary) =
