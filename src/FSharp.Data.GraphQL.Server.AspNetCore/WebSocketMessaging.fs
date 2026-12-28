@@ -34,7 +34,7 @@ module internal ServerMessageSerialization =
     let serializeServerMessage (jsonSerializerOptions : JsonSerializerOptions) (serverMessage : ServerMessage) : ImmutableArray<byte> =
         let raw =
             match serverMessage with
-            | ConnectionAck -> { Id = ValueNone; Type = MessageTypes.ConnectionAck; Payload = ValueNone }
+            | ConnectionAck p -> { Id = ValueNone; Type = MessageTypes.ConnectionAck; Payload = p |> ValueOption.map CustomResponse }
             | ServerPing -> { Id = ValueNone; Type = MessageTypes.Ping; Payload = ValueNone }
             | ServerPong p -> { Id = ValueNone; Type = MessageTypes.Pong; Payload = p |> ValueOption.map CustomResponse }
             | Next (id, payload) -> {
@@ -62,7 +62,7 @@ module internal ClientMessagePatterns =
 
     let (|ConnectionInitReceived|SubscribeBeforeConnectionInit|InvalidConnectionInitMessage|UnexpectedConnectionInitMessage|) receivedMessage =
         match receivedMessage with
-        | Ok (ValueSome (ConnectionInit _)) -> ConnectionInitReceived
+        | Ok (ValueSome (ConnectionInit payload)) -> ConnectionInitReceived payload
         | Ok (ValueSome (Subscribe _ | RejectedSubscribe _)) -> SubscribeBeforeConnectionInit
         | Error (InvalidMessage (code, explanation)) -> InvalidConnectionInitMessage (code, explanation)
         | _ -> UnexpectedConnectionInitMessage

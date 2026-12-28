@@ -186,11 +186,36 @@ app
 ```
 
 * **Authorization.** `UseAuthentication` and `UseAuthorization` stand between `UseRouting` and `UseEndpoints`. Without `UseAuthorization`, an endpoint that requires authorization fails every request.
+* **Credentials of browsers.** Scripts in a browser cannot add an `Authorization` header to the handshake, so GraphQL clients send their token in the payload of `connection_init`. Leave `RequireAuthorization` out then, since the handshake is anonymous, and check the token in a `ConnectionInitHandler`, as shown below. Without a handler every client that gets through the handshake may run operations.
 * **Origins.** Browsers do not apply CORS to WebSockets, so `RequireCors` does not keep the pages of other sites out. With cookie or Windows authentication, any page that is open in the browser of a signed-in user can connect in the name of the user, unless `AllowedOrigins` lists the sites that may, with their scheme and port. The list includes the site of the application itself, and while it is empty every site may connect. Clients other than browsers send no origin and are not affected.
 * **An earlier `UseWebSockets`.** The endpoint does not need `UseWebSockets`. An application still calls it before `UseAuthentication` when a middleware or an authorization handler of its own reads `HttpContext.WebSockets`, which knows of no WebSocket request before that. Call it without arguments then: options that are passed to it take the place of the ones in the services, so the `AllowedOrigins` configured above would have no effect.
 * **Number of connections.** Kestrel does not limit the number of WebSockets unless `KestrelServerLimits.MaxConcurrentUpgradedConnections` is set, and that limit does not count WebSockets over HTTP/2. `RequireRateLimiting` covers both: a policy with a concurrency limiter limits how many connections are open at once, and the other limiters limit how often clients connect. None of these limits how many operations a client sends once it has connected.
 * **Clients that are gone.** `KeepAliveTimeout` ends the connection of a client that does not answer a ping in time. It is infinite by default.
 * **Authorization of single fields.** `RootFactory` is called for every operation with the `HttpContext` of the handshake. Give the root what the resolvers need to know about the user, and check it in the resolvers of the fields and in the filters of the subscriptions, which run for every event.
+
+The handler gets the `HttpContext` of the handshake and the payload of `connection_init`. It either accepts the client, with an optional payload for `connection_ack`, or rejects it, which closes the connection with `4403` and the reason. The user that it sets is the one that `RootFactory` sees for every operation:
+
+```fsharp
+let authenticate : ConnectionInitHandler = fun context payload -> task {
+    // validateToken is yours, for example around JsonWebTokenHandler.ValidateTokenAsync
+    match! validateToken context.RequestAborted (tokenOf payload) with
+    | ValueSome (user : ClaimsPrincipal) ->
+        context.User <- user
+        return ConnectionInitResult.Accepted ValueNone
+    | ValueNone -> return ConnectionInitResult.Rejected "Forbidden"
+}
+
+services.AddGraphQL<Root> (
+    Schema.executor,
+    rootFactory,
+    configure = (fun options -> {
+        options with
+            WebsocketOptions = { options.WebsocketOptions with ConnectionInitHandler = ValueSome authenticate }
+    })
+)
+```
+
+Validate the token in the handler itself: `HttpContext.AuthenticateAsync` returns the result of the handshake again when its scheme has run there, as the default scheme does with `UseAuthentication`. A handler that throws lets nobody in: the connection is closed with `1011` and the exception is logged.
 
 ### Error masking
 
