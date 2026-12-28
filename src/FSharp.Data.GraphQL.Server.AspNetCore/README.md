@@ -256,6 +256,15 @@ let operationLimiter =
                 )
         )
     )
+
+services.AddGraphQL<Root> (
+    Schema.executor,
+    rootFactory,
+    configure = (fun options -> {
+        options with
+            WebsocketOptions = { options.WebsocketOptions with OperationRateLimiter = ValueSome operationLimiter }
+    })
+)
 ```
 
 An operation gives its permit back when it ends, so a `ConcurrencyLimiter` limits how many operations a user runs at once over all connections. Operations never wait in the queue of the limiter: `QueueLimit` has no effect on them.

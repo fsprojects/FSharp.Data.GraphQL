@@ -585,7 +585,8 @@ type internal GraphQLWebSocketConnection<'Root>
             // No operation is started for a client that does not read what waits for it. Asked for last, as the events of other subscriptions may
             // take the room while the operation waits for one to stop
             do! waitForClient (outbound.WaitForRoomAsync lifetimeToken)
-            // An operation that has waited behind another one, or for room, must not run once the client may not be served any more
+            // An operation that has waited behind another one, or for room or a permit, must not run once the client may not be served any
+            // more, and one that is refused then must not keep the connection open either
             if mayNotBeServed () then
                 return false
             elif not hasWorkerRoom then
@@ -598,8 +599,10 @@ type internal GraphQLWebSocketConnection<'Root>
                 | Ok (ValueSome permit) ->
                     do! execute id query permit
                     return not (mayNotBeServed ())
+                | Ok ValueNone when mayNotBeServed () -> return false
                 | Ok ValueNone -> return! rejectSubscribe id (GQLProblemDetails.Create "Too many operations. Try again later")
                 | Error ex ->
+                    // Logged in any case, or the failure of the limiter would go unnoticed
                     do! reportFailure id ex
                     return not (mayNotBeServed ())
     }

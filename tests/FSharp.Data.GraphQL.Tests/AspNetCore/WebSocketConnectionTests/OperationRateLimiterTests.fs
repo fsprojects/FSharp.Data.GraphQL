@@ -157,6 +157,28 @@ let ``An operation that does not run because the authentication has expired give
 }
 
 [<Fact>]
+let ``An operation that gets no permit does not keep the connection open once the authentication has expired`` () : Task = task {
+    // Open a connection for an hour to a user that may start one operation, and use it up
+    use limiter = limitPerHour 1
+    let clock = LateClock ()
+    let session =
+        startConnectionWithClock clock TestSchema.executor (withRateLimiter limiter >> acceptUntil (clock.Now.AddHours 1.0))
+    use _ = session.Scope
+    do! initialize session
+    do! assertRuns session "1"
+    let sentBefore = session.Socket.SentFrames
+
+    // The next operation comes too late, while the timer for that has not fired
+    clock.Now <- clock.Now.AddHours 2.0
+    subscribe session "2" """{ hero(id: "1000") { name } }"""
+
+    // The client is told to authenticate again instead of trying again later
+    do! waitForTask timeout "The connection did not end with the authentication of its client" session.Run
+    do! assertExpired session
+    Assert.Equal (sentBefore, session.Socket.SentFrames)
+}
+
+[<Fact>]
 let ``An operation whose deferred part is not delivered because the authentication has expired gives its permit back`` () : Task = task {
     // Open a connection whose authentication expires while an operation runs, and another one, that may run one operation at once together
     use limiter = limitToOneAtOnce ()
