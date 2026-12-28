@@ -301,7 +301,7 @@ let ``Nullable enum argument default value is rendered as the GraphQL enum value
     |> assertArgumentDefaultValue "REMOTE"
 
 [<Fact>]
-let ``Default value without a GraphQL literal must not be reported, but its input must stay nullable`` () =
+let ``Default value without a GraphQL literal must not be reported, and its non-null input must be published as nullable`` () =
     let root =
         Define.Object (
             "Query",
