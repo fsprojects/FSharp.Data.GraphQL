@@ -197,6 +197,7 @@ let private desiredAttendanceModeType =
         [ Define.EnumValue ("LOCAL", DesiredAttendanceMode.Local); Define.EnumValue ("REMOTE", DesiredAttendanceMode.Remote) ]
     )
 
+// The fields are declared out of alphabetical order, so a default value printed with sorted fields does not pass
 let private inputAttendeeType =
     Define.InputObject<InputAttendee> (
         "InputAttendee",
@@ -257,6 +258,47 @@ let ``Default values must be reported as GraphQL literals`` () =
     ensureDirect result <| fun data errors ->
         empty errors
         data |> equals (upcast expected)
+
+type DefaultValueDotNetKind =
+    | FooBar = 0
+    | Baz = 1
+
+// The GraphQL names differ from the CLR names on purpose: a default value must be rendered with the GraphQL name
+let private defaultValueDotNetKindType =
+    Define.Enum (
+        "DefaultValueDotNetKind",
+        [ Define.EnumValue ("FOO_BAR", DefaultValueDotNetKind.FooBar); Define.EnumValue ("BAZ", DefaultValueDotNetKind.Baz) ]
+    )
+
+/// Asserts the default value that introspection reports for the only argument of a field.
+let private assertArgumentDefaultValue (expected : string) (argument : InputFieldDef) =
+    let root =
+        Define.Object ("Query", [ Define.Field ("onlyField", StringType, "The only field", [ argument ], (fun _ _ -> "Only value")) ])
+    let query = """{ __type(name: "Query") { fields { args { defaultValue } } } }"""
+    let argumentValue = NameValueLookup.ofList [ "defaultValue", upcast expected ]
+    let expected =
+        NameValueLookup.ofList [
+            "__type", upcast NameValueLookup.ofList [ "fields", upcast [ NameValueLookup.ofList [ "args", upcast [ argumentValue ] ] ] ]
+        ]
+    let result = sync <| Executor(Schema (root)).AsyncExecute (query, getMockInputContext)
+    ensureDirect result <| fun data errors ->
+        empty errors
+        data |> equals (upcast expected)
+
+[<Fact>]
+let ``Enum argument default value backed by an F# union is rendered as the GraphQL enum value name`` () =
+    Define.Input ("in", desiredAttendanceModeType, defaultValue = DesiredAttendanceMode.Remote)
+    |> assertArgumentDefaultValue "REMOTE"
+
+[<Fact>]
+let ``Enum argument default value backed by a .NET enum is rendered as the GraphQL enum value name`` () =
+    Define.Input ("in", defaultValueDotNetKindType, defaultValue = DefaultValueDotNetKind.FooBar)
+    |> assertArgumentDefaultValue "FOO_BAR"
+
+[<Fact>]
+let ``Nullable enum argument default value is rendered as the GraphQL enum value name`` () =
+    Define.Input ("in", Nullable desiredAttendanceModeType, defaultValue = Some DesiredAttendanceMode.Remote)
+    |> assertArgumentDefaultValue "REMOTE"
 
 [<Fact>]
 let ``Default value without a GraphQL literal must not be reported, but its input must stay nullable`` () =
