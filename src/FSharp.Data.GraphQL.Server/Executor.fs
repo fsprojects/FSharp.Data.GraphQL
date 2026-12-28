@@ -5,6 +5,7 @@ open System.Collections.Concurrent
 open System.Collections.Immutable
 open System.Runtime.InteropServices
 open System.Text.Json
+open System.Threading
 open FsToolkit.ErrorHandling
 
 open FSharp.Data.GraphQL.Types
@@ -139,8 +140,11 @@ type Executor<'Root>
     // What documents are validated against. It is read once, like the schema is compiled once: fields and arguments that the
     // schema got later could pass validation, but would have nothing to execute them. It is not read before the first request,
     // because the middlewares of an executor that is created later for the same schema can still add arguments to its fields, and
-    // the introspection of a schema is made once
-    let validatedSchema = lazy (struct (schema.Introspected, schema.TypeMap))
+    // the introspection of a schema is made once. Only a pair that was read is kept: if a custom schema throws, the next request
+    // reads it again, while `lazy` would keep the exception for all of them. Concurrent first requests can read it more than
+    // once, but all of them get the pair of the first one that succeeds
+    let validatedSchema =
+        Lazy<_> ((fun () -> struct (schema.Introspected, schema.TypeMap)), LazyThreadSafetyMode.PublicationOnly)
 
     let eval (executionPlan: ExecutionPlan, data: 'Root voption, variables: ImmutableDictionary<string, JsonElement>, getInputContext : InputExecutionContextProvider): Async<GQLExecutionResult> =
         let documentId = executionPlan.DocumentId

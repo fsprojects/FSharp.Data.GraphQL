@@ -471,7 +471,9 @@ and ILiveFieldSubscriptionProvider =
 /// Interface used for receiving information about a whole
 /// schema and type system defined within it.
 /// An executor compiles a schema once, when it is created, and validates documents against what the schema was at its first
-/// request, so a schema that has changed needs a new executor.
+/// request, so a schema that has changed needs a new executor. It must also return new instances of its introspection and of its
+/// type map instead of changing the ones that it has returned: validation results are cached for these instances, and
+/// executors can share a cache.
 and ISchema =
     interface
         inherit seq<NamedDef>
