@@ -58,6 +58,16 @@ type DivergentGraphQLException (clientMessage : string, detail : string) =
     interface IGQLError with
         member _.Message = clientMessage
 
+/// An exception that declares a message for clients and carries the unexpected exception that caused it
+type CausedGraphQLError (clientMessage : string, cause : exn) =
+    inherit Exception (cause.Message, cause)
+
+    interface IGQLError with
+        member _.Message = clientMessage
+
+    interface IGQLExceptionError with
+        member _.Exception = cause
+
 /// An aggregate that declares a message for clients, which says more than the messages of the exceptions in it
 type DeclaredAggregateException (clientMessage : string, [<ParamArray>] innerExceptions : exn array) =
     inherit AggregateException ("sensitive declared aggregate", innerExceptions)
@@ -217,6 +227,12 @@ module TestSchema =
                         Nullable StringType,
                         "Fails with an exception whose message for clients differs from its own.",
                         fun _ (_ : Human) -> raise (DivergentGraphQLError (DivergentClientMessage, SecretDetail)) : string option
+                    )
+                    Define.Field (
+                        "unexpectedNonNullFailure",
+                        StringType,
+                        "Fails with an unexpected exception, which a null cannot stand in for.",
+                        fun _ (_ : Human) -> raise (InvalidOperationException SecretDetail) : string
                     )
                 ]
         )

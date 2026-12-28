@@ -31,11 +31,13 @@ type private Harness<'T>
     /// <param name="source">The events of the subscription.</param>
     /// <param name="payloads">Translates the events into payloads.</param>
     /// <param name="maxWaitingEvents">How many events may wait to be sent before the subscription ends with an error; any number by default.</param>
+    /// <param name="maskUnexpectedErrors">Whether the errors that unexpected exceptions caused are masked, as they are by default.</param>
     /// <param name="room">Completed once the sender has room for the messages, which it has from the start by default.</param>
     (
         source : IObservable<'T>,
         payloads : ISubscriptionPayloads<'T>,
         [<Struct>] ?maxWaitingEvents : int,
+        [<Struct>] ?maskUnexpectedErrors : bool,
         [<Struct>] ?room : Task
     ) =
     let outbound = Channel.CreateUnbounded<ServerMessage> ()
@@ -49,7 +51,17 @@ type private Harness<'T>
         return fun () -> outbound.Writer.TryWrite message |> ignore
     }
     let worker =
-        SubscriptionWorker<'T> (subscriptionId, generation, source, payloads, maxWaitingEvents, prepareMessage, inbox.Writer, NullLogger.Instance)
+        SubscriptionWorker<'T> (
+            subscriptionId,
+            generation,
+            source,
+            payloads,
+            maxWaitingEvents,
+            prepareMessage,
+            inbox.Writer,
+            maskUnexpectedErrors |> ValueOption.defaultValue true,
+            NullLogger.Instance
+        )
 
     let drain (reader : ChannelReader<'Event>) =
         let events = ImmutableArray.CreateBuilder<'Event> ()
@@ -153,6 +165,19 @@ let ``A source failing before any event still sends the initial payload first, t
     | messages -> fail $"Unexpected messages %A{messages}"
 
     Assert.Equal<ConnectionEvent> ([| SubscriptionEnded (subscriptionId, generation) |], harness.InboxEvents ())
+}
+
+[<Fact>]
+let ``A source failing with an unexpected exception reports its message when masking is disabled`` () : Task = task {
+    let source = Observable.Throw<GQLDeferredResponseContent> (InvalidOperationException "sensitive backend failure")
+    let harness = Harness (source, deferredPayloads (), maskUnexpectedErrors = false)
+    do! runToEnd harness
+    let messages = harness.SentMessages ()
+    Assert.Equal<string> ([| MessageTypes.Next; MessageTypes.Error |], messages |> Seq.map kindOf)
+
+    match messages[1] with
+    | ServerError (_, errors) -> (errors |> single).Message |> equals "sensitive backend failure"
+    | message -> fail $"Unexpected message %A{message}"
 }
 
 [<Fact>]
@@ -441,7 +466,7 @@ let ``The end of a subscription is reported before its last message is queued`` 
     let prepareMessage _ message = Task.FromResult (fun () -> queued.Add (struct (kindOf message, inbox.Reader.Count)))
     let source = Observable.Return (SubscriptionResult (resultOf 1))
     let worker =
-        SubscriptionWorker (subscriptionId, generation, source, streamPayloads (), ValueNone, prepareMessage, inbox.Writer, NullLogger.Instance)
+        SubscriptionWorker (subscriptionId, generation, source, streamPayloads (), ValueNone, prepareMessage, inbox.Writer, true, NullLogger.Instance)
 
     do! (worker.RunAsync CancellationToken.None).WaitAsync timeout
 

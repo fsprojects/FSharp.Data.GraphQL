@@ -173,7 +173,8 @@ type internal GraphQLWebSocketConnection<'Root>
     // waits for room any longer
     let sendCancellation = new CancellationTokenSource ()
     let limitSends () = sendCancellation.CancelAfter gracefulCloseTimeout
-    let outbound = SenderQueue (options.SerializerOptions, WebSocketConnectionLimits.OutgoingQueueByteLimit, logger)
+    let outbound =
+        SenderQueue (options.SerializerOptions, WebSocketConnectionLimits.OutgoingQueueByteLimit, options.MaskUnexpectedErrors, logger)
     let reader =
         WebSocketMessageReader (
             socket,
@@ -258,7 +259,17 @@ type internal GraphQLWebSocketConnection<'Root>
         nextGeneration <- nextGeneration + 1
         let cancellation = CancellationTokenSource.CreateLinkedTokenSource connectionToken
         let worker =
-            SubscriptionWorker<'T>(id, generation, source, payloads, maxWaitingEvents, outbound.PrepareAsync, workerEnds.Writer, logger)
+            SubscriptionWorker<'T>(
+                id,
+                generation,
+                source,
+                payloads,
+                maxWaitingEvents,
+                outbound.PrepareAsync,
+                workerEnds.Writer,
+                options.MaskUnexpectedErrors,
+                logger
+            )
         active[id] <- generation
         // Registered in the same synchronous stretch as the start, so a worker that ends synchronously only queues
         // its end: the control loop processes it after this registration
@@ -306,27 +317,30 @@ type internal GraphQLWebSocketConnection<'Root>
                         ?variables = variables,
                         ?operationName = operationName
                     )
+                // The errors are only counted here: the sender queue logs the exceptions of the errors it masks once per
+                // message, so logging the errors here too would repeat every exception with its stack trace
                 match executionResult.Content with
                 | Direct (data, errors) ->
                     // An execution result, whose data is null when a non-null root field failed during execution;
                     // still a result, so it is sent as Next + Complete like any other, not as the terminal Error
                     if not errors.IsEmpty then
-                        logger.LogWarning ("Execution errors:\n{errors}", errors)
+                        logger.LogDebug ("The operation with id '{id}' produced {count} execution error(s)", id, errors.Length)
                     do! send (Next (id, SubscriptionExecutionResult.Create (data, errors)))
                     // The graphql-transport-ws protocol requires Complete after the single Next of a query or mutation
                     do! send (Complete id)
                 | RequestError problemDetails ->
-                    logger.LogWarning ("Request errors:\n{errors}", problemDetails)
+                    logger.LogDebug ("The operation with id '{id}' was rejected with {count} request error(s)", id, problemDetails.Length)
                     // The request was rejected before execution, so it is not a result: the protocol requires it to be
                     // sent as the terminal Error message instead of a Next followed by Complete, or a client would
-                    // read it as a successful result with null data
-                    do! send (ServerError (id, problemDetails |> List.map sanitizeRequestError))
+                    // read it as a successful result with null data. The sender queue masks the errors that unexpected
+                    // exceptions caused, as it does those of every other message
+                    do! send (ServerError (id, problemDetails))
                 | Deferred (data, errors, events) -> startWorker id events (DeferredPayloads (logger, data, errors)) ValueNone
                 | Stream stream ->
                     startWorker id stream (StreamPayloads logger) (ValueSome WebSocketConnectionLimits.SubscriptionEventQueueCapacity)
             with ex ->
                 logger.LogError (ex, "Unexpected error during subscription with id '{id}'", id)
-                do! send (ServerError (id, [ GQLProblemDetails.Create UnexpectedObservableErrorMessage ]))
+                do! send (ServerError (id, problemDetailsOfObservableError options.MaskUnexpectedErrors ex))
             return true
     }
 
