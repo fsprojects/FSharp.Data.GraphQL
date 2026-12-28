@@ -18,7 +18,7 @@ open FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketConnectionTests.Common
 // How a connection ends once the authentication of its client expires. The handler of connection_init tells when that is; the tests of
 // the endpoint take the time from the authentication of the handshake.
 
-let private acceptUntil (expires : DateTimeOffset) =
+let acceptUntil (expires : DateTimeOffset) =
     withConnectionInitHandler (fun _ _ _ -> Task.FromResult (ConnectionInitResult.AcceptedUntil (expires, ValueNone)))
 
 /// Calls the function for every operation that runs, before it does
@@ -50,7 +50,7 @@ type private HeldSource (released : ManualResetEventSlim) =
     interface IObservable<obj> with
         member _.Subscribe subscriber =
             observer <- ValueSome subscriber
-            Disposable.Create (fun () -> released.Wait ())
+            Disposable.Create (fun () -> released.Wait longestStop |> ignore)
 
 /// An executor with an object whose field waits for the task, and with a text that takes as much room as a large pong
 let private createExecutorWaitingFor (slow : Task<string>) =
@@ -82,7 +82,7 @@ let private waitUntilExpirationIsLogged (logger : RecordingLogger) =
     |> waitUntil (fun () -> "The authentication of the client did not expire")
 
 /// Checks that the connection was closed because of the authentication, and not for another reason
-let private assertExpired (session : Session) : Task = task {
+let internal assertExpired (session : Session) : Task = task {
     do! session.Run
     Assert.Equal (ValueSome (enum<WebSocketCloseStatus> CustomWebSocketStatus.Forbidden), session.Socket.ServerCloseStatus)
     Assert.Equal ("Authentication expired", session.Socket.CloseStatusDescription)

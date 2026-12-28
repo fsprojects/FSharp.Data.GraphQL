@@ -226,6 +226,9 @@ type ObservedClock () =
     /// Called whenever a timestamp was taken, before its taker gets it
     member val OnTimestamp : unit -> unit = ignore with get, set
 
+    /// How far the clock was set forward, which neither its timers nor its timestamps notice
+    member val SetForwardBy = TimeSpan.Zero with get, set
+
     /// How many timers were set so far to end after the time
     member _.TimersFor (dueTime : TimeSpan) =
         match timers.TryGetValue dueTime with
@@ -237,10 +240,15 @@ type ObservedClock () =
         timers.AddOrUpdate (dueTime, 1, (fun _ count -> count + 1)) |> ignore
         timer
 
+    override this.GetUtcNow () = base.GetUtcNow () + this.SetForwardBy
+
     override this.GetTimestamp () =
         let timestamp = base.GetTimestamp ()
         this.OnTimestamp ()
         timestamp
+
+/// How long a source waits for its test to let it stop. A test that has failed never does, and the source must not hold its thread forever then
+let longestStop = TimeSpan.FromMinutes 1.0
 
 /// The source of subscriptions that have no events, and stop only once the gate is open
 type SlowlyStoppingSource (stopGate : ManualResetEventSlim) =
@@ -265,7 +273,7 @@ type SlowlyStoppingSource (stopGate : ManualResetEventSlim) =
                 mostAtOnce <- max mostAtOnce running
             )
             Disposable.Create (fun () ->
-                stopGate.Wait ()
+                stopGate.Wait longestStop |> ignore
                 lock counters (fun () -> running <- running - 1)
             )
 

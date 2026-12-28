@@ -12,6 +12,7 @@ open Xunit
 open FSharp.Data.GraphQL.Server.AspNetCore
 open FSharp.Data.GraphQL.Shared.WebSockets
 open FSharp.Data.GraphQL.Tests.AspNetCore
+open FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketConnectionTests.AuthenticationExpirationTests
 open FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketConnectionTests.Common
 
 let private idleTimeout = TimeSpan.FromHours 1.0
@@ -247,6 +248,24 @@ let ``A message that comes at the moment when the connection would be closed kee
 
     // Close the connection
     do! closeFromClient session
+}
+
+[<Fact>]
+let ``An idle client whose authentication has expired is told to authenticate again`` () : Task = task {
+    // Open a connection that may be idle for an hour, with an authentication that is valid for longer
+    let clock = ObservedClock ()
+    let session =
+        startConnectionWithClock clock TestSchema.executor (withIdleTimeout >> acceptUntil (clock.GetUtcNow () + 2.0 * idleTimeout))
+    use _ = session.Scope
+    do! untilWaiting clock session (fun () -> initialize session)
+
+    // The clock is set forward right when the client has been idle for the whole time, so the timer of the authentication is late
+    clock.OnTimestamp <- fun () -> clock.SetForwardBy <- 2.0 * idleTimeout
+    clock.Advance idleTimeout
+
+    // The connection ends because of the authentication
+    do! waitForTask timeout "The connection of the idle client did not end" session.Run
+    do! assertExpired session
 }
 
 [<Fact>]

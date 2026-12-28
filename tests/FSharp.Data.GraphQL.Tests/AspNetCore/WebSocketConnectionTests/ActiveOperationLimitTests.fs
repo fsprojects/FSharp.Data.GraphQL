@@ -221,7 +221,7 @@ let ``An operation that has waited for a completed subscription to stop does not
         { new IObservable<obj> with
             member _.Subscribe observer =
                 observers.Enqueue observer
-                Disposable.Create (fun () -> stopGate.Wait ()) }
+                Disposable.Create (fun () -> stopGate.Wait longestStop |> ignore) }
     let struct (operations, countOperations) = countingOperations ()
     let session =
         startConnectionWithClock clock (TestSchema.createExecutorWithSource source) (withMaxActiveOperations 2 >> countOperations)

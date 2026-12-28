@@ -640,7 +640,9 @@ type internal GraphQLWebSocketConnection<'Root>
             match! waitForClientMessage () with
             | ClientLeft -> running <- false
             | ClientIdle ->
-                outbound.Close (WebSocketCloseStatus.NormalClosure, "Idle timeout")
+                // A client whose authentication has expired meanwhile is told that at the end instead, as it has to authenticate again
+                if not (isExpired ()) then
+                    outbound.Close (WebSocketCloseStatus.NormalClosure, "Idle timeout")
                 running <- false
             | MessageWaiting ->
                 // A worker's end only updates the registry, which nothing but a client message or the shutdown reads,
