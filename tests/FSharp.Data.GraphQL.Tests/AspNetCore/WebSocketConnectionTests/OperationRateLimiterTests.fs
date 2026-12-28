@@ -256,6 +256,44 @@ let ``An operation is refused when a completed subscription does not give its pe
     do! closeFromClient session
 }
 
+/// Where limiters are chained, every refusal may count in those that come before the one that refuses
+[<Fact>]
+let ``An operation asks the limiter only once more, however many completed subscriptions have to stop`` () : Task = task {
+    // Open a connection that may start two operations, and whose subscriptions do not stop until the test lets them
+    let asked = ref 0
+    use limiter =
+        PartitionedRateLimiter.Create<HttpContext, string> (fun _ ->
+            Interlocked.Increment asked |> ignore
+            RateLimitPartition.GetFixedWindowLimiter (
+                "all",
+                fun _ -> FixedWindowRateLimiterOptions (PermitLimit = 2, Window = TimeSpan.FromHours 1.0)
+            )
+        )
+    use stopGate = new ManualResetEventSlim ()
+    let clock = ObservedClock ()
+    let source = SlowlyStoppingSource stopGate
+    let session = startConnectionWithClock clock (TestSchema.createExecutorWithSource source) (withRateLimiter limiter)
+    use _ = session.Scope
+    do! initialize session
+    subscribe session "1" "subscription { events }"
+    subscribe session "2" "subscription { events }"
+    do! (fun () -> source.Started = 2) |> waitUntil (fun () -> "The subscriptions did not start")
+
+    // Replace both with another one, which waits for them to stop, as they might give their permits back
+    completeFromClient session "1"
+    completeFromClient session "2"
+    subscribe session "3" "subscription { events }"
+    do!
+        (fun () -> clock.TimersFor WebSocketConnectionLimits.SubscriptionStopTimeout = 1)
+        |> waitUntil (fun () -> "The third subscription does not wait for the others to stop")
+    stopGate.Set ()
+    do! assertRejected session "3"
+    Assert.Equal (2 + 2, asked.Value)
+
+    // Close the connection
+    do! closeFromClient session
+}
+
 [<Fact>]
 let ``An operation is not executed when the limiter fails`` () : Task = task {
     // Open a connection whose limiter cannot tell the partition of a client

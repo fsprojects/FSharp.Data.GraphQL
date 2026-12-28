@@ -490,14 +490,16 @@ type internal GraphQLWebSocketConnection<'Root>
     /// another is not refused because the first one has not given its permit back yet. Returns the exception of a limiter that fails.
     let takePermit () : Task<Result<IDisposable voption, exn>> = task {
         try
-            let mutable permit = tryTakePermit ()
-            let mutable isInTime = true
-            while isInTime && permit.IsNone && workers.Count > active.Count do
-                let! hasStopped = waitForStoppingWorker ()
-                isInTime <- hasStopped
-                if hasStopped then
-                    permit <- tryTakePermit ()
-            return Ok permit
+            match tryTakePermit () with
+            | ValueNone when workers.Count > active.Count ->
+                // Asked only once more, when all of them have stopped or had their time, and not after each one: where limiters are chained, every
+                // refusal may count in those that come before the one that refuses
+                let mutable isInTime = true
+                while isInTime && workers.Count > active.Count do
+                    let! hasStopped = waitForStoppingWorker ()
+                    isInTime <- hasStopped
+                return Ok (tryTakePermit ())
+            | permit -> return Ok permit
         with ex when not lifetimeToken.IsCancellationRequested ->
             return Error ex
     }
@@ -601,8 +603,11 @@ type internal GraphQLWebSocketConnection<'Root>
                     return not (mayNotBeServed ())
                 | Ok ValueNone when mayNotBeServed () -> return false
                 | Ok ValueNone -> return! rejectSubscribe id (GQLProblemDetails.Create "Too many operations. Try again later")
+                | Error ex when mayNotBeServed () ->
+                    // Logged all the same, or the failure of the limiter would go unnoticed
+                    logger.LogError (ex, "The rate limiter failed for the operation with id '{id}'", id)
+                    return false
                 | Error ex ->
-                    // Logged in any case, or the failure of the limiter would go unnoticed
                     do! reportFailure id ex
                     return not (mayNotBeServed ())
     }
