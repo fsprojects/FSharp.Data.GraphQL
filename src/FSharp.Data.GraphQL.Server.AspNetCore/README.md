@@ -146,6 +146,16 @@ services.AddGraphQL<Root> (
 
 The size of the whole request is limited by the server: by `MaxRequestBodySize` of Kestrel and, for the files and fields of a form, by `FormOptions`. Over WebSocket, `GraphQLTransportWSOptions.MaxReceiveMessageSize` limits it.
 
+#### Checks of the options
+
+The options are built and checked when the host starts, so a server with invalid ones, such as a limit that is not positive, does not start. Add checks of your own as for any other options:
+
+```fsharp
+services
+    .AddOptions<GraphQLOptions<Root>>()
+    .Validate ((fun options -> options.MaxVariablesSize <= 1024 * 1024), "The variables of a request may take 1 MiB at most")
+```
+
 #### Limits of a WebSocket connection
 
 * A client message over `GraphQLTransportWSOptions.MaxReceiveMessageSize`, 4 MiB by default, closes the connection with `1009`.

@@ -133,6 +133,7 @@
     <Compile Include="AspNetCore/InvalidMessageTests.fs" />
     <Compile Include="AspNetCore/SerializationTests.fs" />
     <Compile Include="AspNetCore/RequestHandlerExtensibilityTests.fs" />
+    <Compile Include="AspNetCore/OptionsTests.fs" />
     <Compile Include="AspNetCore/RequestBodyTests/Common.fs" />
     <Compile Include="AspNetCore/RequestBodyTests/ExecutionTests.fs" />
     <Compile Include="AspNetCore/RequestBodyTests/FormFieldTests.fs" />

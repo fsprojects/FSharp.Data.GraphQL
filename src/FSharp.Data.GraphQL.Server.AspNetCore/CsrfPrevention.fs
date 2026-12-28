@@ -4,7 +4,6 @@ open System
 open System.Collections.Immutable
 open System.Net.Mime
 open Microsoft.AspNetCore.Http
-open Microsoft.Extensions.Options
 open Microsoft.Extensions.Primitives
 open Microsoft.Net.Http.Headers
 
@@ -195,12 +194,10 @@ module internal CsrfPrevention =
         || headerName.StartsWith ("Proxy-", StringComparison.OrdinalIgnoreCase)
         || headerName.StartsWith ("Sec-", StringComparison.OrdinalIgnoreCase)
 
-    /// <summary>
-    /// Throws <see cref="OptionsValidationException"/> when a configured request header is not an HTTP header name, which
-    /// no client could send, or does not make a browser preflight the request that carries it, as such a header would let
-    /// a forged request through.
-    /// </summary>
-    let validateRequestHeaders (optionsType : Type) (options : CsrfPreventionOptions voption) =
+    /// What is wrong with the configured request headers: the ones that are not HTTP header names, which no client could send,
+    /// and the ones that do not make a browser preflight the request that carries them, which would let a forged request
+    /// through
+    let validateRequestHeaders (options : CsrfPreventionOptions voption) : string seq = seq {
         match options with
         | ValueNone -> ()
         | ValueSome csrfPrevention ->
@@ -210,17 +207,14 @@ module internal CsrfPrevention =
                 |> Seq.map (fun headerName -> $"'{headerName}'")
                 |> joinSorted
             if invalid.Length > 0 then
-                let message = $"The CSRF prevention request headers must be HTTP header names, but these are not: {invalid}."
-                raise (OptionsValidationException (Options.DefaultName, optionsType, [ message ]))
-            // None of them is empty, as an empty name is not valid
+                $"The CSRF prevention request headers must be HTTP header names, but these are not: {invalid}."
             let unsuitable =
                 csrfPrevention.RequestHeaders
-                |> Seq.filter canBeSentWithoutPreflight
+                |> Seq.filter (fun headerName -> isHeaderName headerName && canBeSentWithoutPreflight headerName)
                 |> joinSorted
             if unsuitable.Length > 0 then
-                let message =
-                    $"The CSRF prevention request headers must make a browser preflight the requests that carry them, but a browser sends these without a preflight: {unsuitable}."
-                raise (OptionsValidationException (Options.DefaultName, optionsType, [ message ]))
+                $"The CSRF prevention request headers must make a browser preflight the requests that carry them, but a browser sends these without a preflight: {unsuitable}."
+    }
 
     /// The part of the error message of a blocked request that does not depend on the options
     let private contentTypeAdvice =

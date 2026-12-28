@@ -209,10 +209,10 @@ let ``Limit that is not positive fails when the options are created`` (limit : i
         use _ = scope
         let options = ctx.RequestServices.GetRequiredService<IOptionsMonitor<GraphQLOptions<Root>>>()
 
-        let error = Assert.Throws<ArgumentOutOfRangeException> (fun () -> options.CurrentValue |> ignore)
+        let error = Assert.Throws<OptionsValidationException> (fun () -> options.CurrentValue |> ignore)
 
-        Assert.Equal (settingName, error.ParamName)
-        Assert.Equal (box limit, error.ActualValue)
+        let failure = Assert.Single error.Failures
+        Assert.Equal ($"GraphQLOptions.{settingName} must be positive, but it is {limit}.", failure)
 
     assertInvalid (nameof Unchecked.defaultof<GraphQLOptions<Root>>.MaxVariablesSize) (fun options -> { options with MaxVariablesSize = limit })
     assertInvalid (nameof Unchecked.defaultof<GraphQLOptions<Root>>.MaxExtensionsSize) (fun options -> { options with MaxExtensionsSize = limit })
