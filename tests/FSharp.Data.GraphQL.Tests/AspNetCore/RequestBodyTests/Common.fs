@@ -82,6 +82,8 @@ let clientStyleParts (map : string) = [|
 /// <summary>What a client gets, as <see cref="executeOutcome"/> returns it</summary>
 type WrittenResponse = (struct {| StatusCode : int; ContentType : string; Body : string |})
 
+let setFormOptions (options : FormOptions) (ctx : HttpContext) = (ctx :?> DefaultHttpContext).FormOptions <- options
+
 /// Creates the default handler of a POST request with the given body, with the HTTP context it runs in and what to dispose once
 /// the request is answered
 let createPostHandler (contentType : string) (body : Stream) (configureRequest : HttpContext -> unit) =
