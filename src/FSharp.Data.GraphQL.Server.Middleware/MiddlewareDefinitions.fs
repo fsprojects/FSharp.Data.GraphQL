@@ -218,9 +218,8 @@ type internal LiveQueryMiddleware (identityNameResolver : IdentityNameResolver) 
         for objdef in ctx.TypeMap.OfType<ObjectDef> () do
             let identityName = identityNameResolver objdef
 
-            match objdef.Type.GetProperty identityName with
-            | null -> ()
-            | _ ->
+            // The identity is looked for as it is read, so a type whose property is id is registered for Id too
+            if (tryFindProperty objdef.Type identityName).IsSome then
                 for fieldName in objdef.Fields.Keys do
                     if not (provider.IsRegistered objdef.Name fieldName) then
                         provider.Register (makeSubscription identityName objdef fieldName)

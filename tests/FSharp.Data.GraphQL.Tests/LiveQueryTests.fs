@@ -27,6 +27,9 @@ type Planet = {
 /// An object of another type than the schema declares for the planet, as an application can publish
 type PlanetDto = { Id : string; Name : string }
 
+/// The property of its identity differs from the default name of it in the case of the letters
+type Asteroid = { id : string; Name : string }
+
 type Body =
     | PlanetBody of Planet
     | StarBody of Star
@@ -80,6 +83,15 @@ let PlanetType =
         ]
     )
 
+let AsteroidType =
+    Define.Object<Asteroid>(
+        "Asteroid",
+        [
+            Define.Field ("id", StringType, fun _ (asteroid : Asteroid) -> asteroid.id)
+            Define.Field ("name", StringType, fun _ (asteroid : Asteroid) -> asteroid.Name)
+        ]
+    )
+
 let BodyType =
     Define.Union (
         "Body",
@@ -101,6 +113,7 @@ let QueryType =
             Define.Field ("planets", ListOf PlanetType, fun _ () -> [ deathStar ])
             Define.Field ("named", NamedType, fun _ () -> deathStar :> INamed)
             Define.Field ("body", BodyType, fun _ () -> PlanetBody deathStar)
+            Define.Field ("asteroid", AsteroidType, fun _ () -> { id = "c"; Name = "Ceres" })
         ]
     )
 
@@ -235,6 +248,15 @@ let ``LiveQueryMiddleware updates a live field with the property that is named a
 
     Assert.Equal (expectedPath, path)
     Assert.Equal (expectedJson, json)
+
+[<Fact>]
+let ``LiveQueryMiddleware registers a type whose identity property differs in the case of the letters`` () =
+    let published = { id = "c"; Name = "Vesta" }
+
+    let struct (_, json) =
+        liveUpdate (createMiddlewareExecutor ()) "Asteroid" "name" published "{ asteroid { name @live } }"
+
+    Assert.Equal ("\"Vesta\"", json)
 
 [<Fact>]
 let ``A subscription registered after the executor replaces the one of LiveQueryMiddleware`` () =
