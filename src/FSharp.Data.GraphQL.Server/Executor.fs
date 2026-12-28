@@ -24,6 +24,8 @@ type SchemaCompileMiddleware =
     SchemaCompileContext -> (SchemaCompileContext -> unit) -> unit
 
 /// A function signature that represents a middleware for the post-schema compilation phase.
+/// It gets the schema as the executor uses it from then on. Its types are compiled and introspected already, so only a middleware
+/// for the schema compile phase can change them.
 type SchemaPostCompileMiddleware =
     ISchema -> (ISchema -> unit) -> unit
 
@@ -132,7 +134,6 @@ type Executor<'Root>
         let getInputContext = Unchecked.defaultof<InputExecutionContextProvider>
         let compileCtx = { Schema = schema; TypeMap = schema.TypeMap; FieldExecuteMap = fieldExecuteMap; GetInputContext = getInputContext }
         runMiddlewares _.CompileSchema compileCtx compileSchema
-        runMiddlewares _.PostCompileSchema (upcast schema) ignore
         match Validation.Types.validateTypeMap schema.TypeMap with
         | Success -> ()
         | ValidationError errors -> raise (GQLMessageException (String.Join("\n", errors)))
@@ -140,6 +141,8 @@ type Executor<'Root>
     // From here on, the schema is the one that this executor has compiled: a document is validated, planned and executed with the
     // same types, and the middlewares of other executors do not change them
     let schema = ExecutorSchema.compile compile schema
+
+    do runMiddlewares _.PostCompileSchema (upcast schema) ignore
 
     let eval (executionPlan: ExecutionPlan, data: 'Root voption, variables: ImmutableDictionary<string, JsonElement>, getInputContext : InputExecutionContextProvider): Async<GQLExecutionResult> =
         let documentId = Include executionPlan.DocumentId

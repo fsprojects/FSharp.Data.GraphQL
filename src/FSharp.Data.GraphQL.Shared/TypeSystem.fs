@@ -472,8 +472,9 @@ and ILiveFieldSubscriptionProvider =
 /// schema and type system defined within it.
 /// An executor takes everything that it needs from a schema once, when it is created, so a schema that has changed needs a new
 /// executor. It finds the types by their names, and those that an abstract type can be of, in the type map. The middlewares of
-/// an executor get a copy of the type map: what they change in it is not seen by the schema and its other executors, and only the
-/// introspection of the types that they change is made anew, while the other types stay as the schema introspects them.
+/// an executor get a copy of the type map: what they change in it is not seen by the schema and its other executors. The executor
+/// carries their changes over to the introspection that the schema returns, and keeps the rest of it: what the schema hides stays
+/// hidden, and what it describes in its own way stays so.
 /// A schema that has changed must also return new instances of its introspection and of its type map instead of changing the
 /// ones that it has returned: validation results are cached for these instances, and executors can share a cache.
 and ISchema =

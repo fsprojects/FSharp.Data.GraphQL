@@ -475,6 +475,77 @@ type Schema<'Root>
         Schema<'Root> (query, mutation, subscription, schemaConfig, ValueSome types, introspection)
 
 /// <summary>
+/// Carries what the middlewares of an executor have changed in the types of a custom schema over to the introspection that the
+/// schema returns. The rest of it stays as it is: the schema can hide types and fields, and describe them in its own way.
+/// </summary>
+module internal CustomIntrospection =
+
+    /// Takes a value of the custom schema, unless the middlewares have changed what the types say
+    let private merge own before after = if before = after then own else after
+
+    let private mergeArrays (nameOf : 'T -> string) (mergeItem : 'T -> 'T -> 'T -> 'T) (own : 'T[]) (before : 'T[]) (after : 'T[]) =
+        let toLookup (items : 'T[]) = items.ToLookup ((fun item -> nameOf item), StringComparer.Ordinal)
+        let ownByName = toLookup own
+        let beforeByName = toLookup before
+        let afterByName = toLookup after
+        [|
+            for item in own do
+                let name = nameOf item
+                match beforeByName[name] |> Seq.vtryHead, afterByName[name] |> Seq.vtryHead with
+                | ValueSome itemBefore, ValueSome itemAfter -> mergeItem item itemBefore itemAfter
+                | ValueSome _, ValueNone -> () // A middleware has removed it
+                | ValueNone, _ -> item
+            for item in after do
+                let name = nameOf item
+                // One that was there before the middlewares is hidden by the schema
+                if not (beforeByName.Contains name || ownByName.Contains name) then
+                    item
+        |]
+
+    let private mergeOptionalArrays nameOf mergeItem own before after =
+        match own, before, after with
+        | ValueSome own, ValueSome before, ValueSome after -> ValueSome (mergeArrays nameOf mergeItem own before after)
+        | _ -> merge own before after
+
+    let private mergeInput (own : IntrospectionInputVal) (before : IntrospectionInputVal) (after : IntrospectionInputVal) = {
+        own with
+            Description = merge own.Description before.Description after.Description
+            Type = merge own.Type before.Type after.Type
+            DefaultValue = merge own.DefaultValue before.DefaultValue after.DefaultValue
+    }
+
+    let private mergeField (own : IntrospectionField) (before : IntrospectionField) (after : IntrospectionField) = {
+        own with
+            Description = merge own.Description before.Description after.Description
+            Args = mergeArrays _.Name mergeInput own.Args before.Args after.Args
+            Type = merge own.Type before.Type after.Type
+            IsDeprecated = merge own.IsDeprecated before.IsDeprecated after.IsDeprecated
+            DeprecationReason = merge own.DeprecationReason before.DeprecationReason after.DeprecationReason
+    }
+
+    let private mergeType (own : IntrospectionType) (before : IntrospectionType) (after : IntrospectionType) =
+        let mergeReferences = mergeOptionalArrays (fun (reference : IntrospectionTypeRef) -> reference.Name.Value) merge
+        {
+            own with
+                Kind = merge own.Kind before.Kind after.Kind
+                Description = merge own.Description before.Description after.Description
+                Fields = mergeOptionalArrays _.Name mergeField own.Fields before.Fields after.Fields
+                Interfaces = mergeReferences own.Interfaces before.Interfaces after.Interfaces
+                PossibleTypes = mergeReferences own.PossibleTypes before.PossibleTypes after.PossibleTypes
+                EnumValues = mergeOptionalArrays _.Name merge own.EnumValues before.EnumValues after.EnumValues
+                InputFields = mergeOptionalArrays _.Name mergeInput own.InputFields before.InputFields after.InputFields
+        }
+
+    /// <summary>
+    /// Updates the introspection of a custom schema.
+    /// </summary>
+    /// <param name="own">The introspection that the schema returns.</param>
+    /// <param name="before">The introspection made of the types of the schema.</param>
+    /// <param name="after">The introspection made of the types that the middlewares have left.</param>
+    let update (own : IntrospectionSchema) (before : IntrospectionSchema) (after : IntrospectionSchema) =
+        { own with Types = mergeArrays _.Name mergeType own.Types before.Types after.Types }
+
+/// <summary>
 /// What an executor sees of its schema: the validation, the planning, the execution and the introspection of an executor all use
 /// the same types, which the middlewares of this executor can change without changing those of the other executors of the schema.
 /// </summary>
@@ -498,7 +569,11 @@ module internal ExecutorSchema =
             CustomSchema schema.Introspected
 
     /// A copy of the schema with the given types. A custom schema is asked for the rest of it only here
-    let private copy (schema : ISchema<'Root>) (types : TypeMap) =
+    let private copy (schema : ISchema<'Root>) (types : TypeMap) (origin : SchemaOrigin) =
+        let introspection =
+            match origin with
+            | LibrarySchema -> ValueNone
+            | CustomSchema own -> ValueSome own
         let config = {
             // They are among the given types already
             Types = []
@@ -511,36 +586,7 @@ module internal ExecutorSchema =
                 | :? Schema<'Root> as schema -> schema.JsonOptions
                 | _ -> SchemaConfig.DefaultJsonOptions ()
         }
-        Schema<'Root> (schema.Query, schema.Mutation, schema.Subscription, config, ValueSome types, ValueNone)
-
-    /// <summary>
-    /// The introspection of a custom schema with the types that the middlewares have changed or added. The other types stay as the
-    /// schema publishes them, as it can describe them in its own way, and those that it hides stay hidden.
-    /// </summary>
-    /// <param name="own">The introspection that the schema returns.</param>
-    /// <param name="before">The introspection made of the types of the schema.</param>
-    /// <param name="after">The introspection made of the types that the middlewares have left.</param>
-    let private updateIntrospection (own : IntrospectionSchema) (before : IntrospectionSchema) (after : IntrospectionSchema) =
-        let toDictionary (introspection : IntrospectionSchema) =
-            introspection.Types.ToDictionary ((fun introspected -> introspected.Name), StringComparer.Ordinal)
-        let ownTypes = toDictionary own
-        let typesBefore = toDictionary before
-        let typesAfter = toDictionary after
-
-        let update (ownType : IntrospectionType) =
-            match typesAfter.TryGetValue ownType.Name, typesBefore.TryGetValue ownType.Name with
-            | (true, typeAfter), (true, typeBefore) when typeAfter = typeBefore -> ownType
-            | (true, typeAfter), _ -> typeAfter
-            | (false, _), _ -> ownType
-        let isAdded (typeAfter : IntrospectionType) =
-            not (typesBefore.ContainsKey typeAfter.Name || ownTypes.ContainsKey typeAfter.Name)
-        {
-            own with
-                Types = [|
-                    yield! own.Types |> Seq.map update
-                    yield! after.Types |> Seq.where isAdded
-                |]
-        }
+        Schema<'Root> (schema.Query, schema.Mutation, schema.Subscription, config, ValueSome types, introspection)
 
     /// <summary>
     /// Compiles the schema for one executor and returns what this executor sees of it.
@@ -556,7 +602,7 @@ module internal ExecutorSchema =
         let types = schema.TypeMap
         let origin = originOf schema
 
-        let compiled = copy schema (types.Copy ())
+        let compiled = copy schema (types.Copy ()) origin
         compile compiled
 
         // The schema is created anew, as a middleware can have asked the compiled one for what it makes of its types only once
@@ -568,5 +614,5 @@ module internal ExecutorSchema =
         | struct (CustomSchema own, false) -> compiled.WithTypes (types, ValueSome own)
         | struct (CustomSchema own, true) ->
             let introspect types = (compiled.WithTypes (types, ValueNone) :> ISchema).Introspected
-            let introspection = updateIntrospection own (introspect types) (introspect compiledTypes)
+            let introspection = CustomIntrospection.update own (introspect types) (introspect compiledTypes)
             compiled.WithTypes (compiledTypes, ValueSome introspection)

@@ -57,7 +57,14 @@ let private tryFindDef (schema: ISchema) (objdef: ObjectDef) (field: Field) : Fi
         | "__schema" when Object.ReferenceEquals(schema.Query, objdef) -> ValueSome (upcast SchemaMetaFieldDef)
         | "__type" when Object.ReferenceEquals(schema.Query, objdef) -> ValueSome (upcast TypeMetaFieldDef)
         | "__typename" -> ValueSome (upcast TypeNameMetaFieldDef)
-        | fieldName -> objdef.Fields |> Map.vtryFind fieldName
+        | fieldName ->
+            // Other types can still refer to the definition that a middleware has overwritten, while the document was validated
+            // against the one in the type map
+            let currentDef =
+                match objdef with
+                | SubscriptionObject _ -> objdef
+                | _ -> schema.TypeMap.TryFind<ObjectDef> (objdef.Name, includeDefaultTypes = true) |> ValueOption.defaultValue objdef
+            currentDef.Fields |> Map.vtryFind fieldName
 
 /// The plan of a field before its selection set is planned. The type is unwrapped here when it is nullable, as that of most
 /// fields is, which spares a copy of the plan made later only to unwrap it
