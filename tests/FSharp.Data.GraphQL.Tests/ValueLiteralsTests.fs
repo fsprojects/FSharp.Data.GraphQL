@@ -1,6 +1,7 @@
 module FSharp.Data.GraphQL.Tests.ValueLiteralsTests
 
 open System
+open System.Text.Json
 open System.Text.Json.Serialization
 open Xunit
 
@@ -145,6 +146,55 @@ let ``Strings must be escaped and parse back to the same text`` () =
     |> equals "\"\\\"quoted\\\" \\\\ / \\b \\f \\n \\r \\t \\u0001 \\u007F \\u2028\\uFFFF é 😀\""
     $"{{ field(argument: %s{literal}) }}"
     |> test (doc1 (queryWithSelection (fieldWithNameAndArgs "field" [ argString "argument" text ])))
+
+/// The text of the UTF-16 code units, which are given by their hexadecimal codes: a string literal of an attribute cannot hold
+/// half of a surrogate pair
+let private textOf (codes : string) =
+    codes.Split ' '
+    |> Array.map (fun code -> char (Convert.ToInt32 (code, 16)))
+    |> String
+
+[<Theory>]
+[<InlineData("D83D")>]
+[<InlineData("DE00")>]
+[<InlineData("61 D83D 62")>]
+[<InlineData("DE00 D83D")>]
+[<InlineData("D83D D83D DE00")>]
+[<InlineData("D83D DE00 DE00")>]
+let ``Text with half of a surrogate pair must have no literal wherever it is`` (codes : string) =
+    let text = textOf codes
+    let textType : ScalarDefinition<string> =
+        Define.Scalar ("Text", (fun _ -> Error "Not used"), (fun value -> Some (value :?> string)))
+
+    print StringType text |> equals ValueNone
+    print IDType text |> equals ValueNone
+    print textType text |> equals ValueNone
+    print (ListOf StringType) [| "text"; text |]
+    |> equals ValueNone
+    print draftType { Title = "Draft"; Note = Include text }
+    |> equals ValueNone
+
+[<Fact>]
+let ``Character that is half of a surrogate pair must have no literal`` () =
+    let characterType : ScalarDefinition<char> =
+        Define.Scalar ("Character", (fun _ -> Error "Not used"), (fun value -> Some (value :?> char)))
+
+    print characterType (char 0xD83D) |> equals ValueNone
+    print characterType 'a' |> equals (ValueSome "\"a\"")
+
+[<Fact>]
+let ``Text with half of a surrogate pair in the JSON of a custom scalar must have no literal`` () =
+    let labelsType : ScalarDefinition<Map<string, string>> =
+        Define.Scalar ("Labels", (fun _ -> Error "Not used"), (fun value -> Some (value :?> Map<string, string>)))
+    let jsonType : ScalarDefinition<JsonElement> =
+        Define.Scalar ("Json", (fun _ -> Error "Not used"), (fun value -> Some (value :?> JsonElement)))
+
+    print labelsType (Map [ "name", textOf "D83D" ])
+    |> equals ValueNone
+    print jsonType (JsonElement.Parse "\"\\uD83D\"")
+    |> equals ValueNone
+    print labelsType (Map [ "name", textOf "D83D DE00" ])
+    |> equals (ValueSome "{name: \"😀\"}")
 
 [<Fact>]
 let ``Floats that are not numbers must have no literal`` () =

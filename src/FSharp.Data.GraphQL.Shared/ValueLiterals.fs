@@ -53,8 +53,33 @@ let private tryAppendSeparated (builder : StringBuilder) (tryAppendItem : 'Item 
         printed <- tryAppendItem enumerator.Current
     printed
 
+/// Whether every half of a surrogate pair in the text has its other half. A half alone is not a character, so no GraphQL string
+/// can hold it, not even as an escape, and the serializer of a response replaces it with another character.
+let private isWellFormed (text : string) =
+    let rec isWellFormedFrom (index : int) =
+        if index >= text.Length then
+            true
+        elif Char.IsSurrogatePair (text, index) then
+            isWellFormedFrom (index + 2)
+        elif Char.IsSurrogate text[index] then
+            false
+        else
+            isWellFormedFrom (index + 1)
+    isWellFormedFrom 0
+
+let private tryAppendText (builder : StringBuilder) (text : string) =
+    if isWellFormed text then
+        appendStringValue builder text
+        true
+    else
+        false
+
+/// The character that the JSON serializer writes in place of half of a surrogate pair. It is given by its code, as Fantomas
+/// writes the escape sequence out unescaped.
+let private replacementCharacter = char 0xFFFD
+
 /// Appends a JSON value as the equal GraphQL value. A JSON number already is a valid GraphQL number,
-/// so only an object with a key that is not a GraphQL name has no literal.
+/// so only an object with a key that is not a GraphQL name and a text that may have lost a character have no literal.
 let rec private tryAppendJson (builder : StringBuilder) (element : JsonElement) =
     match element.ValueKind with
     | JsonValueKind.Null ->
@@ -71,9 +96,13 @@ let rec private tryAppendJson (builder : StringBuilder) (element : JsonElement) 
         true
     | JsonValueKind.String ->
         match element.GetString () with
-        | null -> builder.Append ("null") |> ignore
-        | text -> appendStringValue builder text
-        true
+        | null ->
+            builder.Append ("null") |> ignore
+            true
+        // The text of the value may have been another one, which cannot be told anymore. A wrong default value would be worse
+        // than none
+        | text when text.IndexOf replacementCharacter >= 0 -> false
+        | text -> tryAppendText builder text
     | JsonValueKind.Array ->
         builder.Append ('[') |> ignore
         let printed =
@@ -112,12 +141,8 @@ let private tryAppendSerialized (jsonOptions : JsonSerializerOptions) (builder :
     | :? bool as value ->
         builder.Append (if value then "true" else "false") |> ignore
         true
-    | :? string as value ->
-        appendStringValue builder value
-        true
-    | :? char as value ->
-        appendStringValue builder (string value)
-        true
+    | :? string as value -> tryAppendText builder value
+    | :? char as value -> tryAppendText builder (string value)
     | :? sbyte
     | :? byte
     | :? int16
@@ -358,7 +383,8 @@ and private tryAppendPresentValue
 /// <param name="value">The value to print.</param>
 /// <returns>
 /// The literal, or <see cref="ValueNone"/> when the value has none: an enum value that is not one of the enum values,
-/// a float that is not a number or is infinite, a value that its scalar cannot serialize or serializes to null,
+/// a float that is not a number or is infinite, a text with half of a surrogate pair, a value that its scalar cannot
+/// serialize or serializes to null,
 /// a missing value of an input that is not nullable, a value of a custom input type, like the object list filter,
 /// an input object that has no property for one of its fields, or a value that nests more than 64 lists and input
 /// objects, like one that references itself.

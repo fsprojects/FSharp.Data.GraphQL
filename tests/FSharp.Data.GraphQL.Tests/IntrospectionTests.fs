@@ -300,21 +300,10 @@ let ``Nullable enum argument default value is rendered as the GraphQL enum value
     Define.Input ("in", Nullable desiredAttendanceModeType, defaultValue = Some DesiredAttendanceMode.Remote)
     |> assertArgumentDefaultValue "REMOTE"
 
-[<Fact>]
-let ``Default value without a GraphQL literal must not be reported, and its non-null input must be published as nullable`` () =
+/// Asserts that introspection reports no default value for the only argument of a field, and the given nullable type for it.
+let private assertPublishedAsNullable (kind : string) (typeName : string) (argument : InputFieldDef) =
     let root =
-        Define.Object (
-            "Query",
-            [
-                Define.Field (
-                    "onlyField",
-                    StringType,
-                    "The only field",
-                    [ Define.Input ("in", desiredAttendanceModeType, defaultValue = DesiredAttendanceMode.Hybrid) ],
-                    fun _ _ -> "Only value"
-                )
-            ]
-        )
+        Define.Object ("Query", [ Define.Field ("onlyField", StringType, "The only field", [ argument ], (fun _ _ -> "Only value")) ])
     let schema = Schema (root)
     let result = sync <| Executor(schema).AsyncExecute (inputFieldQuery, getMockInputContext)
     let expected =
@@ -329,7 +318,7 @@ let ``Default value without a GraphQL literal must not be reported, and its non-
                         upcast [
                             NameValueLookup.ofList [
                                 "name", upcast "in"
-                                "type", upcast NameValueLookup.ofList [ "kind", upcast "ENUM"; "name", upcast "DesiredAttendanceMode" ]
+                                "type", upcast NameValueLookup.ofList [ "kind", upcast kind; "name", upcast typeName ]
                                 "defaultValue", null
                             ]
                         ]
@@ -340,6 +329,16 @@ let ``Default value without a GraphQL literal must not be reported, and its non-
     ensureDirect result <| fun data errors ->
         empty errors
         data |> equals (upcast expected)
+
+[<Fact>]
+let ``Default value without a GraphQL literal must not be reported, and its non-null input must be published as nullable`` () =
+    Define.Input ("in", desiredAttendanceModeType, defaultValue = DesiredAttendanceMode.Hybrid)
+    |> assertPublishedAsNullable "ENUM" "DesiredAttendanceMode"
+
+[<Fact>]
+let ``Default text with half of a surrogate pair must not be reported, and its non-null input must be published as nullable`` () =
+    Define.Input ("in", StringType, defaultValue = string (char 0xD800))
+    |> assertPublishedAsNullable "SCALAR" "String"
 
 [<Fact>]
 let ``Introspection schema must be serializable back and forth using json`` () =
