@@ -10,6 +10,40 @@ open Microsoft.AspNetCore.Http
 
 type PingHandler = IServiceProvider -> JsonDocument voption -> Task<JsonDocument voption>
 
+/// <summary>What a <see cref="ConnectionInitHandler"/> decides about a client.</summary>
+[<RequireQualifiedAccess>]
+type ConnectionInitResult =
+    /// <summary>
+    /// The client may run operations. It gets the payload, if there is one, with the <c>connection_ack</c> message.
+    /// </summary>
+    | Accepted of payload : JsonDocument voption
+    /// <summary>
+    /// The connection is closed with <see cref="FSharp.Data.GraphQL.Shared.WebSockets.CustomWebSocketStatus.Forbidden"/> (4403) and the
+    /// reason, such as <c>Forbidden</c>, which the client can read.
+    /// </summary>
+    | Rejected of reason : string
+
+/// <summary>
+/// Decides whether a client may run operations, from the payload of its <c>connection_init</c> message.
+/// </summary>
+/// <remarks>
+/// <para>
+/// Browsers cannot add headers to the handshake of a WebSocket, so their clients send credentials in this payload. The handler checks them, and sets
+/// <see cref="HttpContext.User"/> to the user that they belong to: <see cref="GraphQLOptions{Root}.RootFactory"/> gets the same
+/// <see cref="HttpContext"/> for every operation of the connection.
+/// </para>
+/// <para>
+/// The handler runs once, before any operation. When it fails, the connection is closed with
+/// <see cref="System.Net.WebSockets.WebSocketCloseStatus.InternalServerError"/> (1011), and the exception is logged. The connection does not end
+/// before the handler does, so one that calls another service should pass <see cref="HttpContext.RequestAborted"/> on.
+/// </para>
+/// <para>
+/// The payload comes from a client that nobody has checked yet: there is none when the client sends <c>null</c> or leaves it out, and it may be any
+/// other JSON value instead of an object.
+/// </para>
+/// </remarks>
+type ConnectionInitHandler = HttpContext -> JsonDocument voption -> Task<ConnectionInitResult>
+
 [<RequireQualifiedAccess>]
 module GraphQLOptionsDefaults =
 
@@ -35,6 +69,11 @@ type GraphQLTransportWSOptions = {
     /// The path at which the server accepts WebSocket connections, "/ws" by default. A pattern given to MapGraphQLWebSockets is used instead.
     EndpointUrl : string
     ConnectionInitTimeout : TimeSpan
+    /// <summary>
+    /// Decides whether a client may run operations, from the payload of its <c>connection_init</c> message. Without a handler, which is the default,
+    /// every client that the handshake has let through may run them, and the payload is ignored.
+    /// </summary>
+    ConnectionInitHandler : ConnectionInitHandler voption
     CustomPingHandler : PingHandler voption
     /// <summary>
     /// The maximum size in bytes of a message a client may send, <see cref="GraphQLOptionsDefaults.WebSocketMaxReceiveMessageSize"/> by default.

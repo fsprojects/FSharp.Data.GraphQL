@@ -258,8 +258,8 @@ type ClientMessageProtocolFailure =
 
 /// Represents a server WebSocket protocol message.
 type ServerMessage =
-    /// Acknowledges a successful connection initialization.
-    | ConnectionAck
+    /// Acknowledges a successful connection initialization, with the details of the connection that the application gives, if any.
+    | ConnectionAck of payload : JsonDocument voption
     /// Sends a server ping frame.
     | ServerPing
     /// Sends a server pong frame.
@@ -286,6 +286,9 @@ module CustomWebSocketStatus =
 
     /// The client is not authorized.
     let Unauthorized = 4401
+
+    /// The server rejects the client, or no longer accepts it.
+    let Forbidden = 4403
 
     /// The client did not initialize the connection in time.
     let ConnectionTimeout = 4408

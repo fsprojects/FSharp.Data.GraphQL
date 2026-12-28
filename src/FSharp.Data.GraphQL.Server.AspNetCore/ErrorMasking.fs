@@ -270,7 +270,7 @@ let maskServerMessage (maskUnexpected : bool) (logger : ILogger) (message : Serv
     | ServerError (id, errors) ->
         let masked = maskErrors maskUnexpected logger errors
         if obj.ReferenceEquals (masked, errors) then message else ServerError (id, masked)
-    | ConnectionAck
+    | ConnectionAck _
     | ServerPing
     | ServerPong _
     | Complete _ -> message
