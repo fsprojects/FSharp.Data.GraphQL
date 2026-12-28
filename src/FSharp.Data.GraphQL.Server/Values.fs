@@ -951,7 +951,14 @@ let rec internal coerceVariableValue (ctx : CoerceVariableContext, inputContext 
     //    ctx
 
     let createVariableCoercionError message =
-        Error [ CoercionError.Create (InputSource.Variable ctx.VarDef, message, ctx.InputObjectPath, ctx.ObjectFieldErrorDetails) ]
+        Error [
+            CoercionError.Create (
+                inputSource = InputSource.Variable ctx.VarDef,
+                message = message,
+                path = ctx.InputObjectPath,
+                ?fieldErrorDetails = ctx.ObjectFieldErrorDetails
+            )
+        ]
 
     let createNullError typeDef =
         let message =
@@ -1137,10 +1144,10 @@ and private coerceVariableInputObject (ctx : CoerceVariableInputContext, getInpu
             for property in ctx.Input.EnumerateObject () do
                 if not (ctx.ObjectDef.Fields |> Array.exists (fun field -> property.NameEquals field.Name)) then
                     CoercionError.Create (
-                        InputSource.Variable ctx.VarDef,
-                        $"A field '%s{property.Name}' is not defined in input object '%s{ctx.ObjectDef.Name}'.",
-                        (box property.Name) :: ctx.InputObjectPath,
-                        ValueSome { ObjectDef = ctx.OriginalObjectDef; FieldDef = ValueNone }
+                        inputSource = InputSource.Variable ctx.VarDef,
+                        message = $"A field '%s{property.Name}' is not defined in input object '%s{ctx.ObjectDef.Name}'.",
+                        path = (box property.Name) :: ctx.InputObjectPath,
+                        fieldErrorDetails = { ObjectDef = ctx.OriginalObjectDef; FieldDef = ValueNone }
                     )
         ]
 
@@ -1171,10 +1178,10 @@ and private coerceVariableInputObject (ctx : CoerceVariableInputContext, getInpu
     | valueKind ->
         Error [
             CoercionError.Create (
-                InputSource.Variable ctx.VarDef,
-                $"A variable '$%s{ctx.VarDef.Name}' expected to be '%O{JsonValueKind.Object}' but got '%O{valueKind}'.",
-                ctx.InputObjectPath,
-                ValueSome { ObjectDef = ctx.OriginalObjectDef; FieldDef = ValueNone }
+                inputSource = InputSource.Variable ctx.VarDef,
+                message = $"A variable '$%s{ctx.VarDef.Name}' expected to be '%O{JsonValueKind.Object}' but got '%O{valueKind}'.",
+                path = ctx.InputObjectPath,
+                fieldErrorDetails = { ObjectDef = ctx.OriginalObjectDef; FieldDef = ValueNone }
             )
         ]
 

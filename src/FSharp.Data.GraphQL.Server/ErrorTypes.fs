@@ -3,7 +3,6 @@ namespace FSharp.Data.GraphQL
 
 open System
 open System.Collections.Generic
-open System.Runtime.InteropServices
 open FsToolkit.ErrorHandling
 open FSharp.Data.GraphQL.Errors
 open FSharp.Data.GraphQL.Types
@@ -56,7 +55,7 @@ type internal CoercionError = {
     /// <param name="path">The path to the value, with the innermost segment first.</param>
     /// <param name="fieldErrorDetails">The input object, and its field, that the error is about, if any.</param>
     static member Create
-        (inputSource : InputSource, message : string, path : FieldPath, [<Optional>] fieldErrorDetails : ObjectFieldErrorDetails voption)
+        (inputSource : InputSource, message : string, path : FieldPath, [<Struct>] ?fieldErrorDetails : ObjectFieldErrorDetails)
         : IGQLError
         =
         {
