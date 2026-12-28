@@ -172,7 +172,8 @@ type IdentityNameResolver = ObjectDef -> string
 
 type internal LiveQueryMiddleware (identityNameResolver : IdentityNameResolver) =
 
-    // A field is usually named in camel case after the property that holds its value, such as isMoon after IsMoon
+    // The property with the very name of the field comes first. A field is usually named in camel case after the property that
+    // holds its value, such as isMoon after IsMoon, so without such a property the case of the letters is ignored
     let tryFindProperty (objectType : Type) (fieldName : string) =
         match objectType.GetProperty fieldName with
         | null ->
@@ -195,8 +196,11 @@ type internal LiveQueryMiddleware (identityNameResolver : IdentityNameResolver) 
             | ValueSome property -> property.GetValue source
             | ValueNone ->
                 // Such as a field that computes its value: only a subscription of one's own can tell it from the object
-                failwith
-                    $"The type '%s{(source.GetType ()).FullName}' has no property for the live field '%s{objdef.Name}.%s{fieldName}', register a subscription for the field with its own projection"
+                raise (
+                    MissingMemberException (
+                        $"The type '%s{(source.GetType ()).FullName}' has no property for the live field '%s{objdef.Name}.%s{fieldName}', register a subscription for the field with its own projection"
+                    )
+                )
 
     let makeSubscription (identityName : string) (objdef : ObjectDef) (fieldName : string) : LiveFieldSubscription =
         let identity = readProperty objdef fieldName identityName

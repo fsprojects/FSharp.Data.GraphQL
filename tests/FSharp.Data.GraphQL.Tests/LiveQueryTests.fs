@@ -134,7 +134,7 @@ let private createMiddlewareExecutor () =
     struct (executor, config.LiveFieldSubscriptionProvider)
 
 /// Executes the live query, publishes the object for the field and returns the JSON of the path and of the value of the
-/// update that the client receives
+/// update that the client receives. A string is therefore expected in the quotes that JSON writes it in
 let private liveUpdate
     (struct (executor : Executor<unit>, provider : ILiveFieldSubscriptionProvider))
     (typeName : string)
@@ -172,58 +172,58 @@ let private liveUpdate
 [<InlineData("{ named { ... on Planet { name @live } } }", "name", """["named","name"]""", "\"Moon\"")>]
 [<InlineData("{ body { ... on Planet { name @live } } }", "name", """["body","name"]""", "\"Moon\"")>]
 let ``A live field is updated with the new value of the published object``
-    (query : string, fieldName : string, expectedPath : string, expectedValue : string)
+    (query : string, fieldName : string, expectedPath : string, expectedJson : string)
     =
-    let struct (path, value) = liveUpdate (createExecutor ()) "Planet" fieldName moon query
+    let struct (path, json) = liveUpdate (createExecutor ()) "Planet" fieldName moon query
 
     Assert.Equal (expectedPath, path)
-    Assert.Equal (expectedValue, value)
+    Assert.Equal (expectedJson, json)
 
 [<Fact>]
 let ``A live nullable field is updated with null`` () =
     let published = { deathStar with IsMoon = None }
 
-    let struct (_, value) =
+    let struct (_, json) =
         liveUpdate (createExecutor ()) "Planet" "isMoon" published "{ planet { isMoon @live } }"
 
-    Assert.Equal ("null", value)
+    Assert.Equal ("null", json)
 
 [<Theory>]
 [<InlineData("{ unexplored { isMoon @live } }", "isMoon", """["unexplored","isMoon"]""", "true")>]
 [<InlineData("{ unexplored { star @live { name } } }", "star", """["unexplored","star"]""", """{"name":"Kepler"}""")>]
 let ``A live field that is null at first is updated with its value``
-    (query : string, fieldName : string, expectedPath : string, expectedValue : string)
+    (query : string, fieldName : string, expectedPath : string, expectedJson : string)
     =
-    let struct (path, value) = liveUpdate (createExecutor ()) "Planet" fieldName moon query
+    let struct (path, json) = liveUpdate (createExecutor ()) "Planet" fieldName moon query
 
     Assert.Equal (expectedPath, path)
-    Assert.Equal (expectedValue, value)
+    Assert.Equal (expectedJson, json)
 
 [<Fact>]
 let ``A live nullable field is updated with a value that is not wrapped in an option`` () =
     let struct (executor, provider) = createExecutor ()
     provider.Register (planetSubscription "isMoon" (fun planet -> box planet.IsMoon.Value))
 
-    let struct (_, value) =
+    let struct (_, json) =
         liveUpdate (struct (executor, provider)) "Planet" "isMoon" moon "{ planet { isMoon @live } }"
 
-    Assert.Equal ("true", value)
+    Assert.Equal ("true", json)
 
 [<Fact>]
 let ``LiveQueryMiddleware updates a live field from a published object of another type`` () =
     let published : PlanetDto = { Id = deathStar.Id; Name = "Moon" }
 
-    let struct (_, value) =
+    let struct (_, json) =
         liveUpdate (createMiddlewareExecutor ()) "Planet" "name" published "{ planet { name @live } }"
 
-    Assert.Equal ("\"Moon\"", value)
+    Assert.Equal ("\"Moon\"", json)
 
 [<Theory>]
 [<InlineData("{ planet { name @live } }", "Planet", "name", """["planet","name"]""", "\"Moon\"")>]
 [<InlineData("{ planet { isMoon @live } }", "Planet", "isMoon", """["planet","isMoon"]""", "true")>]
 [<InlineData("{ planet { star { name @live } } }", "Star", "name", """["planet","star","name"]""", "\"Kepler\"")>]
 let ``LiveQueryMiddleware updates a live field with the property that is named after it``
-    (query : string, typeName : string, fieldName : string, expectedPath : string, expectedValue : string)
+    (query : string, typeName : string, fieldName : string, expectedPath : string, expectedJson : string)
     =
     let published : obj =
         if String.Equals (typeName, "Star", StringComparison.Ordinal) then
@@ -231,20 +231,20 @@ let ``LiveQueryMiddleware updates a live field with the property that is named a
         else
             box moon
 
-    let struct (path, value) = liveUpdate (createMiddlewareExecutor ()) typeName fieldName published query
+    let struct (path, json) = liveUpdate (createMiddlewareExecutor ()) typeName fieldName published query
 
     Assert.Equal (expectedPath, path)
-    Assert.Equal (expectedValue, value)
+    Assert.Equal (expectedJson, json)
 
 [<Fact>]
 let ``A subscription registered after the executor replaces the one of LiveQueryMiddleware`` () =
     let struct (executor, provider) = createMiddlewareExecutor ()
     provider.Register (planetSubscription "name" (fun planet -> box $"The {planet.Name}"))
 
-    let struct (_, value) =
+    let struct (_, json) =
         liveUpdate (struct (executor, provider)) "Planet" "name" moon "{ planet { name @live } }"
 
-    Assert.Equal ("\"The Moon\"", value)
+    Assert.Equal ("\"The Moon\"", json)
 
 [<Fact>]
 let ``LiveQueryMiddleware tells that a published field has no property`` () =
@@ -260,6 +260,6 @@ let ``LiveQueryMiddleware tells that a published field has no property`` () =
         use _ = Observer.create deferred
         waitFor (fun () -> provider.HasSubscribers "Planet" "title") 10 "Timeout while waiting for the live subscription"
 
-        let error = Assert.Throws<Exception>(fun () -> provider.Publish "Planet" "title" moon)
+        let error = Assert.Throws<MissingMemberException>(fun () -> provider.Publish "Planet" "title" moon)
 
         Assert.Contains ("has no property for the live field 'Planet.title'", error.Message)
