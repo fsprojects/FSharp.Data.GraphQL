@@ -3,12 +3,14 @@
 
 namespace FSharp.Data.GraphQL
 
+open System
 open FSharp.Data.GraphQL.Types
 open FSharp.Data.GraphQL.Types.Patterns
 open FSharp.Data.GraphQL.Types.Introspection
 open FSharp.Data.GraphQL.Introspection
 open FSharp.Control.Reactive
 open System.Collections.Generic
+open System.Linq
 open System.Reactive.Linq
 open System.Reactive.Subjects
 open System.Text.Json
@@ -128,6 +130,10 @@ type SchemaConfig =
                 match registeredSubscriptions.TryGetValue(key) with
                 | true, (_, channel) -> channel.OnNext(box value)
                 | false, _ -> () } }
+
+    /// The JSON serialization options of a schema that has no others
+    static member internal DefaultJsonOptions () = JsonFSharpOptions.Default().ToJsonSerializerOptions()
+
     /// Default SchemaConfig used by Schema when no config is provided.
     static member Default =
         { Types = []
@@ -141,7 +147,7 @@ type SchemaConfig =
                             member _.Exception = ex }]
           SubscriptionProvider = SchemaConfig.DefaultSubscriptionProvider()
           LiveFieldSubscriptionProvider = SchemaConfig.DefaultLiveFieldSubscriptionProvider()
-          JsonOptions = JsonFSharpOptions.Default().ToJsonSerializerOptions() }
+          JsonOptions = SchemaConfig.DefaultJsonOptions() }
     /// <summary>
     /// Default SchemaConfig with buffered stream support.
     /// This config modifies the stream directive to have two optional arguments: 'interval' and 'preferredBatchSize'.
@@ -172,11 +178,27 @@ type SchemaConfig =
             Directives = [ IncludeDirective; SkipDirective; DeferDirective; streamDirective; LiveDirective ] }
 
 /// GraphQL server schema. Defines the complete type system to be used by GraphQL queries.
-type Schema<'Root> (query: ObjectDef<'Root>, [<Struct>] ?mutation: ObjectDef<'Root>, [<Struct>] ?subscription: SubscriptionObjectDef<'Root>, [<Struct>] ?config: SchemaConfig) =
+type Schema<'Root>
+    /// <summary>
+    /// Creates a schema, or what an executor sees of one, whose types the middlewares of the executor can have changed.
+    /// </summary>
+    /// <param name="query">The type of the query root object.</param>
+    /// <param name="mutation">The type of the mutation root object, if the schema has mutations.</param>
+    /// <param name="subscription">The type of the subscription root object, if the schema has subscriptions.</param>
+    /// <param name="schemaConfig">The configuration of the schema.</param>
+    /// <param name="types">The types of the schema, if they are known; otherwise they are found from the root objects.</param>
+    /// <param name="introspection">The introspection of the schema, if it is known; otherwise it is made of the types.</param>
+    internal
+    (
+        query : ObjectDef<'Root>,
+        mutation : ObjectDef<'Root> voption,
+        subscription : SubscriptionObjectDef<'Root> voption,
+        schemaConfig : SchemaConfig,
+        types : TypeMap voption,
+        introspection : IntrospectionSchema voption
+    ) =
 
-    let schemaConfig = defaultValueArg config SchemaConfig.Default
-
-    let typeMap : TypeMap =
+    let findTypes () : TypeMap =
 
         let initialTypes: NamedDef list =
             [ IntType
@@ -213,6 +235,8 @@ type Schema<'Root> (query: ObjectDef<'Root>, [<Struct>] ?mutation: ObjectDef<'Ro
             yield! directiveArgumentTypes
         }
         |> TypeMap.FromSeq
+
+    let typeMap = types |> ValueOption.defaultWith findTypes
 
     let getImplementations (typeMap : TypeMap) =
         typeMap.ToSeq()
@@ -394,7 +418,23 @@ type Schema<'Root> (query: ObjectDef<'Root>, [<Struct>] ?mutation: ObjectDef<'Ro
 
         errors.ToArray()
 
-    let introspected = lazy (introspectSchema typeMap)
+    let introspected = lazy (introspection |> ValueOption.defaultWith (fun () -> introspectSchema typeMap))
+
+    /// <summary>
+    /// Creates a schema.
+    /// </summary>
+    /// <param name="query">The type of the query root object.</param>
+    /// <param name="mutation">The type of the mutation root object, if the schema has mutations.</param>
+    /// <param name="subscription">The type of the subscription root object, if the schema has subscriptions.</param>
+    /// <param name="config">The configuration of the schema. If not supplied, it is <see cref="SchemaConfig.Default"/>.</param>
+    new
+        (
+            query : ObjectDef<'Root>,
+            [<Struct>] ?mutation : ObjectDef<'Root>,
+            [<Struct>] ?subscription : SubscriptionObjectDef<'Root>,
+            [<Struct>] ?config : SchemaConfig
+        ) =
+        Schema<'Root> (query, mutation, subscription, defaultValueArg config SchemaConfig.Default, ValueNone, ValueNone)
 
     interface ISchema with
         member _.TypeMap = typeMap
@@ -427,3 +467,91 @@ type Schema<'Root> (query: ObjectDef<'Root>, [<Struct>] ?mutation: ObjectDef<'Ro
     /// Validates the schema abstractions for GraphQL compliance
     /// Returns array of validation errors, empty if schema is valid
     member _.Validate() = validateSchemaAbstractions()
+
+    member internal _.JsonOptions = schemaConfig.JsonOptions
+
+    /// The same schema with other types, whose introspection is made of them if it is not given
+    member internal _.WithTypes (types : TypeMap, introspection : IntrospectionSchema voption) =
+        Schema<'Root> (query, mutation, subscription, schemaConfig, ValueSome types, introspection)
+
+/// <summary>
+/// What an executor sees of its schema: the validation, the planning, the execution and the introspection of an executor all use
+/// the same types, which the middlewares of this executor can change without changing those of the other executors of the schema.
+/// </summary>
+module internal ExecutorSchema =
+
+    /// A copy of the schema with the given types. A custom schema is asked for the rest of it only here
+    let private copy (schema : ISchema<'Root>) (types : TypeMap) =
+        let config = {
+            // They are among the given types already
+            Types = []
+            Directives = schema.Directives |> List.ofArray
+            ParseError = schema.ParseError
+            SubscriptionProvider = schema.SubscriptionProvider
+            LiveFieldSubscriptionProvider = schema.LiveFieldSubscriptionProvider
+            JsonOptions =
+                match schema with
+                | :? Schema<'Root> as schema -> schema.JsonOptions
+                | _ -> SchemaConfig.DefaultJsonOptions ()
+        }
+        Schema<'Root> (schema.Query, schema.Mutation, schema.Subscription, config, ValueSome types, ValueNone)
+
+    /// <summary>
+    /// The introspection of a custom schema with the types that the middlewares have changed or added. The other types stay as the
+    /// schema publishes them, as it can describe them in its own way, and those that it hides stay hidden.
+    /// </summary>
+    /// <param name="own">The introspection that the schema returns.</param>
+    /// <param name="before">The introspection made of the types of the schema.</param>
+    /// <param name="after">The introspection made of the types that the middlewares have left.</param>
+    let private updateIntrospection (own : IntrospectionSchema) (before : IntrospectionSchema) (after : IntrospectionSchema) =
+        let toDictionary (introspection : IntrospectionSchema) =
+            introspection.Types.ToDictionary ((fun introspected -> introspected.Name), StringComparer.Ordinal)
+        let ownTypes = toDictionary own
+        let typesBefore = toDictionary before
+        let typesAfter = toDictionary after
+
+        let update (ownType : IntrospectionType) =
+            match typesAfter.TryGetValue ownType.Name, typesBefore.TryGetValue ownType.Name with
+            | (true, typeAfter), (true, typeBefore) when typeAfter = typeBefore -> ownType
+            | (true, typeAfter), _ -> typeAfter
+            | (false, _), _ -> ownType
+        let isAdded (typeAfter : IntrospectionType) =
+            not (typesBefore.ContainsKey typeAfter.Name || ownTypes.ContainsKey typeAfter.Name)
+        {
+            own with
+                Types = [|
+                    yield! own.Types |> Seq.map update
+                    yield! after.Types |> Seq.where isAdded
+                |]
+        }
+
+    /// <summary>
+    /// Compiles the schema for one executor and returns what this executor sees of it.
+    /// </summary>
+    /// <remarks>
+    /// The executors whose middlewares change no type get the instances of the types and of the introspection that the schema
+    /// has. The cache of validation results knows a schema by them, so these executors share their results.
+    /// </remarks>
+    /// <param name="compile">Compiles the schema that it gets, whose types it can change.</param>
+    /// <param name="schema">The schema of the executor.</param>
+    let compile (compile : ISchema<'Root> -> unit) (schema : ISchema<'Root>) : ISchema<'Root> =
+        // Only a schema of the library itself is known to never return anything else, a type derived from it can do that. The
+        // introspection of a custom one is read together with the types, for both to be of one state of the schema
+        let isCustom = not (Type.(=) (schema.GetType (), typeof<Schema<'Root>>))
+        let types = schema.TypeMap
+        let ownIntrospection = if isCustom then ValueSome schema.Introspected else ValueNone
+
+        let compiled = copy schema (types.Copy ())
+        compile compiled
+
+        // The schema is created anew, as a middleware can have asked the compiled one for what it makes of its types only once
+        let compiledTypes = (compiled :> ISchema).TypeMap
+        let isChanged = not (compiledTypes.HasSameTypes types)
+        match ownIntrospection with
+        | ValueNone when isChanged -> compiled.WithTypes (compiledTypes, ValueNone)
+        | ValueNone -> schema
+        | ValueSome own when isChanged ->
+            let introspect types = (compiled.WithTypes (types, ValueNone) :> ISchema).Introspected
+            let introspection = updateIntrospection own (introspect types) (introspect compiledTypes)
+            compiled.WithTypes (compiledTypes, ValueSome introspection)
+        | ValueSome own -> compiled.WithTypes (types, ValueSome own)
