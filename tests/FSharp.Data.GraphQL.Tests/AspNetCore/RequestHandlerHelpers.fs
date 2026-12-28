@@ -242,3 +242,14 @@ let wantMember (name : string) (responseBody : string) (element : JsonElement) =
     | false, _ ->
         fail $"Expected a '%s{name}' member in %A{element.ValueKind} %s{element.GetRawText ()} of the response:\n%s{responseBody}"
         Unchecked.defaultof<_>
+
+/// The errors of a GraphQL response, which the failure message shows when it has none
+let errorsOf (response : JsonElement) : JsonElement seq =
+    match response.TryGetProperty "errors" with
+    | true, errors -> errors.EnumerateArray ()
+    | false, _ ->
+        fail $"Expected the response to carry errors, but it has none:\n%s{response.GetRawText ()}"
+        Seq.empty
+
+/// The message of an error of a GraphQL response
+let messageOf (error : JsonElement) = error.GetProperty("message").GetString ()
