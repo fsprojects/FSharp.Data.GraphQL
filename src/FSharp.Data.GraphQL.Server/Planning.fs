@@ -139,14 +139,8 @@ let private conditionOfVariable (directiveName : string) (variableName : string)
         match variables.TryGetValue variableName with
         | true, (:? bool as value) -> Ok value
         | _ ->
-            let error = {
-                CoercionError.InputSource = Unknown
-                Message = $"Argument 'if' of directive '@%s{directiveName}' must not be null, but variable '$%s{variableName}' is null."
-                ErrorKind = InputCoercion
-                Path = []
-                FieldErrorDetails = ValueNone
-            }
-            Error [ error :> IGQLError ]
+            let message = $"Argument 'if' of directive '@%s{directiveName}' must not be null, but variable '$%s{variableName}' is null."
+            Error [ CoercionError.Create (Unknown, message, []) ]
 
 /// The arguments of the directive on the field, none when the field does not have it
 let private directiveArguments (directiveName : string) (field : Field) =

@@ -3,6 +3,7 @@ namespace FSharp.Data.GraphQL
 
 open System
 open System.Collections.Generic
+open System.Runtime.InteropServices
 open FsToolkit.ErrorHandling
 open FSharp.Data.GraphQL.Errors
 open FSharp.Data.GraphQL.Types
@@ -43,10 +44,27 @@ type internal IInputSourceError =
 type internal CoercionError = {
     mutable InputSource : InputSource
     Message : string
-    ErrorKind : ErrorKind
     mutable Path : FieldPath
     mutable FieldErrorDetails : ObjectFieldErrorDetails voption
 } with
+
+    /// <summary>
+    /// Creates the error of a value that cannot be coerced.
+    /// </summary>
+    /// <param name="inputSource">The argument or the variable that has the value, if it is known already.</param>
+    /// <param name="message">The message for the client.</param>
+    /// <param name="path">The path to the value, with the innermost segment first.</param>
+    /// <param name="fieldErrorDetails">The input object, and its field, that the error is about, if any.</param>
+    static member Create
+        (inputSource : InputSource, message : string, path : FieldPath, [<Optional>] fieldErrorDetails : ObjectFieldErrorDetails voption)
+        : IGQLError
+        =
+        {
+            InputSource = inputSource
+            Message = message
+            Path = path
+            FieldErrorDetails = fieldErrorDetails
+        }
 
     interface IGQLError with
 
@@ -57,7 +75,7 @@ type internal CoercionError = {
         member this.Extensions =
 
             [
-                yield KeyValuePair (CustomErrorFields.Kind, this.ErrorKind |> box)
+                yield KeyValuePair (CustomErrorFields.Kind, InputCoercion |> box)
                 match this.Path with
                 | [] -> ()
                 | path -> yield KeyValuePair (CustomErrorFields.Path, normalizeErrorPath path)
