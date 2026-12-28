@@ -63,6 +63,11 @@ module GraphQLOptionsDefaults =
     let [<Literal>] WebSocketConnectionInitTimeoutInMs = 3000.0
     /// <summary>The default of <see cref="GraphQLTransportWSOptions.MaxReceiveMessageSize"/>: 4 MiB.</summary>
     let [<Literal>] WebSocketMaxReceiveMessageSize = 4 * 1024 * 1024
+    /// <summary>
+    /// The default of <see cref="GraphQLTransportWSOptions.MaxActiveOperations"/>: 100, as many as Kestrel allows requests at once on an HTTP/2
+    /// connection.
+    /// </summary>
+    let [<Literal>] WebSocketMaxActiveOperations = 100
     /// <summary>The default of <see cref="GraphQLOptions{Root}.MaxVariablesSize"/>: 1 MiB.</summary>
     let [<Literal>] MaxVariablesSize = 1024 * 1024
     /// <summary>The default of <see cref="GraphQLOptions{Root}.MaxExtensionsSize"/>: 64 KiB.</summary>
@@ -115,6 +120,36 @@ type GraphQLTransportWSOptions = {
     /// </para>
     /// </summary>
     MaxReceiveMessageSize : int
+    /// <summary>
+    /// How many operations of a connection may run at once, <see cref="GraphQLOptionsDefaults.WebSocketMaxActiveOperations"/> by default.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// An operation that a client starts while as many run gets an <c>error</c> message instead of being executed, and the connection goes on. It may
+    /// be started again once another one has ended or the client has completed it.
+    /// </para>
+    /// <para>
+    /// Subscriptions run until they end, and so do operations with <c>@defer</c>, <c>@stream</c> or <c>@live</c>. Any other query or mutation runs
+    /// while no further message of its connection is handled, so there is never more than one of them. Must be positive, which the middleware checks
+    /// when the application starts.
+    /// </para>
+    /// </remarks>
+    MaxActiveOperations : int
+    /// <summary>
+    /// How long a connection may stay open while none of its operations runs and its client sends no message; no limit by default.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The connection is then closed with <see cref="System.Net.WebSockets.WebSocketCloseStatus.NormalClosure"/> (1000), on which a client connects
+    /// again when it needs to. A <c>ping</c> message counts as a message, so a client that sends them keeps its connection, but the ping and pong
+    /// frames of the WebSocket protocol do not.
+    /// </para>
+    /// <para>
+    /// This is about clients that need no connection. <see cref="Microsoft.AspNetCore.Builder.WebSocketOptions.KeepAliveTimeout"/> is about those
+    /// that are gone. Must be positive, which the middleware checks when the application starts.
+    /// </para>
+    /// </remarks>
+    IdleTimeout : TimeSpan voption
 }
 
 /// <summary>

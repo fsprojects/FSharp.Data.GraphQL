@@ -98,12 +98,18 @@ module internal WebSocketConnectionLimits =
     let StalledClientTimeout = TimeSpan.FromMinutes 2.0
 
     /// <summary>
-    /// How long a connection waits before it looks at the clock again, until its authentication expires.
+    /// How long a connection waits before it looks at the clock again, until its authentication expires or it has been idle for too long.
     /// </summary>
     /// <remarks>
     /// A timer cannot wait for the 50 days that a cookie may be valid for, and does not notice when the clock is set or the computer was asleep.
     /// </remarks>
-    let ExpirationCheckInterval = TimeSpan.FromMinutes 1.0
+    let ClockCheckInterval = TimeSpan.FromMinutes 1.0
+
+    /// <summary>
+    /// How long a timer has to wait for what is left of a time: no longer than <see cref="ClockCheckInterval"/>, and rounded up to the milliseconds
+    /// that a timer counts in, as it would end at once for less than one.
+    /// </summary>
+    let nextClockCheck (remaining : TimeSpan) = TimeSpan.FromMilliseconds (ceil (min remaining ClockCheckInterval).TotalMilliseconds)
 
 /// What the control loop of a connection found in one of its queues.
 [<Struct>]
@@ -112,6 +118,16 @@ type private NextConnectionEvent =
     | ToHandle of event : ConnectionEvent
     /// The queue holds no event.
     | NoEventWaiting
+
+/// How the wait of the control loop of a connection for the next client message has ended.
+[<Struct>]
+type private WaitForClientMessage =
+    /// A message waits to be handled.
+    | MessageWaiting
+    /// The client can send no more messages.
+    | ClientLeft
+    /// The client has sent nothing for as long as it may, and none of its operations has run in that time.
+    | ClientIdle
 
 /// <summary>
 /// One <c>graphql-transport-ws</c> connection: the connection handshake, then three loops that each own one piece of state and talk through channels.
@@ -140,7 +156,7 @@ type internal GraphQLWebSocketConnection<'Root>
     /// <param name="options">The GraphQL options of the application.</param>
     /// <param name="serviceProvider">The services of the application, for the custom ping handler.</param>
     /// <param name="logger">The logger of the middleware.</param>
-    /// <param name="timeProvider">The clock that tells when the authentication of the client expires.</param>
+    /// <param name="timeProvider">The clock that tells when the authentication of the client expires, and for how long the client is idle.</param>
     /// <param name="gracefulCloseTimeout">
     /// How long the client may take to read what still waits for it once the connection ends, and then to answer the close.
     /// </param>
@@ -223,6 +239,8 @@ type internal GraphQLWebSocketConnection<'Root>
     let workers = Dictionary<int, SubscriptionHandle>()
     let active = Dictionary<SubscriptionId, int>()
     let mutable nextGeneration = 0
+    // When the last worker has ended, as a timestamp of the time provider. Written by the workers, read by the control loop
+    let mutable lastWorkerEndAt = 0L
 
     /// Waits until the client has made the room that the control loop waits for. The control loop takes no message from the inbox
     /// meanwhile, so the reader may have to wait too, and then nothing shows whether the client has left: one that takes nothing
@@ -297,6 +315,12 @@ type internal GraphQLWebSocketConnection<'Root>
                 options.MaskUnexpectedErrors,
                 logger
             )
+        let run : Task = task {
+            try
+                do! worker.RunAsync cancellation.Token
+            finally
+                Volatile.Write (&lastWorkerEndAt, timeProvider.GetTimestamp ())
+        }
         active[id] <- generation
         // Registered in the same synchronous stretch as the start, so a worker that ends synchronously only queues
         // its end: the control loop processes it after this registration
@@ -304,7 +328,7 @@ type internal GraphQLWebSocketConnection<'Root>
             Id = id
             Generation = generation
             Cancellation = cancellation
-            Worker = worker.RunAsync cancellation.Token
+            Worker = run
         }
 
     /// Closes the connection of a client that starts an operation with the id of one that still runs
@@ -324,14 +348,48 @@ type internal GraphQLWebSocketConnection<'Root>
             return true
     }
 
+    /// Removes the worker that has reported its end, and frees the id of its subscription unless a newer one has it already.
+    let removeWorker (id : SubscriptionId) (generation : int) : Task = task {
+        match workers.TryGetValue generation with
+        | true, handle ->
+            workers.Remove generation |> ignore
+            // The worker queues its last message right after it reports its end, and has nothing else left to wait for. The
+            // id is freed only after that, so no message of a subscription that takes it can go first
+            try
+                do! handle.Worker
+            with ex ->
+                logger.LogError (ex, "The worker of the subscription with Id = '{id}' did not stop cleanly", id)
+            handle.Cancellation.Dispose ()
+        | false, _ -> ()
+        match active.TryGetValue id with
+        | true, current when current = generation -> active.Remove id |> ignore
+        | _ -> () // The id was already re-used by a newer subscription
+    }
+
+    /// Waits while as many workers run as operations may. Some of them belong to subscriptions that the client has completed, for which it is
+    /// not refused another operation; but it must not start operations faster than these workers stop, or any number of them could run.
+    let waitForStoppingWorkers () : Task = task {
+        while workers.Count >= options.WebsocketOptions.MaxActiveOperations do
+            let! _ = workerEnds.Reader.WaitToReadAsync lifetimeToken
+            match workerEnds.Reader.TryRead () with
+            | true, SubscriptionEnded (id, generation) -> do! removeWorker id generation
+            | _ -> ()
+    }
+
     let subscribe (id : SubscriptionId) (query : GQLRequestContent) : Task<bool> = task {
         logger.LogTrace ($"{nameof Subscribe}. Id = '{{messageId}}'", id)
+        let maxActiveOperations = options.WebsocketOptions.MaxActiveOperations
         if active.ContainsKey id then
             closeOnUsedId id
             return false
+        elif active.Count >= maxActiveOperations then
+            return!
+                GQLProblemDetails.Create $"The connection already runs %d{maxActiveOperations} operations, which is the most it may run at once"
+                |> rejectSubscribe id
         else
             // No operation is started for a client that does not read what waits for it
             do! waitForClient (outbound.WaitForRoomAsync lifetimeToken)
+            do! waitForStoppingWorkers ()
             // An operation that has waited behind another one, or for room, must not run once the client may not be served any more
             if isExpired () then
                 return false
@@ -431,21 +489,44 @@ type internal GraphQLWebSocketConnection<'Root>
             closeWith code explanation
             return false
         | SubscriptionEnded (id, generation) ->
-            match workers.TryGetValue generation with
-            | true, handle ->
-                workers.Remove generation |> ignore
-                // The worker queues its last message right after it reports its end, and has nothing else left to wait for. The
-                // id is freed only after that, so no message of a subscription that takes it can go first
-                try
-                    do! handle.Worker
-                with ex ->
-                    logger.LogError (ex, "The worker of the subscription with Id = '{id}' did not stop cleanly", id)
-                handle.Cancellation.Dispose ()
-            | false, _ -> ()
-            match active.TryGetValue id with
-            | true, current when current = generation -> active.Remove id |> ignore
-            | _ -> () // The id was already re-used by a newer subscription
+            do! removeWorker id generation
             return true
+    }
+
+    /// Waits for the next client message, but no longer than the client may be idle. Throws once the lifetime of the connection has ended.
+    let waitForClientMessage () : Task<WaitForClientMessage> = task {
+        let available = inbox.Reader.WaitToReadAsync lifetimeToken
+        match options.WebsocketOptions.IdleTimeout with
+        | ValueSome idleTimeout when not available.IsCompleted ->
+            let available = available.AsTask ()
+            let waitStarted = timeProvider.GetTimestamp ()
+            let mutable isIdle = false
+            while not isIdle && not available.IsCompleted do
+                // Asked for before the time of the last end, which a worker writes before it is completed
+                let isRunning = workers.Values |> Seq.exists (fun handle -> not handle.Worker.IsCompleted)
+                let idle =
+                    if isRunning then
+                        TimeSpan.Zero
+                    else
+                        timeProvider.GetElapsedTime (max waitStarted (Volatile.Read &lastWorkerEndAt))
+                if idle >= idleTimeout then
+                    isIdle <- true
+                else
+                    try
+                        let wait = WebSocketConnectionLimits.nextClockCheck (idleTimeout - idle)
+                        let! _ = available.WaitAsync (wait, timeProvider, CancellationToken.None)
+                        ()
+                    with :? TimeoutException ->
+                        ()
+            if isIdle then
+                logger.LogInformation ("Closing the connection of a client that has been idle for {timeout}", idleTimeout)
+                return ClientIdle
+            else
+                let! isMessage = available
+                return if isMessage then MessageWaiting else ClientLeft
+        | _ ->
+            let! isMessage = available
+            return if isMessage then MessageWaiting else ClientLeft
     }
 
     /// Processes connection events until the client leaves or a protocol failure closes the connection. Throws once the
@@ -457,10 +538,12 @@ type internal GraphQLWebSocketConnection<'Root>
             | false, _ -> NoEventWaiting
         let mutable running = true
         while running do
-            let! available = inbox.Reader.WaitToReadAsync lifetimeToken
-            if not available then
+            match! waitForClientMessage () with
+            | ClientLeft -> running <- false
+            | ClientIdle ->
+                outbound.Close (WebSocketCloseStatus.NormalClosure, "Idle timeout")
                 running <- false
-            else
+            | MessageWaiting ->
                 // A worker's end only updates the registry, which nothing but a client message or the shutdown reads,
                 // so the ends are not waited for: every end reported so far is handled before the next client message,
                 // whose id it may free, and the shutdown awaits every worker anyway
@@ -537,9 +620,7 @@ type internal GraphQLWebSocketConnection<'Root>
         try
             let mutable remaining = expires - timeProvider.GetUtcNow ()
             while remaining > TimeSpan.Zero do
-                let wait = min remaining WebSocketConnectionLimits.ExpirationCheckInterval
-                // Rounded up to the milliseconds that the wait counts in, as a shorter one would end at once
-                do! Task.Delay (TimeSpan.FromMilliseconds (ceil wait.TotalMilliseconds), timeProvider, lifetimeToken)
+                do! Task.Delay (WebSocketConnectionLimits.nextClockCheck remaining, timeProvider, lifetimeToken)
                 remaining <- expires - timeProvider.GetUtcNow ()
             logger.LogInformation "Closing the connection, since the authentication of its client has expired"
             lifetime.Cancel ()

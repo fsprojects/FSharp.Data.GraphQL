@@ -12,6 +12,7 @@ open System.Threading.Channels
 open System.Threading.Tasks
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.DependencyInjection
+open Microsoft.Extensions.Hosting
 open Microsoft.Extensions.Logging
 open Microsoft.Extensions.Logging.Abstractions
 open Microsoft.Extensions.Options
@@ -215,6 +216,25 @@ let buildServices (executor : Executor<Root>) =
     services.AddGraphQL<Root> (executor, (fun _ -> { RequestId = "test" })) |> ignore
     services.BuildServiceProvider ()
 
+/// Creates the middleware as an application does when it starts
+let createMiddleware (configure : GraphQLTransportWSOptions -> GraphQLTransportWSOptions) : unit =
+    use provider = buildServices TestSchema.executor
+    let options = provider.GetRequiredService<IOptions<GraphQLOptions<Root>>>().Value
+    let lifetime =
+        { new IHostApplicationLifetime with
+            member _.ApplicationStarted = CancellationToken.None
+            member _.ApplicationStopping = CancellationToken.None
+            member _.ApplicationStopped = CancellationToken.None
+            member _.StopApplication () = () }
+    GraphQLWebSocketMiddleware<Root> (
+        RequestDelegate (fun _ -> Task.CompletedTask),
+        lifetime,
+        provider,
+        NullLogger<GraphQLWebSocketMiddleware<Root>>.Instance,
+        Options.Create { options with WebsocketOptions = configure options.WebsocketOptions }
+    )
+    |> ignore
+
 let private startConnectionWithTimeouts
     (logger : ILogger)
     (timeProvider : TimeProvider)
@@ -281,8 +301,8 @@ let startConnectionLogging (logger : ILogger) (configure : GraphQLOptions<Root> 
         TestSchema.executor
         configure
 
-/// Starts a connection that tells the time by the clock, which the test sets, and executes operations with the executor
-let startConnectionWithClockAnd (clock : TimeProvider) (executor : Executor<Root>) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
+/// Starts a connection that tells the time by the clock, which the test sets
+let startConnectionWithClock (clock : TimeProvider) (executor : Executor<Root>) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
     startConnectionWithTimeouts
         NullLogger.Instance
         clock
@@ -291,10 +311,6 @@ let startConnectionWithClockAnd (clock : TimeProvider) (executor : Executor<Root
         WebSocketConnectionLimits.StalledClientTimeout
         executor
         configure
-
-/// Starts a connection that tells the time by the clock, which the test sets
-let startConnectionWithClock (clock : TimeProvider) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
-    startConnectionWithClockAnd clock TestSchema.executor configure
 
 let startConnectionWith (executor : Executor<Root>) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
     startEndingConnectionWith CancellationToken.None WebSocketConnectionLimits.GracefulCloseTimeout executor configure
@@ -390,6 +406,25 @@ let advanceUntilEnd (clock : FakeTimeProvider) (message : string) (task : Task) 
 let withConnectionInitHandler (handler : ConnectionInitHandler) (options : GraphQLOptions<Root>) = {
     options with
         WebsocketOptions = { options.WebsocketOptions with ConnectionInitHandler = ValueSome handler }
+}
+
+/// Counts the operations that a connection executes
+let countingOperations () =
+    let operations = ref 0
+    let configure (options : GraphQLOptions<Root>) = {
+        options with
+            RootFactory =
+                fun context ->
+                    Interlocked.Increment operations |> ignore
+                    options.RootFactory context
+    }
+    struct (operations, configure)
+
+/// Sends a ping and waits for its pong, which shows that the server has handled every message before it
+let pingPong (session : Session) : Task = task {
+    session.Socket.EnqueueText """{"type":"ping"}"""
+    let! pong = receive session
+    pong.Type |> equals MessageTypes.Pong
 }
 
 /// A ping handler that answers no ping until the returned gate is opened, keeping the control loop busy

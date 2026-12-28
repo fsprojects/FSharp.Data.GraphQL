@@ -75,15 +75,13 @@ let private assertExpired (session : Session) : Task = task {
 let ``A connection is closed with 4403 when the authentication of its client expires, and not before`` () : Task = task {
     // Open a connection for an hour
     let clock = FakeTimeProvider ()
-    let session = startConnectionWithClock clock (acceptUntil (clock.GetUtcNow().AddHours 1.0))
+    let session = startConnectionWithClock clock TestSchema.executor (acceptUntil (clock.GetUtcNow().AddHours 1.0))
     use _ = session.Scope
     do! initialize session
 
     // A minute before the time it still works
     clock.Advance (TimeSpan.FromMinutes 59.0)
-    session.Socket.EnqueueText """{"type":"ping"}"""
-    let! pong = receive session
-    Assert.Equal (MessageTypes.Pong, pong.Type)
+    do! pingPong session
     Assert.Equal (ValueNone, session.Socket.ServerCloseStatus)
 
     // Then it ends, although the client is still there
@@ -95,15 +93,13 @@ let ``A connection is closed with 4403 when the authentication of its client exp
 let ``A running subscription does not keep the connection of a client whose authentication has expired`` () : Task = task {
     // Open a connection for an hour
     let clock = FakeTimeProvider ()
-    let session = startConnectionWithClock clock (acceptUntil (clock.GetUtcNow().AddHours 1.0))
+    let session = startConnectionWithClock clock TestSchema.executor (acceptUntil (clock.GetUtcNow().AddHours 1.0))
     use _ = session.Scope
     do! initialize session
 
     // Start a subscription that does not end by itself. The pong shows that the server has handled it
     subscribe session "1" """subscription { watchMoon(id: "1") { id isMoon } }"""
-    session.Socket.EnqueueText """{"type":"ping"}"""
-    let! pong = receive session
-    Assert.Equal (MessageTypes.Pong, pong.Type)
+    do! pingPong session
 
     // It ends with the authentication
     do! session.Run |> advanceUntilEnd clock "The connection did not end with the authentication of its client"
@@ -119,13 +115,9 @@ let ``The message handled when the authentication expires is still answered, and
     let signallingHandler : PingHandler = fun services payload ->
         handling.SetResult ()
         handler services payload
-    let operations = ref 0
-    let session =
-        startConnectionWithClock
-            clock
-            (acceptUntil (clock.GetUtcNow().AddHours 1.0)
-             >> withPingHandler signallingHandler
-             >> onOperation (fun () -> Interlocked.Increment operations |> ignore))
+    let struct (operations, countOperations) = countingOperations ()
+    let configure = acceptUntil (clock.GetUtcNow().AddHours 1.0) >> withPingHandler signallingHandler >> countOperations
+    let session = startConnectionWithClock clock TestSchema.executor configure
     use _ = session.Scope
     do! initialize session
 
@@ -155,12 +147,8 @@ let ``The message handled when the authentication expires is still answered, and
 let ``No operation runs once the authentication has expired, even when the timer for it is late`` () : Task = task {
     // Open a connection for an hour
     let clock = LateClock ()
-    let operations = ref 0
-    let session =
-        startConnectionWithClock
-            clock
-            (acceptUntil (clock.Now.AddHours 1.0)
-             >> onOperation (fun () -> Interlocked.Increment operations |> ignore))
+    let struct (operations, countOperations) = countingOperations ()
+    let session = startConnectionWithClock clock TestSchema.executor (acceptUntil (clock.Now.AddHours 1.0) >> countOperations)
     use _ = session.Scope
     do! initialize session
 
@@ -183,6 +171,7 @@ let ``An operation with a deferred part that is running when the authentication 
     let session =
         startConnectionWithClock
             clock
+            TestSchema.executor
             (acceptUntil (clock.GetUtcNow().AddHours 1.0)
              >> onOperation (fun () -> clock.Advance (TimeSpan.FromHours 1.0)))
     use _ = session.Scope
@@ -207,7 +196,7 @@ let ``A subscription that is slow to stop does not delay the close that tells th
     // Open a connection for an hour
     use released = new ManualResetEventSlim ()
     let clock = FakeTimeProvider ()
-    let session = startConnectionWithClockAnd clock (slowToStopExecutor released) (acceptUntil (clock.GetUtcNow().AddHours 1.0))
+    let session = startConnectionWithClock clock (slowToStopExecutor released) (acceptUntil (clock.GetUtcNow().AddHours 1.0))
     use _ = session.Scope
     do! initialize session
 
@@ -236,7 +225,7 @@ let ``A subscription that is slow to stop does not delay the close that tells th
 let ``A client whose credentials have expired already is not acknowledged`` () : Task = task {
     // Open a connection whose handler does not look at the time itself
     let clock = FakeTimeProvider ()
-    let session = startConnectionWithClock clock (acceptUntil (clock.GetUtcNow ()))
+    let session = startConnectionWithClock clock TestSchema.executor (acceptUntil (clock.GetUtcNow ()))
     use _ = session.Scope
 
     // Initialize it, which ends it
@@ -251,15 +240,13 @@ let ``A client whose credentials have expired already is not acknowledged`` () :
 let ``Authentication that is valid for years does not disturb the connection`` () : Task = task {
     // Open a connection for as long as a date can tell
     let clock = FakeTimeProvider ()
-    let session = startConnectionWithClock clock (acceptUntil DateTimeOffset.MaxValue)
+    let session = startConnectionWithClock clock TestSchema.executor (acceptUntil DateTimeOffset.MaxValue)
     use _ = session.Scope
     do! initialize session
 
     // It still works after a year
     clock.Advance (TimeSpan.FromDays 365.0)
-    session.Socket.EnqueueText """{"type":"ping"}"""
-    let! pong = receive session
-    Assert.Equal (MessageTypes.Pong, pong.Type)
+    do! pingPong session
 
     // It does not wait for the time when the client leaves
     do! closeFromClient session

@@ -74,40 +74,15 @@ let ``The connection ends when its control loop stops while the reader waits for
     session.Socket.ServerCloseStatus |> equals (ValueSome (enum<WebSocketCloseStatus> CustomWebSocketStatus.TooManyInitializationRequests))
 }
 
-/// A schema whose slow field resolves only once the test opens its gate
-module private GatedTestSchema =
-
-    open FSharp.Data.GraphQL
-    open FSharp.Data.GraphQL.Types
-
-    let slowGate = ref (TaskCompletionSource<string> TaskCreationOptions.RunContinuationsAsynchronously)
-
-    let private slowValue () = async {
-        let! value = Async.AwaitTask slowGate.Value.Task
-        return Some value
-    }
-
-    let Query =
-        Define.Object<Root> (
-            name = "Query",
-            fields = [
-                Define.Field ("fast", StringType, (fun _ (_ : Root) -> "fast"))
-                Define.AsyncField ("slow", Nullable StringType, (fun _ (_ : Root) -> slowValue ()))
-            ]
-        )
-
-    let executor = Executor (Schema (Query) :> ISchema<Root>, [])
-
 [<Fact>]
 let ``The ids of subscriptions that ended while the inbox was full are free again`` () : Task = task {
     // The workers report their ends through a queue of their own, which the control loop reads before every client message:
     // reported through the full inbox, the ends would wait behind the messages of the client reusing the ids
     let count = 20
     let capacity = WebSocketConnectionLimits.IncomingMessageQueueCapacity
-    let slow = TaskCompletionSource<string> TaskCreationOptions.RunContinuationsAsynchronously
-    GatedTestSchema.slowGate.Value <- slow
+    let struct (slow, executor) = TestSchema.createGatedExecutor ()
     let struct (gate, handler) = gatedPingHandler ()
-    let session = startConnectionWith GatedTestSchema.executor (withPingHandler handler)
+    let session = startConnectionWith executor (withPingHandler handler)
     use _ = session.Scope
     do! initialize session
 

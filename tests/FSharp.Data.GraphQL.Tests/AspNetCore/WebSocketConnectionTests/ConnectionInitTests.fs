@@ -91,14 +91,7 @@ let ``A rejected client gets 4403 with the reason, and the operation it has sent
         do! gate.Task
         return ConnectionInitResult.Rejected "The token has expired"
     }
-    let operations = ref 0
-    let countOperations (options : GraphQLOptions<Root>) = {
-        options with
-            RootFactory =
-                fun context ->
-                    Interlocked.Increment operations |> ignore
-                    options.RootFactory context
-    }
+    let struct (operations, countOperations) = countingOperations ()
     let session = startConnection (withConnectionInitHandler handler >> countOperations)
     use _ = session.Scope
 
