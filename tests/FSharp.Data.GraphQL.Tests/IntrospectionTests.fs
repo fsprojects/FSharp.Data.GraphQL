@@ -346,6 +346,43 @@ let ``__type must return null for unknown type name`` () =
         empty errors
         data |> equals (upcast expected)
 
+[<Theory>]
+[<InlineData("Color", "enumValues")>]
+[<InlineData("Query", "fields")>]
+let ``Deprecated enum values and fields are returned only with includeDeprecated`` (typeName : string, members : string) =
+    // Spec: `fields(includeDeprecated: Boolean! = false)` and `enumValues(includeDeprecated: Boolean! = false)`
+    // https://spec.graphql.org/September2025/#sec-The-__Type-Type
+    let colorType =
+        Define.Enum<int> (
+            "Color",
+            [ Define.EnumValue ("current", 1); Define.EnumValue ("old", 2, deprecationReason = "Use current") ]
+        )
+    let root =
+        Define.Object (
+            "Query",
+            [ Define.Field ("current", colorType); Define.Field ("old", colorType, deprecationReason = "Use current") ]
+        )
+    let schema = Schema (root)
+    let query = $"""{{
+      byDefault: __type(name: "{typeName}") {{ {members} {{ name }} }}
+      withDeprecated: __type(name: "{typeName}") {{ {members}(includeDeprecated: true) {{ name }} }}
+      withoutDeprecated: __type(name: "{typeName}") {{ {members}(includeDeprecated: false) {{ name }} }}
+    }}"""
+
+    let result = sync <| Executor(schema).AsyncExecute (query, getMockInputContext)
+
+    let membersNamed (names : string list) =
+        box <| NameValueLookup.ofList [ members, upcast [ for name in names -> box <| NameValueLookup.ofList [ "name", upcast name ] ] ]
+    let expected =
+        NameValueLookup.ofList [
+            "byDefault", membersNamed [ "current" ]
+            "withDeprecated", membersNamed [ "current"; "old" ]
+            "withoutDeprecated", membersNamed [ "current" ]
+        ]
+    ensureDirect result <| fun data errors ->
+        empty errors
+        data |> equals (upcast expected)
+
 type User = { FirstName: string; LastName: string }
 type UserInput = { Name: string }
 
