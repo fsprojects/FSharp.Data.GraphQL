@@ -4,6 +4,7 @@ open System
 open System.Text.Json
 open Xunit
 open FSharp.Data.GraphQL
+open FSharp.Data.GraphQL.Server
 open FSharp.Data.GraphQL.Server.Middleware
 open FSharp.Data.GraphQL.Types
 
@@ -39,6 +40,15 @@ type Shelf (id : string) =
 
     member _.Item
         with get (name : string) = $"{id}{name}"
+
+/// An implementation of the interface that no field of the schema declares, so a middleware adds its type
+type Comet = {
+    Id : string
+    Name : string
+} with
+
+    interface INamed with
+        member comet.Name = comet.Name
 
 type Body =
     | PlanetBody of Planet
@@ -112,6 +122,17 @@ let ShelfType =
         ]
     )
 
+let CometType =
+    Define.Object<Comet>(
+        name = "Comet",
+        isTypeOf = (fun value -> value :? Comet),
+        interfaces = [ NamedType ],
+        fields = [
+            Define.Field ("id", StringType, fun _ (comet : Comet) -> comet.Id)
+            Define.Field ("name", StringType, fun _ (comet : Comet) -> comet.Name)
+        ]
+    )
+
 let BodyType =
     Define.Union (
         "Body",
@@ -135,6 +156,7 @@ let QueryType =
             Define.Field ("body", BodyType, fun _ () -> PlanetBody deathStar)
             Define.Field ("asteroid", AsteroidType, fun _ () -> { id = "c"; Name = "Ceres" })
             Define.Field ("shelf", ShelfType, fun _ () -> Shelf "a")
+            Define.Field ("visitor", NamedType, fun _ () -> { Comet.Id = "h"; Name = "Halley" } :> INamed)
         ]
     )
 
@@ -326,3 +348,30 @@ let ``LiveQueryMiddleware does not take an indexer for the property of a field``
         let error = Assert.Throws<MissingMemberException>(fun () -> provider.Publish "Shelf" fieldName (Shelf "a"))
 
         Assert.Contains ($"has no property for the live field 'Shelf.{fieldName}'", error.Message)
+
+[<Fact>]
+let ``LiveQueryMiddleware registers the fields of a type that a later middleware adds`` () =
+    let config = SchemaConfig.Default
+
+    let addCometType =
+        Define.ExecutorMiddleware (
+            compile =
+                fun context next ->
+                    context.TypeMap.AddType CometType
+                    next context
+        )
+
+    let executor =
+        Executor (Schema (QueryType, config = config), [ Define.LiveQueryMiddleware (); addCometType ])
+
+    let published : Comet = { Id = "h"; Name = "Encke" }
+
+    let struct (_, json) =
+        liveUpdate
+            (struct (executor, config.LiveFieldSubscriptionProvider))
+            "Comet"
+            "name"
+            published
+            "{ visitor { ... on Comet { name @live } } }"
+
+    Assert.Equal ("\"Encke\"", json)

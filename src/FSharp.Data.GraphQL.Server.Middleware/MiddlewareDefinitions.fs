@@ -219,6 +219,9 @@ type internal LiveQueryMiddleware (identityNameResolver : IdentityNameResolver) 
         }
 
     let middleware (ctx : SchemaCompileContext) (next : SchemaCompileContext -> unit) =
+        // The middlewares that follow can add types, so the types are looked at once all of them have run
+        next ctx
+
         let provider = ctx.Schema.LiveFieldSubscriptionProvider
 
         for objdef in ctx.TypeMap.OfType<ObjectDef> () do
@@ -229,8 +232,6 @@ type internal LiveQueryMiddleware (identityNameResolver : IdentityNameResolver) 
                 for fieldName in objdef.Fields.Keys do
                     if not (provider.IsRegistered objdef.Name fieldName) then
                         provider.Register (makeSubscription identityName objdef fieldName)
-
-        next ctx
 
     interface IExecutorMiddleware with
         member _.CompileSchema = ValueSome middleware
