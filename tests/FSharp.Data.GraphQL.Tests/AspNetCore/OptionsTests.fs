@@ -25,9 +25,7 @@ let ``Configure of an application applies to the options`` () =
         |> _.Configure<GraphQLOptions<Root>>(fun (options : GraphQLOptions<Root>) -> options.SerializerOptions.MaxDepth <- 7)
         |> _.BuildServiceProvider()
 
-    let options = provider |> monitorOf |> _.CurrentValue
-
-    Assert.Equal (7, options.SerializerOptions.MaxDepth)
+    Assert.Equal (7, (monitorOf provider).CurrentValue.SerializerOptions.MaxDepth)
 
 [<Fact>]
 let ``Validate of an application applies to the options`` () =
@@ -38,7 +36,7 @@ let ``Validate of an application applies to the options`` () =
     |> ignore
     use provider = services.BuildServiceProvider ()
 
-    let error = Assert.Throws<OptionsValidationException> (fun () -> provider |> monitorOf |> _.CurrentValue |> ignore)
+    let error = Assert.Throws<OptionsValidationException> (fun () -> (monitorOf provider).CurrentValue |> ignore)
 
     Assert.Equal ("The buffer is too small", Assert.Single error.Failures)
 
@@ -55,7 +53,7 @@ let ``Everything that is wrong with the options is reported at once`` () =
         |> addGraphQL configureOptions
         |> _.BuildServiceProvider()
 
-    let error = Assert.Throws<OptionsValidationException> (fun () -> provider |> monitorOf |> _.CurrentValue |> ignore)
+    let error = Assert.Throws<OptionsValidationException> (fun () -> (monitorOf provider).CurrentValue |> ignore)
 
     Assert.Collection (
         error.Failures,
@@ -76,7 +74,7 @@ let ``A configured request header without a name is reported with the other ones
         |> addGraphQL configureOptions
         |> _.BuildServiceProvider()
 
-    let error = Assert.Throws<OptionsValidationException> (fun () -> provider |> monitorOf |> _.CurrentValue |> ignore)
+    let error = Assert.Throws<OptionsValidationException> (fun () -> (monitorOf provider).CurrentValue |> ignore)
 
     Assert.Collection (
         error.Failures,
@@ -120,7 +118,7 @@ let ``Configure of an application applies to the indented options`` () =
         |> _.Configure<GraphQLOptions<Root>>(fun (options : GraphQLOptions<Root>) -> options.SerializerOptions.MaxDepth <- 7)
         |> _.BuildServiceProvider()
 
-    let indented = provider |> monitorOf |> _.Get(GraphQLOptions.IndentedOptionsName).SerializerOptions
+    let indented = (monitorOf provider).Get(GraphQLOptions.IndentedOptionsName).SerializerOptions
 
     Assert.Equal (7, indented.MaxDepth)
 
@@ -134,6 +132,6 @@ let ``The indented options have no checks of their own`` () =
         |> _.AddSingleton<IValidateOptions<GraphQLOptions<Root>>>(rejectIndented)
         |> _.BuildServiceProvider()
 
-    let indented = provider |> monitorOf |> _.Get(GraphQLOptions.IndentedOptionsName).SerializerOptions
+    let indented = (monitorOf provider).Get(GraphQLOptions.IndentedOptionsName).SerializerOptions
 
     Assert.True (indented.WriteIndented, "The indented options do not indent")
