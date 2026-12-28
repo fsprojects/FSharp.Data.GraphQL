@@ -3,7 +3,6 @@ module FSharp.Data.GraphQL.IntegrationTests.CsrfPreventionTests
 open System
 open System.Net
 open System.Net.Http
-open System.Net.Http.Headers
 open System.Net.Mime
 open System.Text
 open System.Threading
@@ -200,9 +199,7 @@ let private createUploadContent () =
     let content = new MultipartFormDataContent ()
     content.Add (new StringContent ($"""{{"query":"{UploadMutation}","variables":{{"file":"hello"}}}}"""), MultipartRequestParts.Operations)
     content.Add (new StringContent ("""{"0":["variables.file"]}"""), MultipartRequestParts.Map)
-    let file = new ByteArrayContent (Encoding.UTF8.GetBytes FileContent)
-    file.Headers.ContentType <- System.Net.Http.Headers.MediaTypeHeaderValue MediaTypeNames.Text.Plain
-    content.Add (file, "hello", "hello.txt")
+    content.Add (new StringContent (FileContent, Encoding.UTF8, MediaTypeNames.Text.Plain), "hello", "hello.txt")
     content
 
 [<Fact>]

@@ -85,6 +85,7 @@ type CsrfPreventionOptions = {
         RequestHeaders =
             ImmutableHashSet.Create (
                 StringComparer.OrdinalIgnoreCase,
+                // Values:
                 CsrfPreventionHeaders.GraphQLPreflight,
                 CsrfPreventionHeaders.ApolloRequirePreflight,
                 CsrfPreventionHeaders.ApolloOperationName

@@ -83,7 +83,7 @@ let private describe (body : JsonElement) =
     if text.Length <= 300 then
         text
     else
-        text.Substring (0, 300) + "…"
+        String.Concat (text.AsSpan (0, 300), "…".AsSpan ())
 
 /// Asserts that the handler refused to execute the request as a potential cross-site request forgery and returns the error message
 let assertBlocked (response : struct {| StatusCode : int; Body : JsonElement |}) =

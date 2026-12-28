@@ -539,31 +539,26 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
     /// to get through for a blocked request.
     /// </returns>
     member _.CheckCsrfPrevention () : Result<unit, IResult> =
-        match options.CurrentValue.CsrfPrevention with
+        let request = ctx.Request
+        let csrfPrevention = options.CurrentValue.CsrfPrevention
+        match request with
         // An override of HandleAsync that dispatched a preflight would answer it with the introspection of the schema
-        | _ when CsrfPrevention.isCorsPreflight ctx.Request -> Error (TypedResults.NoContent () :> IResult)
-        | ValueNone -> Ok ()
-        | ValueSome csrfPrevention ->
-            let request = ctx.Request
-            if
-                CsrfPrevention.isPreflightFreeContentType request.Headers.ContentType
-                && not (CsrfPrevention.hasAnyHeader request.Headers csrfPrevention.RequestHeaders)
-            then
-                // At the debug level: a page of another site decides how many such requests the browsers visiting it send
-                logger.LogDebug (
-                    "Blocked a {method} request with Content-Type '{contentType}' and no CSRF prevention header as a potential cross-site request forgery",
-                    request.Method,
-                    request.ContentType
+        | CsrfPrevention.CorsPreflight -> Error (TypedResults.NoContent () :> IResult)
+        | CsrfPrevention.PotentialForgery csrfPrevention headerNames ->
+            // At the debug level: a page of another site decides how many such requests the browsers visiting it send
+            logger.LogDebug (
+                "Blocked a {method} request with Content-Type '{contentType}' and no CSRF prevention header as a potential cross-site request forgery",
+                request.Method,
+                request.ContentType
+            )
+            let error =
+                GQLProblemDetails.Create (
+                    CsrfPrevention.blockedRequestMessage headerNames,
+                    extensions = CsrfPrevention.blockedRequestExtensions
                 )
-                let error =
-                    GQLProblemDetails.Create (
-                        CsrfPrevention.blockedRequestMessage csrfPrevention.RequestHeaders,
-                        extensions = CsrfPrevention.blockedRequestExtensions
-                    )
-                // No document has been read, so there is no document id to report
-                Error (TypedResults.BadRequest (GQLResponse.RequestError (0, [ error ])) :> IResult)
-            else
-                Ok ()
+            // No document has been read, so there is no document id to report
+            Error (TypedResults.BadRequest (GQLResponse.RequestError (0, [ error ])) :> IResult)
+        | _ -> Ok ()
 
     /// Handle the request and return the result: the GraphQL response, or a problem details result
     /// (usually 400 or 413) when the request body cannot be read as a GraphQL request. Other status codes supplied

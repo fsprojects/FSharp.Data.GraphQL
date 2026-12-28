@@ -72,15 +72,16 @@ let ``The error of a blocked request explains how to get through`` () : Task = t
 
     let message = assertBlocked response
     // Both lists are in ordinal order, whatever order the sets they come from enumerate in
-    Assert.Equal (
-        "This operation has been blocked as a potential Cross-Site Request Forgery (CSRF). "
-        + $"Please either specify one '{HeaderNames.ContentType}' header with a valid media type that is not one of "
-        + $"{MediaTypeNames.Application.FormUrlEncoded}, {MediaTypeNames.Multipart.FormData}, {MediaTypeNames.Text.Plain}, "
-        + "or provide a non-empty value for one of the following headers: "
-        + $"{CsrfPreventionHeaders.ApolloRequirePreflight}, {CsrfPreventionHeaders.GraphQLPreflight}, "
-        + $"{CsrfPreventionHeaders.ApolloOperationName}.",
-        message
-    )
+    let expected =
+        String.Concat (
+            "This operation has been blocked as a potential Cross-Site Request Forgery (CSRF). ",
+            $"Please either specify one '{HeaderNames.ContentType}' header with a valid media type that is not one of ",
+            $"{MediaTypeNames.Application.FormUrlEncoded}, {MediaTypeNames.Multipart.FormData}, {MediaTypeNames.Text.Plain}, ",
+            "or provide a non-empty value for one of the following headers: ",
+            $"{CsrfPreventionHeaders.ApolloRequirePreflight}, {CsrfPreventionHeaders.GraphQLPreflight}, ",
+            $"{CsrfPreventionHeaders.ApolloOperationName}."
+        )
+    Assert.Equal (expected, message)
 }
 
 /// A header of an application, which only its own clients send

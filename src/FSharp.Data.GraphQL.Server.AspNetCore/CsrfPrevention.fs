@@ -27,6 +27,7 @@ module internal CsrfPrevention =
     let private preflightFreeMediaTypes =
         ImmutableHashSet.Create (
             StringSegmentComparer.OrdinalIgnoreCase,
+            // Values:
             StringSegment MediaTypeNames.Application.FormUrlEncoded,
             StringSegment MediaTypeNames.Multipart.FormData,
             StringSegment MediaTypeNames.Text.Plain
@@ -41,7 +42,7 @@ module internal CsrfPrevention =
     let blockedRequestExtensions = ImmutableDictionary.CreateRange (StringComparer.Ordinal, [ kvpObj "code" BlockedRequestCode ])
 
     /// Whether the request carries the header with a non-empty value
-    let private hasHeader (headers : IHeaderDictionary) (headerName : string) =
+    let private hasHeader (headerName : string) (headers : IHeaderDictionary) =
         let mutable hasValue = false
         // A header sent several times has a value for each time, all of which can be empty. A loop, since a Seq function boxes
         // the values and their enumerator for every request
@@ -50,14 +51,29 @@ module internal CsrfPrevention =
         hasValue
 
     /// <summary>
-    /// Whether the request is the CORS preflight a browser sends before a request it does not send without one: an
-    /// <c>OPTIONS</c> request with the <c>Origin</c> and <c>Access-Control-Request-Method</c> headers, the latter of which
-    /// a form cannot set. It carries neither an operation nor the headers that let a request through, so it is never blocked.
+    /// Matches the CORS preflight a browser sends before a request it does not send without one: an <c>OPTIONS</c> request
+    /// with the <c>Origin</c> and <c>Access-Control-Request-Method</c> headers, the latter of which a form cannot set. It
+    /// carries neither an operation nor the headers that let a request through, so it is never blocked.
     /// </summary>
-    let isCorsPreflight (request : HttpRequest) =
+    let (|CorsPreflight|_|) (request : HttpRequest) =
         HttpMethods.IsOptions request.Method
-        && hasHeader request.Headers HeaderNames.Origin
-        && hasHeader request.Headers HeaderNames.AccessControlRequestMethod
+        && request.Headers |> hasHeader HeaderNames.Origin
+        && request.Headers |> hasHeader HeaderNames.AccessControlRequestMethod
+
+    /// Matches the values of the Content-Type header when there is one value and it is a valid media type, and gives that
+    /// media type without its parameters
+    [<return: Struct>]
+    let private (|SingleMediaType|_|) (contentTypes : StringValues) =
+        // Joined into one value, as the property of the request gives them, the values would lose the empty ones among them
+        if contentTypes.Count <> 1 then
+            ValueNone
+        else
+            let contentType = contentTypes[0]
+            match MediaTypeHeaderValue.TryParse (StringSegment contentType) with
+            // The parser skips the white space around the slash, with which the value is not a media type
+            | true, mediaType when contentType.AsSpan().TrimStart().StartsWith (mediaType.MediaType.AsSpan (), StringComparison.Ordinal) ->
+                ValueSome mediaType.MediaType
+            | _ -> ValueNone
 
     /// <summary>
     /// Whether a browser may have sent a request with these values of the <c>Content-Type</c> header to another site without
@@ -69,24 +85,35 @@ module internal CsrfPrevention =
     /// joined by a comma. The protection does not rely on every browser, and every proxy that rewrites the header, getting
     /// such a value right: no GraphQL client sends one.
     /// </remarks>
-    let isPreflightFreeContentType (contentTypes : StringValues) =
-        match contentTypes.Count with
-        | 1 ->
-            let contentType = contentTypes[0]
-            match MediaTypeHeaderValue.TryParse (StringSegment contentType) with
-            // The parser skips the white space around the slash, with which the value is not a media type
-            | true, mediaType when contentType.AsSpan().TrimStart().StartsWith (mediaType.MediaType.AsSpan (), StringComparison.Ordinal) ->
-                preflightFreeMediaTypes.Contains mediaType.MediaType
-            | _ -> true
-        // Joined into one value, as the property of the request gives them, the values would lose the empty ones among them
+    let private isPreflightFreeContentType (contentTypes : StringValues) =
+        match contentTypes with
+        | SingleMediaType mediaType -> preflightFreeMediaTypes.Contains mediaType
         | _ -> true
 
     /// Whether the request carries any of the headers with a non-empty value
-    let hasAnyHeader (headers : IHeaderDictionary) (headerNames : ImmutableHashSet<string>) =
+    let private hasAnyHeader (headerNames : ImmutableHashSet<string>) (headers : IHeaderDictionary) =
         let mutable hasAny = false
         for headerName in headerNames do
-            hasAny <- hasAny || hasHeader headers headerName
+            hasAny <- hasAny || headers |> hasHeader headerName
         hasAny
+
+    /// <summary>
+    /// Matches a request to block: one that a browser may have sent to another site without a CORS preflight and that
+    /// carries none of the <see cref="CsrfPreventionOptions.RequestHeaders"/>, and gives the names of these headers. Matches
+    /// nothing when the options are <see cref="ValueNone"/>.
+    /// </summary>
+    /// <remarks>
+    /// A CORS preflight matches too, as it has no <c>Content-Type</c>, so <see cref="|CorsPreflight|_|"/> goes first.
+    /// </remarks>
+    [<return: Struct>]
+    let (|PotentialForgery|_|) (options : CsrfPreventionOptions voption) (request : HttpRequest) =
+        match options with
+        | ValueSome { RequestHeaders = headerNames } when
+            isPreflightFreeContentType request.Headers.ContentType
+            && not (request.Headers |> hasAnyHeader headerNames)
+            ->
+            ValueSome headerNames
+        | _ -> ValueNone
 
     /// The names joined for a message in ordinal order: a hash set enumerates in no particular order, one that differs
     /// between processes for a case-insensitive comparer, and the message must not change with it
