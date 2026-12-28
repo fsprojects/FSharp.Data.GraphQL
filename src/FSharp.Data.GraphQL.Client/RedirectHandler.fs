@@ -66,10 +66,26 @@ module private RedirectRules =
         && String.Equals (first.IdnHost, second.IdnHost, StringComparison.OrdinalIgnoreCase)
         && first.Port = second.Port
 
+    /// The headers of a body that tell how to read it, so that a server the body is sent to again needs them
+    let private bodyDescriptionHeaders = [|
+        "Content-Disposition"
+        "Content-Encoding"
+        "Content-Language"
+        "Content-Length"
+        "Content-Location"
+        "Content-MD5"
+        "Content-Range"
+        "Content-Type"
+    |]
+
+    let private describesBody (headerName : string) =
+        bodyDescriptionHeaders
+        |> Array.exists (fun name -> String.Equals (name, headerName, StringComparison.OrdinalIgnoreCase))
+
     /// <summary>
-    /// Removes the headers of the request, which are meant for the origin it was sent to. The CSRF prevention headers it
-    /// carries stay, with a value of their own: the server of the other origin may require them as well, while a value of the
-    /// caller may be a secret.
+    /// Removes the headers of the request, which are meant for the origin it was sent to, and the ones of its body that do not
+    /// describe it. The CSRF prevention headers the request carries stay, with a value of their own: the server of the other
+    /// origin may require them as well, while a value of the caller may be a secret.
     /// </summary>
     let removeCallerHeaders (request : HttpRequestMessage) =
         let preflightHeaders =
@@ -82,6 +98,17 @@ module private RedirectRules =
         request.Headers.Clear ()
         for name in preflightHeaders do
             request.Headers.Add (name, "1")
+        match request.Content with
+        | null -> ()
+        | content ->
+            // An array, because the headers cannot be removed while they are enumerated
+            let callerHeaders =
+                content.Headers
+                |> Seq.map _.Key
+                |> Seq.filter (describesBody >> not)
+                |> Seq.toArray
+            for name in callerHeaders do
+                content.Headers.Remove name |> ignore
 
 /// <summary>
 /// Follows the redirects of a GraphQL server for the <see cref="HttpClient"/> that a <see cref="GraphQLClientConnection"/>
