@@ -227,7 +227,8 @@ let private unrelatedFailures =
         Assert.Throws<InvalidOperationException> (fun () -> JsonDocument.Parse("\"\\uD800\"").RootElement.GetString () |> ignore)
     readOnlyDict [ "boom", InvalidOperationException "The backend of the scalar has failed"; "backend JSON", readFailure ]
 
-/// A scalar that throws an exception for some texts, whatever the rest of the variable is
+/// A scalar that throws an exception for some texts, whatever the rest of the variable is. It takes a text or an object, of which it
+/// reads the field "lookup" only
 let private ThrowingScalar =
     Define.Scalar<string> (
         name = "Throwing",
@@ -235,6 +236,7 @@ let private ThrowingScalar =
             (fun input ->
                 let value =
                     match input with
+                    | InputParameterValue.Variable element when element.ValueKind = JsonValueKind.Object -> element.GetProperty("lookup").GetString ()
                     | InputParameterValue.Variable element -> element.GetString ()
                     | InputParameterValue.InlineConstant (StringValue value) -> value
 
@@ -279,6 +281,8 @@ let private throwingExecutor =
 [<InlineData("boom", "[\"boom\",\"\\uD800\"]")>]
 [<InlineData("boom", "[\"boom\",\"\\uD800\",\"\\uDC00\"]")>]
 [<InlineData("backend JSON", "[\"backend JSON\",\"\\uD800\"]")>]
+[<InlineData("boom", "[{\"lookup\":\"boom\",\"unused\":\"\\uD800\"}]")>]
+[<InlineData("boom", "[{\"\\uD800\":1,\"unused\":[\"\\uDC00\"],\"lookup\":\"boom\"}]")>]
 let ``Execute handles variables and does not blame an exception of a scalar on text that is not valid Unicode in another place``
     (failingValue : string, values : string)
     =
@@ -297,6 +301,25 @@ let ``Execute handles variables and errors on text that is not valid Unicode ins
     let ast = parse """query q($input: Tags!) { tags(value: $input) }"""
     let result = sync <| throwingExecutor.Value.AsyncExecute (ast, getMockInputContext, variables = paramsWithValueInput tags)
     ensureRequestError result <| ensureTextError "Tags!" expectedPath
+
+let private echoLookup (unused : string) =
+    let ast = parse """query q($input: [Throwing!]!) { echo(values: $input) }"""
+    let variables = paramsWithValueInput $"[{{\"unused\":%s{unused},\"lookup\":\"\\uD800\"}}]"
+    sync <| throwingExecutor.Value.AsyncExecute (ast, getMockInputContext, variables = variables)
+
+[<Fact>]
+let ``Execute handles variables and errors on the text that a scalar has read, not on another one before it`` () =
+    let result = echoLookup "\"\\uDC00\""
+    ensureRequestError result <| ensureTextError "[Throwing!]!" "0/lookup"
+
+/// Looking at every such text costs an exception, so a client could keep the server busy with a long list of them
+[<Fact>]
+let ``Execute handles variables and looks for the text that a scalar has read among a limited number of texts`` () =
+    let unused = Seq.replicate 100 "\"\\uDC00\"" |> String.concat ","
+    let result = echoLookup $"[%s{unused}]"
+    ensureRequestError result <| fun errors ->
+        let error = Assert.Single errors
+        Assert.IsType<InvalidOperationException> (wantValueSome error.Exception) |> ignore
 
 [<Fact>]
 let ``Execute handles variables and errors on omission of nested non-nulls`` () =

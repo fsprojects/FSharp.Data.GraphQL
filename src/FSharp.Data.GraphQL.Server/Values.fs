@@ -942,40 +942,53 @@ let private nullElement = JsonDocument.Parse("null").RootElement
 /// item would make a long list of them expensive
 exception private UnreadableTextException of Path : FieldPath
 
-/// The path of the first text in the JSON value that cannot be read
-let rec private tryFindUnreadableText (path : FieldPath) (element : JsonElement) : FieldPath voption =
-    let isUnreadable (read : unit -> string | null) =
+/// The paths of the texts in the JSON value that cannot be read, each with the exception that reading it throws
+let rec private findUnreadableTexts (path : FieldPath) (element : JsonElement) : struct (FieldPath * InvalidOperationException) seq =
+    let tryGetReadFailure (read : unit -> string | null) =
         try
             read () |> ignore
-            false
-        with :? InvalidOperationException ->
-            true
-    match element.ValueKind with
-    | JsonValueKind.String -> if isUnreadable element.GetString then ValueSome path else ValueNone
-    | JsonValueKind.Array ->
-        element.EnumerateArray ()
-        |> Seq.mapi (fun i item -> tryFindUnreadableText (box i :: path) item)
-        |> Seq.vchoose id
-        |> Seq.vtryHead
-    | JsonValueKind.Object ->
-        element.EnumerateObject ()
-        |> Seq.vchoose (fun property ->
-            if isUnreadable (fun () -> property.Name) then
-                ValueSome path
-            else
-                tryFindUnreadableText (box property.Name :: path) property.Value
-        )
-        |> Seq.vtryHead
-    | _ -> ValueNone
+            ValueNone
+        with :? InvalidOperationException as failure ->
+            ValueSome failure
+    seq {
+        match element.ValueKind with
+        | JsonValueKind.String ->
+            match tryGetReadFailure element.GetString with
+            | ValueSome failure -> struct (path, failure)
+            | ValueNone -> ()
+        | JsonValueKind.Array ->
+            yield!
+                element.EnumerateArray ()
+                |> Seq.mapi (fun i item -> findUnreadableTexts (box i :: path) item)
+                |> Seq.concat
+        | JsonValueKind.Object ->
+            for property in element.EnumerateObject () do
+                match tryGetReadFailure (fun () -> property.Name) with
+                | ValueSome failure ->
+                    struct (path, failure)
+                    // The name cannot be a part of the path
+                    yield! findUnreadableTexts path property.Value
+                | ValueNone -> yield! findUnreadableTexts (box property.Name :: path) property.Value
+        | _ -> ()
+    }
+
+/// How many texts that cannot be read are compared with the failure of a scalar. Every one of them costs an exception, so the 1 MiB
+/// that the variables of a request may take by default would keep the server busy for more than a second
+let [<Literal>] private MaxComparedTexts = 100
 
 /// Coerces a value with the function of a scalar, which reads the text itself, whatever it is made of. So the text is looked for only
-/// once the function has failed, and only in the value that it got: its exception for a value that is fine stays as it is
+/// once the function has failed, and only in the value that it got. The function need not have read all of that value, so only the
+/// failure that reading the text causes is blamed on it: any other exception stays as it is, for masking and logging
 let private coerceScalarValue (path : FieldPath) (element : JsonElement) (coerceInput : InputParameterValue -> Result<obj, IGQLError list>) =
     try
         coerceInput (InputParameterValue.Variable element)
-    with :? InvalidOperationException ->
-        match tryFindUnreadableText path element with
-        | ValueSome path -> raise (UnreadableTextException path)
+    with :? InvalidOperationException as failure ->
+        let cause =
+            findUnreadableTexts path element
+            |> Seq.truncate MaxComparedTexts
+            |> Seq.vtryFind (fun struct (_, readFailure) -> String.Equals (failure.Message, readFailure.Message, StringComparison.Ordinal))
+        match cause with
+        | ValueSome struct (path, _) -> raise (UnreadableTextException path)
         | ValueNone -> reraise ()
 
 let rec internal coerceVariableValue (ctx : CoerceVariableContext, inputContext : InputExecutionContextProvider) : Result<obj, IGQLError list> =
