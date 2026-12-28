@@ -180,6 +180,16 @@ let ``Execute handles variables and errors on incorrect type`` () =
         let message = $"A variable '$input' expected to be '%O{JsonValueKind.Object}' but got '%O{JsonValueKind.String}'."
         error |> ensureInputCoercionError (Variable "input") message "TestInputObject"
 
+let private ensureTextError (expectedType : string) (expectedPath : string) (errors : GQLProblemDetails list) =
+    let error = Assert.Single errors
+    error |> ensureInputCoercionError (Variable "input") "A variable '$input' contains text that is not valid Unicode." expectedType
+    Assert.Equal (ValueNone, error.Exception)
+    let path =
+        match error.Extensions with
+        | Include extensions when extensions.ContainsKey CustomErrorFields.Path -> unbox<FieldPath> extensions[CustomErrorFields.Path]
+        | _ -> []
+    Assert.Equal (expectedPath, String.Join ("/", path))
+
 let private ensureTextCoercionError (expectedPath : string) (variables : ImmutableDictionary<string, JsonElement>) =
     let ast =
         parse
@@ -188,14 +198,7 @@ let private ensureTextCoercionError (expectedPath : string) (variables : Immutab
         }"""
 
     let result = sync <| Executor(schema).AsyncExecute (ast, getMockInputContext, variables = variables)
-    ensureRequestError result <| fun [ error ] ->
-        error |> ensureInputCoercionError (Variable "input") "A variable '$input' contains text that is not valid Unicode." "TestInputObject"
-        Assert.Equal (ValueNone, error.Exception)
-        let path =
-            match error.Extensions with
-            | Include extensions when extensions.ContainsKey CustomErrorFields.Path -> unbox<FieldPath> extensions[CustomErrorFields.Path]
-            | _ -> []
-        Assert.Equal (expectedPath, String.Join ("/", path))
+    ensureRequestError result <| ensureTextError "TestInputObject" expectedPath
 
 // JSON allows the escape of a lone surrogate, but no string can be read from it
 [<Theory>]
@@ -204,6 +207,9 @@ let private ensureTextCoercionError (expectedPath : string) (variables : Immutab
 [<InlineData("an item of a list", "{\"mand\":\"baz\",\"optSeq\":[\"bar\",\"\\uD800\"]}", "optSeq/1")>]
 [<InlineData("the name of a property", "{\"\\uD800 is no field\":1,\"mand\":\"baz\"}", "")>]
 [<InlineData("several texts, only the first is reported", "{\"mand\":\"baz\",\"optSeq\":[\"\\uD800\",\"\\uD800\"]}", "optSeq/0")>]
+[<InlineData("a high and a low surrogate, in the order of the fields", "{\"mand\":\"\\uD800\",\"opt\":\"\\uDC00\"}", "mand")>]
+[<InlineData("a low and a high surrogate, in another order than the fields", "{\"opt\":\"\\uDC00\",\"mand\":\"\\uD800\"}", "mand")>]
+[<InlineData("a value and the name of a property after it", "{\"mand\":\"\\uDC00\",\"\\uD800 is no field\":1}", "")>]
 let ``Execute handles variables and errors on text that is not valid Unicode`` (_ : string, testInputObject : string, expectedPath : string) =
     paramsWithValueInput testInputObject |> ensureTextCoercionError expectedPath
 
@@ -214,10 +220,14 @@ let ``Execute handles variables and errors on text that is not valid UTF-8`` () 
     ImmutableDictionary.Empty.Add ("input", JsonDocument.Parse(ReadOnlyMemory testInputObject).RootElement)
     |> ensureTextCoercionError "mand"
 
-/// The exception that a scalar throws for a value that is fine, as the failure of a backend that the scalar relies on would be
-let private unrelatedFailure = InvalidOperationException "The backend of the scalar has failed"
+/// The exceptions that a scalar throws for values that are fine, as the failures of a backend that the scalar relies on would be.
+/// One of them is the exception that reading the text "\uD800" of a variable throws too, but here the backend has read that text
+let private unrelatedFailures =
+    let readFailure =
+        Assert.Throws<InvalidOperationException> (fun () -> JsonDocument.Parse("\"\\uD800\"").RootElement.GetString () |> ignore)
+    readOnlyDict [ "boom", InvalidOperationException "The backend of the scalar has failed"; "backend JSON", readFailure ]
 
-/// A scalar that throws an exception for the text "boom", whatever the rest of the variable is
+/// A scalar that throws an exception for some texts, whatever the rest of the variable is
 let private ThrowingScalar =
     Define.Scalar<string> (
         name = "Throwing",
@@ -228,10 +238,25 @@ let private ThrowingScalar =
                     | InputParameterValue.Variable element -> element.GetString ()
                     | InputParameterValue.InlineConstant (StringValue value) -> value
 
-                if value = "boom" then
-                    raise unrelatedFailure
-                else
-                    (Ok value : Result<string, string>)),
+                match unrelatedFailures.TryGetValue value with
+                | true, failure -> raise failure
+                | false, _ -> (Ok value : Result<string, string>)),
+        coerceOutput = (fun _ -> None)
+    )
+
+/// A scalar with texts inside of its value, as a scalar for any JSON would have them
+let private TagsScalar =
+    Define.Scalar<string> (
+        name = "Tags",
+        coerceInput =
+            (fun input ->
+                match input with
+                | InputParameterValue.Variable element ->
+                    element.EnumerateObject ()
+                    |> Seq.collect (fun tag -> tag.Value.EnumerateArray () |> Seq.map (fun value -> $"%s{tag.Name}=%s{value.GetString ()}"))
+                    |> String.concat ";"
+                    |> Ok
+                | InputParameterValue.InlineConstant _ -> (Error "Only a variable is supported" : Result<string, string>)),
         coerceOutput = (fun _ -> None)
     )
 
@@ -242,22 +267,36 @@ let private throwingExecutor =
                 query =
                     Define.Object (
                         "Query",
-                        [ Define.Field ("echo", StringType, [ Define.Input ("values", ListOf ThrowingScalar) ], stringifyArg "values") ]
+                        [ Define.Field ("echo", StringType, [ Define.Input ("values", ListOf ThrowingScalar) ], stringifyArg "values")
+                          Define.Field ("tags", StringType, [ Define.Input ("value", TagsScalar) ], stringifyArg "value") ]
                     )
             )
         )
 
 // A text that is not valid Unicode explains only the failure of reading it, so the exception that a scalar throws for another value
 // stays the error of that exception, as masking and logging need it
-[<Fact>]
-let ``Execute handles variables and does not blame an exception of a scalar on text that is not valid Unicode in another place`` () =
+[<Theory>]
+[<InlineData("boom", "[\"boom\",\"\\uD800\"]")>]
+[<InlineData("boom", "[\"boom\",\"\\uD800\",\"\\uDC00\"]")>]
+[<InlineData("backend JSON", "[\"backend JSON\",\"\\uD800\"]")>]
+let ``Execute handles variables and does not blame an exception of a scalar on text that is not valid Unicode in another place``
+    (failingValue : string, values : string)
+    =
     let ast = parse """query q($input: [Throwing!]!) { echo(values: $input) }"""
-    let variables = paramsWithValueInput "[\"boom\",\"\\uD800\"]"
-    let result = sync <| throwingExecutor.Value.AsyncExecute (ast, getMockInputContext, variables = variables)
+    let result = sync <| throwingExecutor.Value.AsyncExecute (ast, getMockInputContext, variables = paramsWithValueInput values)
     ensureRequestError result <| fun errors ->
         let error = Assert.Single errors
-        Assert.Equal (unrelatedFailure.Message, error.Message)
-        Assert.Equal<exn voption> (ValueSome (unrelatedFailure :> exn), error.Exception)
+        let failure = unrelatedFailures[failingValue]
+        Assert.Equal (failure.Message, error.Message)
+        Assert.Equal<exn voption> (ValueSome (failure :> exn), error.Exception)
+
+[<Theory>]
+[<InlineData("{\"fine\":[\"a\"],\"broken\":[\"b\",\"\\uD800\"]}", "broken/1")>]
+[<InlineData("{\"fine\":[\"a\"],\"\\uD800\":[\"b\"]}", "")>]
+let ``Execute handles variables and errors on text that is not valid Unicode inside the value of a scalar`` (tags : string, expectedPath : string) =
+    let ast = parse """query q($input: Tags!) { tags(value: $input) }"""
+    let result = sync <| throwingExecutor.Value.AsyncExecute (ast, getMockInputContext, variables = paramsWithValueInput tags)
+    ensureRequestError result <| ensureTextError "Tags!" expectedPath
 
 [<Fact>]
 let ``Execute handles variables and errors on omission of nested non-nulls`` () =
