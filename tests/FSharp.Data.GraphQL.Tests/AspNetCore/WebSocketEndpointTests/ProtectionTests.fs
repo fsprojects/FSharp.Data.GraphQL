@@ -18,26 +18,6 @@ open FSharp.Data.GraphQL.Server.AspNetCore
 open FSharp.Data.GraphQL.Tests.AspNetCore
 open FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketEndpointTests.Common
 
-/// The WebSocket middleware is no endpoint, so nothing that the application requires of its endpoints protects it. The other tests show how the
-/// endpoint differs
-[<Fact>]
-let ``The middleware lets an anonymous client run a mutation that the HTTP endpoint keeps from it`` () : Task = task {
-    // Start an application that requires authorization for GraphQL over HTTP
-    let signatures = ConcurrentQueue<string> ()
-    use! application =
-        signatures
-        |> startApplicationOfUsers ignore (fun application ->
-            application.UseWebSockets().UseWebSocketsForGraphQL<Root> () |> ignore
-            application.MapPost("/graphql", Func<string> (fun () -> "")).RequireAuthorization () |> ignore
-        )
-
-    // An anonymous client still runs a mutation
-    use! socket = connect application GraphQLOptionsDefaults.WebSocketEndpoint [||]
-    let! user = runOperation socket SignMutation
-    Assert.Equal (Anonymous, user)
-    Assert.Equal (Anonymous, Assert.Single signatures)
-}
-
 [<Fact>]
 let ``An endpoint that requires authorization rejects the handshake of an anonymous client`` () : Task = task {
     // Start an application that requires authorization for GraphQL over WebSocket

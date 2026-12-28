@@ -378,32 +378,6 @@ module ServiceCollectionExtensions =
 
 
 [<AutoOpen; Extension>]
-module ApplicationBuilderExtensions =
-
-    type IApplicationBuilder with
-
-        /// <summary>
-        /// Registers the GraphQL WebSocket middleware to handle WebSocket connections at the configured endpoint.
-        /// The middleware will only be applied to requests matching the endpoint path configured in <see cref="GraphQLOptions" />.
-        /// </summary>
-        /// <remarks>
-        /// The middleware runs queries and mutations as well as subscriptions, and it is not an endpoint, so it cannot require authorization: what
-        /// protects the HTTP endpoint of an application does not protect this one. An application that does not serve its whole schema to anyone
-        /// calls <c>MapGraphQLWebSockets</c> instead, not in addition, and requires the authorization there.
-        /// </remarks>
-        [<Extension; CompiledName "UseWebSocketsForGraphQL">]
-        member builder.UseWebSocketsForGraphQL<'Root> () =
-
-            let options = builder.ApplicationServices.GetRequiredService<IOptions<GraphQLOptions<'Root>>>()
-            let endpointPath = PathString options.Value.WebsocketOptions.EndpointUrl
-
-            builder.UseWhen(
-                (fun ctx -> ctx.Request.Path = endpointPath),
-                fun appBuilder ->
-                    appBuilder.UseMiddleware<GraphQLWebSocketMiddleware<'Root>>() |> ignore
-            )
-
-[<AutoOpen; Extension>]
 module EndpointRouteBuilderExtensions =
 
     type IEndpointRouteBuilder with

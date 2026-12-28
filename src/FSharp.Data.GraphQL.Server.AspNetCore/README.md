@@ -185,7 +185,7 @@ app
     .UseEndpoints(fun endpoints -> endpoints.MapGraphQLWebSockets<Root>().RequireAuthorization () |> ignore)
 ```
 
-* **Authorization.** `UseAuthentication` and `UseAuthorization` stand between `UseRouting` and `UseEndpoints`. Without `UseAuthorization`, an endpoint that requires authorization fails every request. `UseWebSocketsForGraphQL`, the middleware that served WebSockets before, is not an endpoint, so it cannot require authorization. Unless the `FallbackPolicy` of the application does, anyone can run any query or mutation through it: replace it instead of calling both.
+* **Authorization.** `UseAuthentication` and `UseAuthorization` stand between `UseRouting` and `UseEndpoints`. Without `UseAuthorization`, an endpoint that requires authorization fails every request.
 * **Origins.** Browsers do not apply CORS to WebSockets, so `RequireCors` does not keep the pages of other sites out. With cookie or Windows authentication, any page that is open in the browser of a signed-in user can connect in the name of the user, unless `AllowedOrigins` lists the sites that may, with their scheme and port. The list includes the site of the application itself, and while it is empty every site may connect. Clients other than browsers send no origin and are not affected.
 * **Number of connections.** Kestrel does not limit the number of WebSockets unless `KestrelServerLimits.MaxConcurrentUpgradedConnections` is set. `RequireRateLimiting` limits how often clients connect, but not how many operations they send once they have.
 * **Clients that are gone.** `KeepAliveTimeout` ends the connection of a client that does not answer a ping in time. It is infinite by default.
