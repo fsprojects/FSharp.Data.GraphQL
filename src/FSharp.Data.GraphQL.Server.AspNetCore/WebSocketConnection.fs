@@ -4,6 +4,7 @@ open System
 open System.Collections.Generic
 open System.Diagnostics
 open System.Net.WebSockets
+open System.Reactive.Disposables
 open System.Text.Json
 open System.Text.Json.Serialization
 open System.Threading
@@ -353,10 +354,11 @@ type internal GraphQLWebSocketConnection<'Root>
             queueMessage ()
     }
 
-    /// Starts a worker for a subscription whose id is free, registering it under a fresh generation. When the connection ends, an operation that has
-    /// a result still gets its client that result, and its end.
+    /// Starts a worker for a subscription whose id is free, registering it under a fresh generation. The worker gives the permit of the
+    /// operation back once it ends. When the connection ends, an operation that has a result still gets its client that result, and its end.
     let startWorker
         (hasResult : bool)
+        (permit : IDisposable)
         (id : SubscriptionId)
         (source : IObservable<'T>)
         (payloads : ISubscriptionPayloads<'T>)
@@ -384,6 +386,7 @@ type internal GraphQLWebSocketConnection<'Root>
             try
                 do! worker.RunAsync (stop.Token, resultToken)
             finally
+                permit.Dispose ()
                 lastWorkerEnd.Record (timeProvider.GetTimestamp ())
         }
         active[id] <- generation
@@ -470,6 +473,101 @@ type internal GraphQLWebSocketConnection<'Root>
         return isInTime
     }
 
+    /// Takes a permit for an operation from the rate limiter of the application; returns what gives it back, or nothing when there is none.
+    let tryTakePermit () : IDisposable voption =
+        match options.WebsocketOptions.OperationRateLimiter with
+        | ValueNone -> ValueSome Disposable.Empty
+        | ValueSome limiter ->
+            // Not waited for: the control loop could not handle the message meanwhile that completes a subscription and gives its permit back
+            let lease = limiter.AttemptAcquire httpContext
+            if lease.IsAcquired then
+                ValueSome (lease :> IDisposable)
+            else
+                lease.Dispose ()
+                ValueNone
+
+    /// Takes a permit for an operation as above, waiting only for the subscriptions that the client has completed: a client that replaces one with
+    /// another is not refused because the first one has not given its permit back yet. Returns the exception of a limiter that fails.
+    let takePermit () : Task<Result<IDisposable voption, exn>> = task {
+        try
+            let mutable permit = tryTakePermit ()
+            let mutable isInTime = true
+            while isInTime && permit.IsNone && workers.Count > active.Count do
+                let! hasStopped = waitForStoppingWorker ()
+                isInTime <- hasStopped
+                if hasStopped then
+                    permit <- tryTakePermit ()
+            return Ok permit
+        with ex when not lifetimeToken.IsCancellationRequested ->
+            return Error ex
+    }
+
+    /// Answers an operation that has failed outside of its fields with an error message.
+    let reportFailure (id : SubscriptionId) (ex : exn) : Task = task {
+        logger.LogError (ex, "Unexpected error during subscription with id '{id}'", id)
+        do! send (ServerError (id, problemDetailsOfObservableError options.MaskUnexpectedErrors ex))
+    }
+
+    /// Executes an operation and sends its result, or starts a worker that does. The permit is given back when the operation ends.
+    let execute (id : SubscriptionId) (query : GQLRequestContent) (permit : IDisposable) : Task = task {
+        let mutable isTakenByWorker = false
+        try
+            try
+                let operationName = query.OperationName |> Skippable.toValueOption
+                let variables = query.Variables |> Skippable.toValueOption
+                let root = options.RootFactory httpContext
+                let! executionResult =
+                    options.SchemaExecutor.AsyncExecute (
+                        query.Query,
+                        getInputContext,
+                        root,
+                        ?variables = variables,
+                        ?operationName = operationName
+                    )
+                match executionResult.Content with
+                | Direct (data, errors) ->
+                    // An execution result, whose data is null when a non-null root field failed during execution;
+                    // still a result, so it is sent as Next + Complete like any other, not as the terminal Error
+                    logExecutionErrors id errors
+                    do! send (Next (id, SubscriptionExecutionResult.Create (data, errors)))
+                    // The graphql-transport-ws protocol requires Complete after the single Next of a query or mutation
+                    do! send (Complete id)
+                | RequestError problemDetails ->
+                    logErrors "The operation with id '{id}' was rejected with {count} request error(s):\n{errors}" id problemDetails
+                    // The request was rejected before execution, so it is not a result: the protocol requires it to be
+                    // sent as the terminal Error message instead of a Next followed by Complete, or a client would
+                    // read it as a successful result with null data. The sender queue masks the errors that unexpected
+                    // exceptions caused, as it does those of every other message
+                    do! send (ServerError (id, problemDetails))
+                | Deferred (data, errors, events) ->
+                    logExecutionErrors id errors
+                    // The operation may end before the errors are sent, so they are masked, and their exceptions logged, right away
+                    let errors = maskErrors options.MaskUnexpectedErrors logger errors
+                    let events = events |> Observable.map (maskDeferredEvent options.MaskUnexpectedErrors logger)
+                    let payloads = DeferredPayloads (logger, data, errors) :> ISubscriptionPayloads<_>
+                    // The connection ends, so what is deferred is not delivered. The client still gets the result of what has run, as it does without
+                    // a deferred part: it would not know otherwise that its mutation has had an effect
+                    if mayNotBeServed () then
+                        match payloads.Initial () with
+                        | ValueSome initial -> do! send (Next (id, initial))
+                        | ValueNone -> ()
+                        // Clients run the operations that are not complete again once they have connected again, a mutation included
+                        do! send (Complete id)
+                    else
+                        startWorker true permit id events payloads ValueNone
+                        isTakenByWorker <- true
+                | Stream events ->
+                    if not (mayNotBeServed ()) then
+                        let events = events |> Observable.map (maskSubscriptionEvent options.MaskUnexpectedErrors logger)
+                        startWorker false permit id events (StreamPayloads logger) (ValueSome WebSocketConnectionLimits.SubscriptionEventQueueCapacity)
+                        isTakenByWorker <- true
+            with ex ->
+                do! reportFailure id ex
+        finally
+            if not isTakenByWorker then
+                permit.Dispose ()
+    }
+
     let subscribe (id : SubscriptionId) (query : GQLRequestContent) : Task<bool> = task {
         logger.LogTrace ($"{nameof Subscribe}. Id = '{{messageId}}'", id)
         let maxActiveOperations = options.WebsocketOptions.MaxActiveOperations
@@ -493,57 +591,17 @@ type internal GraphQLWebSocketConnection<'Root>
             elif not hasWorkerRoom then
                 return! rejectSubscribe id (GQLProblemDetails.Create $"{limitReached ()}. Completed ones count until they have stopped")
             else
-                try
-                    let operationName = query.OperationName |> Skippable.toValueOption
-                    let variables = query.Variables |> Skippable.toValueOption
-                    let root = options.RootFactory httpContext
-                    let! executionResult =
-                        options.SchemaExecutor.AsyncExecute (
-                            query.Query,
-                            getInputContext,
-                            root,
-                            ?variables = variables,
-                            ?operationName = operationName
-                        )
-                    match executionResult.Content with
-                    | Direct (data, errors) ->
-                        // An execution result, whose data is null when a non-null root field failed during execution;
-                        // still a result, so it is sent as Next + Complete like any other, not as the terminal Error
-                        logExecutionErrors id errors
-                        do! send (Next (id, SubscriptionExecutionResult.Create (data, errors)))
-                        // The graphql-transport-ws protocol requires Complete after the single Next of a query or mutation
-                        do! send (Complete id)
-                    | RequestError problemDetails ->
-                        logErrors "The operation with id '{id}' was rejected with {count} request error(s):\n{errors}" id problemDetails
-                        // The request was rejected before execution, so it is not a result: the protocol requires it to be
-                        // sent as the terminal Error message instead of a Next followed by Complete, or a client would
-                        // read it as a successful result with null data. The sender queue masks the errors that unexpected
-                        // exceptions caused, as it does those of every other message
-                        do! send (ServerError (id, problemDetails))
-                    | Deferred (data, errors, events) ->
-                        logExecutionErrors id errors
-                        // The operation may end before the errors are sent, so they are masked, and their exceptions logged, right away
-                        let errors = maskErrors options.MaskUnexpectedErrors logger errors
-                        let events = events |> Observable.map (maskDeferredEvent options.MaskUnexpectedErrors logger)
-                        let payloads = DeferredPayloads (logger, data, errors) :> ISubscriptionPayloads<_>
-                        // The connection ends, so what is deferred is not delivered. The client still gets the result of what has run, as it does
-                        // without a deferred part: it would not know otherwise that its mutation has had an effect
-                        if mayNotBeServed () then
-                            match payloads.Initial () with
-                            | ValueSome initial -> do! send (Next (id, initial))
-                            | ValueNone -> ()
-                            // Clients run the operations that are not complete again once they have connected again, a mutation included
-                            do! send (Complete id)
-                        else
-                            startWorker true id events payloads ValueNone
-                    | Stream events ->
-                        if not (mayNotBeServed ()) then
-                            let events = events |> Observable.map (maskSubscriptionEvent options.MaskUnexpectedErrors logger)
-                            startWorker false id events (StreamPayloads logger) (ValueSome WebSocketConnectionLimits.SubscriptionEventQueueCapacity)
-                with ex ->
-                    logger.LogError (ex, "Unexpected error during subscription with id '{id}'", id)
-                    do! send (ServerError (id, problemDetailsOfObservableError options.MaskUnexpectedErrors ex))
-                return not (mayNotBeServed ())
+                match! takePermit () with
+                | Ok (ValueSome permit) when mayNotBeServed () ->
+                    permit.Dispose ()
+                    return false
+                | Ok (ValueSome permit) ->
+                    do! execute id query permit
+                    return not (mayNotBeServed ())
+                | Ok ValueNone -> return! rejectSubscribe id (GQLProblemDetails.Create "Too many operations. Try again later")
+                | Error ex ->
+                    do! reportFailure id ex
+                    return not (mayNotBeServed ())
     }
 
     /// Handles one client message; returns whether the connection keeps running.

@@ -209,6 +209,7 @@ app
 * **Origins.** Browsers do not apply CORS to WebSockets, so `RequireCors` does not keep the pages of other sites out. With cookie or Windows authentication, any page that is open in the browser of a signed-in user can connect in the name of the user, unless `AllowedOrigins` lists the sites that may, with their scheme and port. The list includes the site of the application itself, and while it is empty every site may connect. Clients other than browsers send no origin and are not affected.
 * **An earlier `UseWebSockets`.** The endpoint does not need `UseWebSockets`. An application still calls it before `UseAuthentication` when a middleware or an authorization handler of its own reads `HttpContext.WebSockets`, which knows of no WebSocket request before that. Call it without arguments then: options that are passed to it take the place of the ones in the services, so the `AllowedOrigins` configured above would have no effect.
 * **Number of connections.** Kestrel does not limit the number of WebSockets unless `KestrelServerLimits.MaxConcurrentUpgradedConnections` is set, and that limit does not count WebSockets over HTTP/2. `RequireRateLimiting` covers both: a policy with a concurrency limiter limits how many connections are open at once, and the other limiters limit how often clients connect. None of these limits how many operations a client sends once it has connected.
+* **Number of operations.** `MaxActiveOperations` limits what one connection runs at once, but not how often it starts something, nor how many connections a user opens. Set `OperationRateLimiter` in `GraphQLOptions.WebsocketOptions` for that, as shown below.
 * **Clients that are gone.** `KeepAliveTimeout` ends the connection of a client that does not answer a ping in time. It is infinite by default.
 * **Authorization of single fields.** `RootFactory` is called for every operation with the `HttpContext` of the handshake. Give the root what the resolvers need to know about the user, and check it in the resolvers of the fields and in the filters of the subscriptions, which run for every event.
 
@@ -239,6 +240,25 @@ Validate the token in the handler itself: `HttpContext.AuthenticateAsync` return
 The `CancellationToken` is cancelled when the client leaves or the application stops, while `HttpContext.RequestAborted` does not tell that the application stops. `ConnectionInitTimeout` only limits how long the client may take to send `connection_init`, so set a limit of your own for a service that the handler calls.
 
 `CloseOnAuthenticationExpiration` does not know how long a token lasts that only the handler has seen. Return `ConnectionInitResult.AcceptedUntil (expires, ValueNone)` instead of `Accepted` to have the connection closed at that time, whether the option is set or not.
+
+`OperationRateLimiter` is asked for a permit before every query, mutation and subscription of any connection. An operation that gets none is not executed: it gets an `error` message, and the connection goes on. The limiter sees the user that the handler has set:
+
+```fsharp
+let operationLimiter =
+    PartitionedRateLimiter.Create<HttpContext, string> (fun context ->
+        RateLimitPartition.GetTokenBucketLimiter (
+            nameOfUser context, // yours: the user, or the address of an anonymous client
+            fun _ ->
+                TokenBucketRateLimiterOptions (
+                    TokenLimit = 100,
+                    TokensPerPeriod = 10,
+                    ReplenishmentPeriod = TimeSpan.FromSeconds 1.0
+                )
+        )
+    )
+```
+
+An operation gives its permit back when it ends, so a `ConcurrencyLimiter` limits how many operations a user runs at once over all connections. Operations never wait in the queue of the limiter: `QueueLimit` has no effect on them.
 
 ### Error masking
 
