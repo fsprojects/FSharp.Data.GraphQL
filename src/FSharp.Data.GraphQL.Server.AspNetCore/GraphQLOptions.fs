@@ -126,7 +126,8 @@ type GraphQLTransportWSOptions = {
     /// <remarks>
     /// <para>
     /// An operation that a client starts while as many run gets an <c>error</c> message instead of being executed, and the connection goes on. It may
-    /// be started again once another one has ended or the client has completed it.
+    /// be started again once another one has ended or the client has completed it. A completed one that has not stopped yet keeps the next operation
+    /// waiting for up to 5 seconds, after which that one gets the message too.
     /// </para>
     /// <para>
     /// Subscriptions run until they end, and so do operations with <c>@defer</c>, <c>@stream</c> or <c>@live</c>. Any other query or mutation runs

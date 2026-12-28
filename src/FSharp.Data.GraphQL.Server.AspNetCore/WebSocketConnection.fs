@@ -106,6 +106,16 @@ module internal WebSocketConnectionLimits =
     let ClockCheckInterval = TimeSpan.FromMinutes 1.0
 
     /// <summary>
+    /// How long an operation waits for the subscriptions that its client has completed to stop, counted from the last time the client completed one.
+    /// </summary>
+    /// <remarks>
+    /// The control loop handles no other message meanwhile, not even a ping, and a source may take any time to stop, or never do. So the operation
+    /// is refused once every one of these subscriptions has had this time. As the time does not start again with the operation, the next ones are
+    /// refused at once. The value is far more than a source needs that only has to unsubscribe, and short enough for a client that waits for a pong.
+    /// </remarks>
+    let SubscriptionStopTimeout = TimeSpan.FromSeconds 5.0
+
+    /// <summary>
     /// How long a timer has to wait for what is left of a time: no longer than <see cref="ClockCheckInterval"/>, and rounded up to the milliseconds
     /// that a timer counts in, as it would end at once for less than one.
     /// </summary>
@@ -239,8 +249,19 @@ type internal GraphQLWebSocketConnection<'Root>
     let workers = Dictionary<int, SubscriptionHandle>()
     let active = Dictionary<SubscriptionId, int>()
     let mutable nextGeneration = 0
+    // When the client has last completed a subscription that ran, as a timestamp of the time provider
+    let mutable lastCompletionAt = 0L
     // When the last worker has ended, as a timestamp of the time provider. Written by the workers, read by the control loop
     let mutable lastWorkerEndAt = 0L
+
+    /// Keeps the time at which a worker ends, unless another one has ended later: the workers may store their times in another order than they took
+    /// them in
+    let recordWorkerEnd () =
+        let endedAt = timeProvider.GetTimestamp ()
+        let mutable latest = Volatile.Read &lastWorkerEndAt
+        while endedAt > latest do
+            let found = Interlocked.CompareExchange (&lastWorkerEndAt, endedAt, latest)
+            latest <- if found = latest then endedAt else found
 
     /// Waits until the client has made the room that the control loop waits for. The control loop takes no message from the inbox
     /// meanwhile, so the reader may have to wait too, and then nothing shows whether the client has left: one that takes nothing
@@ -319,7 +340,7 @@ type internal GraphQLWebSocketConnection<'Root>
             try
                 do! worker.RunAsync cancellation.Token
             finally
-                Volatile.Write (&lastWorkerEndAt, timeProvider.GetTimestamp ())
+                recordWorkerEnd ()
         }
         active[id] <- generation
         // Registered in the same synchronous stretch as the start, so a worker that ends synchronously only queues
@@ -366,33 +387,53 @@ type internal GraphQLWebSocketConnection<'Root>
         | _ -> () // The id was already re-used by a newer subscription
     }
 
-    /// Waits while as many workers run as operations may. Some of them belong to subscriptions that the client has completed, for which it is
-    /// not refused another operation; but it must not start operations faster than these workers stop, or any number of them could run.
-    let waitForStoppingWorkers () : Task = task {
-        while workers.Count >= options.WebsocketOptions.MaxActiveOperations do
-            let! _ = workerEnds.Reader.WaitToReadAsync lifetimeToken
-            match workerEnds.Reader.TryRead () with
-            | true, SubscriptionEnded (id, generation) -> do! removeWorker id generation
-            | _ -> ()
+    /// Waits until the next worker ends, and removes it. Returns false when none does although all the subscriptions that the client has completed
+    /// have had their time to stop.
+    let waitForStoppingWorker () : Task<bool> = task {
+        let remaining = WebSocketConnectionLimits.SubscriptionStopTimeout - timeProvider.GetElapsedTime lastCompletionAt
+        use timer = new CancellationTokenSource (max TimeSpan.Zero remaining, timeProvider)
+        use cancellation = CancellationTokenSource.CreateLinkedTokenSource (lifetimeToken, timer.Token)
+        try
+            let! _ = workerEnds.Reader.WaitToReadAsync cancellation.Token
+            ()
+        with :? OperationCanceledException when not lifetimeToken.IsCancellationRequested ->
+            ()
+        match workerEnds.Reader.TryRead () with
+        | true, SubscriptionEnded (id, generation) ->
+            do! removeWorker id generation
+            return true
+        | _ -> return false
+    }
+
+    /// Waits while as many workers run as operations may; returns whether there is room for another one. Some of the workers belong to subscriptions
+    /// that the client has completed. It is not refused another operation for them right away, but it must not start operations faster than these
+    /// workers stop, or any number of them could run.
+    let waitForWorkerRoom () : Task<bool> = task {
+        let mutable isInTime = true
+        while isInTime && workers.Count >= options.WebsocketOptions.MaxActiveOperations do
+            let! hasStopped = waitForStoppingWorker ()
+            isInTime <- hasStopped
+        return isInTime
     }
 
     let subscribe (id : SubscriptionId) (query : GQLRequestContent) : Task<bool> = task {
         logger.LogTrace ($"{nameof Subscribe}. Id = '{{messageId}}'", id)
         let maxActiveOperations = options.WebsocketOptions.MaxActiveOperations
+        let limitReached () = $"The connection already runs %d{maxActiveOperations} operations, which is the most it may run at once"
         if active.ContainsKey id then
             closeOnUsedId id
             return false
         elif active.Count >= maxActiveOperations then
-            return!
-                GQLProblemDetails.Create $"The connection already runs %d{maxActiveOperations} operations, which is the most it may run at once"
-                |> rejectSubscribe id
+            return! rejectSubscribe id (GQLProblemDetails.Create (limitReached ()))
         else
             // No operation is started for a client that does not read what waits for it
             do! waitForClient (outbound.WaitForRoomAsync lifetimeToken)
-            do! waitForStoppingWorkers ()
+            let! hasWorkerRoom = waitForWorkerRoom ()
             // An operation that has waited behind another one, or for room, must not run once the client may not be served any more
-            if isExpired () then
+            if lifetimeToken.IsCancellationRequested || isExpired () then
                 return false
+            elif not hasWorkerRoom then
+                return! rejectSubscribe id (GQLProblemDetails.Create $"{limitReached ()}. Completed ones count until they have stopped")
             else
                 try
                     let operationName = query.OperationName |> Skippable.toValueOption
@@ -469,6 +510,7 @@ type internal GraphQLWebSocketConnection<'Root>
             | true, generation ->
                 // The worker sends nothing further, unsubscribes, and reports its end; the id is free right away
                 active.Remove id |> ignore
+                lastCompletionAt <- timeProvider.GetTimestamp ()
                 workers[generation].Cancellation.Cancel()
             | false, _ -> ()
             return true

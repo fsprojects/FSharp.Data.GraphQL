@@ -2,16 +2,13 @@ module FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketConnectionTests.Authenticat
 
 open System
 open System.Net.WebSockets
-open System.Reactive.Disposables
 open System.Threading
 open System.Threading.Tasks
 open Microsoft.Extensions.Time.Testing
 open Xunit
 
-open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Server.AspNetCore
 open FSharp.Data.GraphQL.Shared.WebSockets
-open FSharp.Data.GraphQL.Types
 open FSharp.Data.GraphQL.Tests.AspNetCore
 open FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketConnectionTests.Common
 
@@ -39,30 +36,6 @@ type private LateClock () =
     override this.GetUtcNow () = this.Now
     override _.CreateTimer (callback, state, _, _) =
         TimeProvider.System.CreateTimer (callback, state, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan)
-
-/// An executor whose subscription has a source that does not stop before the event is set
-let private slowToStopExecutor (released : ManualResetEventSlim) =
-    let source =
-        { new IObservable<obj> with
-            member _.Subscribe _ = Disposable.Create (fun () -> released.Wait ())
-        }
-    let provider =
-        { new ISubscriptionProvider with
-            member _.AsyncRegister _ = async.Return ()
-            member _.Add _ _ _ = source
-            member _.AsyncPublish _ _ = async.Return ()
-            member _.AsyncPublishTag _ _ _ = async.Return ()
-        }
-    let query = Define.Object<Root> ("Query", [ Define.Field ("requestId", StringType, fun _ root -> root.RequestId) ])
-    let rootType = Define.Object<Root> ("Root", [ Define.Field ("requestId", StringType, fun _ root -> root.RequestId) ])
-    let subscription =
-        Define.SubscriptionObject<Root> (
-            "Subscription",
-            [ Define.SubscriptionField ("watch", rootType, StringType, "Never has an event", [], (fun _ _ text -> Some text)) ]
-        )
-    Executor<Root> (
-        Schema<Root> (query, subscription = subscription, config = { SchemaConfig.Default with SubscriptionProvider = provider })
-    )
 
 /// Checks that the connection was closed because of the authentication, and not for another reason
 let private assertExpired (session : Session) : Task = task {
@@ -196,12 +169,13 @@ let ``A subscription that is slow to stop does not delay the close that tells th
     // Open a connection for an hour
     use released = new ManualResetEventSlim ()
     let clock = FakeTimeProvider ()
-    let session = startConnectionWithClock clock (slowToStopExecutor released) (acceptUntil (clock.GetUtcNow().AddHours 1.0))
+    let executor = TestSchema.createExecutorWithSource (SlowlyStoppingSource released)
+    let session = startConnectionWithClock clock executor (acceptUntil (clock.GetUtcNow().AddHours 1.0))
     use _ = session.Scope
     do! initialize session
 
     // Start a subscription whose source does not stop at once. The pong shows that the server has handled it
-    subscribe session "1" "subscription { watch }"
+    subscribe session "1" "subscription { events }"
     session.Socket.EnqueueText """{"type":"ping"}"""
     let! pong = receive session
     Assert.Equal (MessageTypes.Pong, pong.Type)
