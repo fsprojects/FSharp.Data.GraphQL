@@ -42,6 +42,12 @@ module GraphQLClient =
             httpHeaders
             |> Seq.iter (fun (name, value) -> requestMessage.Headers.Add (name, value))
 
+    /// Tells whether the headers of a request accept a header of this name, which they do not for a header of a content,
+    /// such as Content-Type
+    let private isRequestHeader (name : string, _ : string) =
+        use requestMessage = new HttpRequestMessage ()
+        requestMessage.Headers.TryAddWithoutValidation (name, String.Empty)
+
     /// <summary>
     /// Adds <see cref="CsrfPreventionHeaders.GraphQLPreflight"/>, which tells the CSRF prevention of a GraphQL server a
     /// browser would have preflighted the request, unless the caller already set one, through its own headers or as a
@@ -115,11 +121,12 @@ module GraphQLClient =
     /// Executes an introspection schema request to a GraphQL server asynchronously.
     let sendIntrospectionRequestAsync ct (connection : GraphQLClientConnection) (serverUrl : string) (httpHeaders : seq<string * string>) =
         // The GET request and the POST request that repeats it when the GET fails send the same headers, so the sequence of
-        // the caller is read once: it may be a one-shot or a stateful one that gives other headers, or none, the second time
+        // the caller is read once: it may be a one-shot or a stateful one that gives other headers, or none, the second time.
+        // A header that a request cannot carry is left out of both, rather than failing them before they are sent
         let httpHeaders =
             match httpHeaders with
             | null -> httpHeaders
-            | headers -> Seq.cache headers
+            | headers -> headers |> Seq.where isRequestHeader |> Seq.cache
         let sendGet () = getAsync ct connection serverUrl httpHeaders
         let rethrow (exns : exn list) =
             let rec mapper (acc : string) (exns : exn list) =

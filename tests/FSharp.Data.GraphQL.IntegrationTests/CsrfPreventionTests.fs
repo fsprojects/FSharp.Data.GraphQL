@@ -6,6 +6,7 @@ open System.Net.Mime
 open System.Text
 open System.Threading
 open System.Threading.Tasks
+open Microsoft.Net.Http.Headers
 open Xunit
 
 open FSharp.Data.GraphQL
@@ -141,6 +142,20 @@ let ``The client reads the headers of an introspection request once for the GET 
     use! _ = GraphQLClient.sendIntrospectionRequestAsync CancellationToken.None connection ServerUrl headers
 
     Assert.Equal (1, enumerations.Value)
+    Assert.Equal<HttpMethod> ([| HttpMethod.Get; HttpMethod.Post |], handler.Requests |> Seq.map _.Method)
+    for request in handler.Requests do
+        Assert.Equal<string> ([| ApiKey |], headerValuesOf ApiKeyHeader request)
+}
+
+[<Fact>]
+let ``The client leaves a header of a content out of an introspection request`` () : Task = task {
+    // The server answers no GET request, so the client repeats the introspection as a POST
+    let handler = new RecordingMessageHandler (EmptyResponse, GetStatusCode = HttpStatusCode.MethodNotAllowed)
+    use connection = new GraphQLClientConnection (new HttpClient (handler), true)
+    let headers = [| HeaderNames.ContentType, MediaTypeNames.Text.Plain; ApiKeyHeader, ApiKey |]
+
+    use! _ = GraphQLClient.sendIntrospectionRequestAsync CancellationToken.None connection ServerUrl headers
+
     Assert.Equal<HttpMethod> ([| HttpMethod.Get; HttpMethod.Post |], handler.Requests |> Seq.map _.Method)
     for request in handler.Requests do
         Assert.Equal<string> ([| ApiKey |], headerValuesOf ApiKeyHeader request)
