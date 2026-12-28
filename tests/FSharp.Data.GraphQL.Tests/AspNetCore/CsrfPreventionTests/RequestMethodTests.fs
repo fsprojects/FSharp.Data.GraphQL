@@ -15,14 +15,14 @@ open FSharp.Data.GraphQL.Tests.AspNetCore.RequestHandlerHelpers
 
 /// The headers of the CORS preflight that a browser sends before a POST request
 let private corsPreflightHeaders = [|
-    struct (HeaderNames.Origin, "https://example.com")
-    struct (HeaderNames.AccessControlRequestMethod, HttpMethods.Post)
+    struct (HeaderNames.Origin, StringValues "https://example.com")
+    struct (HeaderNames.AccessControlRequestMethod, StringValues HttpMethods.Post)
 |]
 
 [<Fact>]
 let ``A CORS preflight is answered without executing anything`` () : Task = task {
     // A preflight is an OPTIONS request without the custom headers of the request it asks about, so it must not be blocked
-    let! body = bodyOf "json"
+    let! body = bodyOf MediaTypeNames.Application.Json
     // The handler asks for the root to execute an operation, so this notices one whose result is dropped
     let executions = ref 0
     let countExecutions (options : GraphQLOptions<Root>) = {
@@ -59,8 +59,8 @@ let ``A CORS preflight is not to be executed by an override of HandleAsync`` () 
     let struct (handler, _, _, scope) =
         createHandlerFor<DefaultGraphQLRequestHandler<Root>> (fun ctx ->
             ctx.Request.Method <- HttpMethods.Options
-            for struct (name, value) in corsPreflightHeaders do
-                ctx.Request.Headers[name] <- StringValues value
+            for struct (name, values) in corsPreflightHeaders do
+                ctx.Request.Headers[name] <- values
         )
     use _ = scope
 

@@ -4,7 +4,6 @@ module internal FSharp.Data.GraphQL.Tests.AspNetCore.CsrfPreventionTests.Common
 open System
 open System.Collections.Generic
 open System.IO
-open System.Linq
 open System.Net.Http
 open System.Net.Mime
 open System.Text
@@ -20,25 +19,23 @@ open FSharp.Data.GraphQL.Server.AspNetCore
 open FSharp.Data.GraphQL.Tests.AspNetCore
 open FSharp.Data.GraphQL.Tests.AspNetCore.RequestHandlerHelpers
 
-[<Literal>]
-let Boundary = "csrf-test-boundary"
-
 let private operationJson = requestBody "query { hero(id: \"1000\") { id } }"
 
 /// <summary>
-/// The body of a GraphQL request in each encoding the handler reads: <c>form</c> and <c>multipart</c> carry the
-/// operation in the <c>operations</c> field as the GraphQL multipart request specification does, and <c>json</c>
-/// is the operation itself, whatever <c>Content-Type</c> the request claims.
+/// The body of a GraphQL request of each media type the handler reads: a URL-encoded and a multipart form carry the
+/// operation in the <see cref="RequestBody.OperationsField"/> field, as the GraphQL multipart request specification does,
+/// and a JSON body is the operation itself. The <c>Content-Type</c> header is given apart, so it may claim another type.
 /// </summary>
-let bodyOf (encoding : string) : Task<byte array> =
-    match encoding with
-    | "form" -> (new FormUrlEncodedContent ([| KeyValuePair ("operations", operationJson) |])).ReadAsByteArrayAsync()
-    | "multipart" ->
-        let content = new MultipartFormDataContent (Boundary)
-        content.Add (new StringContent (operationJson), "operations")
+let bodyOf (mediaType : string) : Task<byte array> =
+    match mediaType with
+    | MediaTypeNames.Application.FormUrlEncoded ->
+        (new FormUrlEncodedContent ([| KeyValuePair (RequestBody.OperationsField, operationJson) |])).ReadAsByteArrayAsync ()
+    | MediaTypeNames.Multipart.FormData ->
+        let content = new MultipartFormDataContent (RequestBodyTests.Common.Boundary)
+        content.Add (new StringContent (operationJson), RequestBody.OperationsField)
         content.ReadAsByteArrayAsync ()
-    | "json" -> Task.FromResult (Encoding.UTF8.GetBytes operationJson)
-    | encoding -> raise (ArgumentOutOfRangeException (nameof encoding, encoding, "Unknown request body encoding"))
+    | MediaTypeNames.Application.Json -> Task.FromResult (Encoding.UTF8.GetBytes operationJson)
+    | mediaType -> raise (ArgumentOutOfRangeException (nameof mediaType, mediaType, "Unknown request body media type"))
 
 /// <summary>
 /// Runs one request through the handler that the real registration of the services provides, executes the
@@ -48,17 +45,14 @@ let bodyOf (encoding : string) : Task<byte array> =
 let send
     (configureOptions : GraphQLOptions<Root> -> GraphQLOptions<Root>)
     (method : string)
-    (headers : struct (string * string) array)
+    (headers : struct (string * StringValues) IReadOnlyList)
     (body : byte array)
     : Task<struct {| StatusCode : int; Body : JsonElement |}> = task {
-    // A header given several times is one header with several values
-    let headersByName =
-        headers.ToLookup ((fun struct (name, _) -> name), (fun struct (_, value) -> value), StringComparer.OrdinalIgnoreCase)
     let struct (handler, _, ctx, scope) =
         createConfiguredHandlerFor<DefaultGraphQLRequestHandler<Root>> configureOptions (fun ctx ->
             ctx.Request.Method <- method
-            for header in headersByName do
-                ctx.Request.Headers[header.Key] <- StringValues (Seq.toArray header)
+            for struct (name, values) in headers do
+                ctx.Request.Headers.Add (name, values)
             ctx.Request.Body <- new MemoryStream (body)
             ctx.Request.ContentLength <- int64 body.Length
         )
@@ -74,6 +68,6 @@ let send
         return struct {| StatusCode = response.StatusCode; Body = document.RootElement.Clone () |}
 }
 
-let sendWithDefaults = send id
+let sendWithDefaults method headers body = send id method headers body
 
-let contentType (value : string) = struct (HeaderNames.ContentType, value)
+let contentType (value : string) = struct (HeaderNames.ContentType, StringValues value)
