@@ -520,3 +520,32 @@ let ``POST with a persisted query hash whose body fills the buffer of the deseri
 
         do! assertPersistedQueryNotSupported recorder ctx outcome
     }
+
+/// Executes the request body through the default handler with the options adjusted by configure, and returns the JSON that
+/// an HTTP client receives
+let private executeBodyOverHttp (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) (body : string) : Task<string> = task {
+    let struct (handler, _, ctx, scope) =
+        createConfiguredHandlerFor<DefaultGraphQLRequestHandler<Root>> configure (fun ctx ->
+            ctx.Request.Method <- HttpMethods.Post
+            setJsonBody body ctx.Request
+        )
+    use _ = scope
+
+    let! outcome = handler.HandleAsync ()
+    assertOkResponse outcome
+    let! response = executeOutcome ctx outcome
+    return response.Body
+}
+
+/// The only error of the GraphQL response
+let private wantSingleError (json : string) : JsonElement =
+    use response = JsonDocument.Parse json
+    (errorsOf response.RootElement |> single).Clone ()
+
+[<Fact>]
+let ``A variable with text that is not valid Unicode is reported to an HTTP client as its error, not as an unexpected one`` () : Task = task {
+    let body = """{ "query": "query q($id: String!) { hero(id: $id) { name } }", "variables": { "id": "\uD800" } }"""
+    let! json = executeBodyOverHttp id body
+
+    Assert.Equal ("A variable '$id' contains text that is not valid Unicode.", messageOf (wantSingleError json))
+}

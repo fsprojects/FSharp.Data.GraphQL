@@ -59,16 +59,8 @@ let internal argumentValue inputContext (variables : IReadOnlyDictionary<string,
         // Only the GraphQL definition tells whether a null is allowed. An option as the .NET type of the argument does not allow it:
         // the values of a mandatory custom scalar may be options themselves
         | Ok null when not (argDef.TypeDef :? NullableDef) ->
-            Error [
-                {
-                    CoercionError.InputSource = Argument argDef
-                    Message = $"Non-nullable argument '%s{argDef.Name}' expected value of type '%s{string argDef.TypeDef}', but got 'null'."
-                    ErrorKind = InputCoercion
-                    Path = []
-                    FieldErrorDetails = ValueNone
-                }
-                :> IGQLError
-            ]
+            let message = $"Non-nullable argument '%s{argDef.Name}' expected value of type '%s{string argDef.TypeDef}', but got 'null'."
+            Error [ CoercionError.Create (Argument argDef, message, []) ]
         | result -> result
 
 let private getArgumentValues
@@ -1257,18 +1249,9 @@ let internal coerceVariables
                         // for the omitted one only
                         | Nullable _ -> struct (supplied, inlineValues, missing)
                         | Named typeDef ->
-                            let error =
-                                Error [
-                                    {
-                                        Message =
-                                            $"A variable '$%s{varDef.Name}' of type '%s{typeDef.Name}!' is not nullable but neither value was provided, nor a default value was specified."
-                                        ErrorKind = InputCoercion
-                                        InputSource = Variable varDef
-                                        Path = []
-                                        FieldErrorDetails = ValueNone
-                                    }
-                                    :> IGQLError
-                                ]
+                            let message =
+                                $"A variable '$%s{varDef.Name}' of type '%s{typeDef.Name}!' is not nullable but neither value was provided, nor a default value was specified."
+                            let error = Error [ CoercionError.Create (Variable varDef, message, []) ]
                             struct (supplied, inlineValues, error :: missing)
                         | _ ->
                             Debug.Fail $"{varDef.TypeDef.GetType().Name} is not Named"
@@ -1295,7 +1278,7 @@ let internal coerceVariables
                         VarDef = varDef
                         Input = jsonElement
                     }
-                    coerceVariableValue (ctx, inputContext)
+                    coerceVariable (ctx, inputContext)
                     |> attachInputSource (Variable varDef)
                 and! acc = acc
                 acc.Add (varDef.Name, value)

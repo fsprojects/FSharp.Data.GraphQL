@@ -57,6 +57,19 @@ let ``Execute handles enum input as variable`` () =
         data |> equals (upcast expected)
 
 [<Fact>]
+let ``Execute handles enum input as variable and errors on text that is not valid Unicode`` () =
+    let ast =
+        parse
+            """query fieldWithEnumValue($enumVar: EnumTestType!) {
+        fieldWithEnumInput(input: $enumVar)
+      }"""
+
+    let params' = paramsWithEnumInput "\"\\uD800\""
+    let result = sync <| Executor(schema).AsyncExecute (ast, getMockInputContext, variables = params')
+    ensureRequestError result <| fun [ error ] ->
+        error |> ensureInputCoercionError (ErrorSource.Variable "enumVar") "A variable '$enumVar' contains text that is not valid Unicode." "EnumTestType!"
+
+[<Fact>]
 let ``Execute handles nullable null enum input as variable`` () =
     let ast =
         parse
