@@ -11,5 +11,5 @@ open FSharp.Data.GraphQL
 let parseOrIResult (query : string) =
     Parser.tryParseOrRequestError query
     |> Result.mapError (fun error ->
-        TypedResults.BadRequest (GQLResponse.RequestError (DocumentIds.NoDocument, [ error ])) :> IResult
+        TypedResults.BadRequest (GQLResponse.RequestError [ error ]) :> IResult
     )

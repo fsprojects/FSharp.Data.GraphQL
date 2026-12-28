@@ -5,6 +5,7 @@ open System.Collections.Concurrent
 open System.Collections.Immutable
 open System.Runtime.InteropServices
 open System.Text.Json
+open System.Text.Json.Serialization
 open System.Threading
 open FsToolkit.ErrorHandling
 
@@ -147,7 +148,7 @@ type Executor<'Root>
         Lazy<_> ((fun () -> struct (schema.Introspected, schema.TypeMap)), LazyThreadSafetyMode.PublicationOnly)
 
     let eval (executionPlan: ExecutionPlan, data: 'Root voption, variables: ImmutableDictionary<string, JsonElement>, getInputContext : InputExecutionContextProvider): Async<GQLExecutionResult> =
-        let documentId = executionPlan.DocumentId
+        let documentId = Include executionPlan.DocumentId
         let prepareOutput res =
             match res.Content with
             | RequestError errs -> GQLExecutionResult.Error (documentId, errs, res.Metadata)
@@ -248,12 +249,12 @@ type Executor<'Root>
                     | ValueNone -> "The document has no operation to execute."
                 return! Error <| [ GQLProblemDetails.CreateWithKind (message, ErrorKind.Validation) ]
         }
-        |> Result.mapError (fun errs -> struct (documentId, errs))
+        |> Result.mapError (fun errs -> struct (Include documentId, errs))
 
     let parseAndCreateExecutionPlan (query : string, operationName : string voption, meta : Metadata) =
         match tryParseOrRequestError query with
         | Ok ast -> createExecutionPlan (ast, operationName, meta)
-        | Error error -> Error (struct (DocumentIds.NoDocument, [ error ]))
+        | Error error -> Error (struct (Skip, [ error ]))
 
     /// <summary>
     /// Creates an executor that reports <see cref="DocumentLimitsDefaults.MaxValidationErrors"/> validation errors of a
@@ -314,7 +315,7 @@ type Executor<'Root>
     /// </summary>
     /// <remarks>
     /// A query string that is not valid GraphQL or is nested too deeply gives a request error with the place of the mistake,
-    /// and 0 for 'documentId', as there is no document to identify.
+    /// and no 'documentId', as there is no document to identify.
     /// </remarks>
     /// <param name="queryOrMutation">GraphQL query string.</param>
     /// <param name="getInputContext">Gets input context for the operation.</param>
@@ -363,8 +364,8 @@ type Executor<'Root>
     /// another.
     /// </para>
     /// <para>
-    /// A query string that is not valid GraphQL or is nested too deeply gives an error with the place of the mistake, and 0
-    /// for the document id, as there is no document to identify.
+    /// A query string that is not valid GraphQL or is nested too deeply gives an error with the place of the mistake, and
+    /// the document id is skipped, as there is no document to identify.
     /// </para>
     /// </remarks>
     /// <param name="queryOrMutation">The GraphQL query string.</param>

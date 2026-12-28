@@ -388,7 +388,7 @@ let ``Execution handles basic tasks: rejects a query string with a syntax error`
                 ]))
     let result = sync <| Executor(schema).AsyncExecute(query, getMockInputContext, { A = "b" })
     // There is no document to identify
-    result.DocumentId |> equals 0
+    result.DocumentId |> equals Skip
     ensureRequestError result <| fun errors ->
         errors |> equals [ syntaxErrorOf query line column ]
 
@@ -403,7 +403,7 @@ let ``Execution handles basic tasks: makes no plan of a query string with a synt
     match Executor(schema).CreateExecutionPlan(query) with
     | Ok plan -> fail $"Expected a syntax error, but got a plan: %A{plan}"
     | Error (documentId, errors) ->
-        documentId |> equals 0
+        documentId |> equals Skip
         errors |> equals [ syntaxErrorOf query line column ]
 
 [<Fact>]
@@ -460,7 +460,7 @@ let ``Execution when querying returns unique document id with response`` () =
                 ]))
     let result1 = sync <| Executor(schema).AsyncExecute("query Example { a, b, a }", getMockInputContext, { A = "aa"; B = 2 })
     let result2 = sync <| Executor(schema).AsyncExecute("query Example { a, b, a }", getMockInputContext, { A = "aa"; B = 2 })
-    result1.DocumentId |> notEquals Unchecked.defaultof<int>
+    result1.DocumentId |> notEquals Skip
     result1.DocumentId |> equals result2.DocumentId
     match result1,result2 with
     | Direct(data1, errors1), Direct(data2, errors2) ->
@@ -511,7 +511,7 @@ let ``Execution handles errors: properly propagates errors`` () =
         let variables = { Inner = { Kaboom = null }; InnerPartialSuccess = { Kaboom = "Yes, Rico, Kaboom" } }
         sync <| Executor(schema).AsyncExecute("query Example { inner { kaboom } partialSuccess { kaboom } }", getMockInputContext, variables)
     ensureDirect result <| fun data errors ->
-        result.DocumentId |> notEquals Unchecked.defaultof<int>
+        result.DocumentId |> notEquals Skip
         data |> equals (upcast expectedData)
         errors |> equals expectedErrors
 
@@ -622,7 +622,7 @@ let ``Execution handles errors: nullable list fields`` () =
         ]
     let result = sync <| Executor(schema).AsyncExecute("query Test { list { error } }", getMockInputContext, ())
     ensureDirect result <| fun data errors ->
-        result.DocumentId |> notEquals Unchecked.defaultof<int>
+        result.DocumentId |> notEquals Skip
         data |> equals (upcast expectedData)
         errors |> equals expectedErrors
 
@@ -658,7 +658,7 @@ let ``Execution handles errors: additional error added when exception is raised 
         let variables = { Inner = { Kaboom = null }; InnerPartialSuccess = { Kaboom = "Yes, Rico, Kaboom" } }
         sync <| Executor(schema).AsyncExecute("query Example { inner { kaboom } }", getMockInputContext, variables)
     ensureDirect result <| fun data errors ->
-        result.DocumentId |> notEquals Unchecked.defaultof<int>
+        result.DocumentId |> notEquals Skip
         data |> equals (upcast expectedData)
         errors |> equals expectedErrors
 
@@ -692,7 +692,7 @@ let ``Execution handles errors: additional error added when None returned from a
         let variables = { Inner = { Kaboom = null }; InnerPartialSuccess = { Kaboom = "Yes, Rico, Kaboom" } }
         sync <| Executor(schema).AsyncExecute("query Example { inner { kaboom } }", getMockInputContext, variables)
     ensureDirect result <| fun data errors ->
-        result.DocumentId |> notEquals Unchecked.defaultof<int>
+        result.DocumentId |> notEquals Skip
         data |> equals (upcast expectedData)
         errors |> equals expectedErrors
 
@@ -721,7 +721,7 @@ let ``Execution handles errors: additional error added when exception is rised i
         let variables = { Inner = { Kaboom = "Yes, Rico, Kaboom" }; InnerPartialSuccess = { Kaboom = "Yes, Rico, Kaboom" } }
         sync <| Executor(schema).AsyncExecute("query Example { inner { kaboom } }", getMockInputContext, variables)
     ensureDirectNullData result <| fun errors ->
-        result.DocumentId |> notEquals Unchecked.defaultof<int>
+        result.DocumentId |> notEquals Skip
         errors |> equals expectedErrors
 
 [<Fact>]
@@ -749,5 +749,5 @@ let ``Execution handles errors: additional error added and when null returned fr
         let variables = { Inner = { Kaboom = "Yes, Rico, Kaboom" }; InnerPartialSuccess = { Kaboom = "Yes, Rico, Kaboom" } }
         sync <| Executor(schema).AsyncExecute("query Example { inner { kaboom } }", getMockInputContext, variables)
     ensureDirectNullData result <| fun errors ->
-        result.DocumentId |> notEquals Unchecked.defaultof<int>
+        result.DocumentId |> notEquals Skip
         errors |> equals expectedErrors

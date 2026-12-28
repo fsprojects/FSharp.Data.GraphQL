@@ -4,6 +4,7 @@ open System
 open System.Collections.Generic
 open System.Collections.Immutable
 open System.Reflection
+open System.Text.Json.Serialization
 open FSharp.Data.GraphQL.Shared
 open FsToolkit.ErrorHandling
 
@@ -63,7 +64,7 @@ type internal QueryWeightMiddleware (threshold : float, reportToMetadata : bool)
             checkThreshold 0.0 fields
         let error (ctx : ExecutionContext) =
             GQLExecutionResult.ErrorAsync (
-                ctx.ExecutionPlan.DocumentId,
+                Include ctx.ExecutionPlan.DocumentId,
                 "Query complexity exceeds maximum threshold. Please reduce query complexity and try again.",
                 ctx.Metadata
             )
@@ -159,7 +160,7 @@ type internal ObjectListFilterMiddleware<'ObjectType, 'ListType> (reportToMetada
         match ctxResult with
         | Ok ctx -> next ctx
         | Error errs -> asyncVal {
-            return GQLExecutionResult.RequestError (ctx.ExecutionPlan.DocumentId, (errs |> List.map GQLProblemDetails.OfError), ctx.Metadata)
+            return GQLExecutionResult.RequestError (Include ctx.ExecutionPlan.DocumentId, (errs |> List.map GQLProblemDetails.OfError), ctx.Metadata)
           }
     interface IExecutorMiddleware with
         member _.CompileSchema = ValueSome compileMiddleware

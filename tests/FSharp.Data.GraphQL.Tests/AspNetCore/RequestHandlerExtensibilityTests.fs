@@ -210,9 +210,8 @@ let ``POST request with a syntax error is answered with status 400 and a request
     Assert.Equal (StatusCodes.Status400BadRequest, response.StatusCode)
     Assert.StartsWith (MediaTypeNames.Application.Json, ctx.Response.ContentType, StringComparison.Ordinal)
     use document = JsonDocument.Parse response.Body
-    let hasData, _ = document.RootElement.TryGetProperty "data"
-    Assert.False (hasData, "A request error must have no data")
-    Assert.Equal (DocumentIds.NoDocument, document.RootElement.GetProperty("documentId").GetInt32 ())
+    // A request error has no data, and the specification allows no members of our own
+    Assert.Equal ([| "errors" |], document.RootElement.EnumerateObject () |> Seq.map _.Name)
     Assert.Single (document.RootElement.GetProperty("errors").EnumerateArray ())
     |> assertSyntaxErrorJson query line column
 }

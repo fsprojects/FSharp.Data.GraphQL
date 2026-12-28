@@ -50,7 +50,7 @@ hero (id: "1000") {
     type Operation = Provider.Operations.Q
 
     let validateResult (result : Operation.OperationResult) =
-        result.CustomData.ContainsKey ("documentId") |> equals true
+        Assert.Empty result.CustomData
         result.Errors |> equals [||]
         result.Data.IsSome |> equals true
         result.Data.Value.Hero.IsSome |> equals true
@@ -165,7 +165,7 @@ module MutationOperation =
     type Operation = Provider.Operations.M
 
     let validateResult (result : Operation.OperationResult) =
-        result.CustomData.ContainsKey ("documentId") |> equals true
+        Assert.Empty result.CustomData
         result.Errors |> equals [||]
         result.Data.IsSome |> equals true
         result.Data.Value.SetMoon.IsSome |> equals true
@@ -192,7 +192,7 @@ module FileOperation =
     let fileop = Provider.Operation<"operation.graphql"> ()
     type Operation = Provider.Operations.FileOp
     let validateResult (result : Operation.OperationResult) =
-        result.CustomData.ContainsKey ("documentId") |> equals true
+        Assert.Empty result.CustomData
         result.Errors |> equals [||]
         result.Data.IsSome |> equals true
         result.Data.Value.Hero.IsSome |> equals true

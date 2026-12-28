@@ -4,6 +4,7 @@ module FSharp.Data.GraphQL.Tests.ValidationCacheTests.ExecutorTests
 open System
 open System.Collections
 open System.Collections.Generic
+open System.Text.Json.Serialization
 open Microsoft.Extensions.Caching.Memory
 open Microsoft.Extensions.DependencyInjection
 open Xunit
@@ -36,12 +37,12 @@ let private collidingDocuments () =
     Assert.Equal (invalid.GetHashCode (), valid.GetHashCode ())
     struct (valid, invalid)
 
-let private ensureAccepted (description : string) (result : Result<ExecutionPlan, struct (int * GQLProblemDetails list)>) =
+let private ensureAccepted (description : string) (result : Result<ExecutionPlan, struct (Skippable<int> * GQLProblemDetails list)>) =
     match result with
     | Ok _ -> ()
     | Error struct (_, errors) -> fail $"Expected %s{description} to pass validation, but it was rejected with %A{errors}"
 
-let private ensureRejected (description : string) (result : Result<ExecutionPlan, struct (int * GQLProblemDetails list)>) =
+let private ensureRejected (description : string) (result : Result<ExecutionPlan, struct (Skippable<int> * GQLProblemDetails list)>) =
     match result with
     | Ok _ -> fail $"Expected %s{description} to be rejected by validation, but an execution plan was created"
     | Error struct (_, errors) -> hasError coercionErrorMessage errors
