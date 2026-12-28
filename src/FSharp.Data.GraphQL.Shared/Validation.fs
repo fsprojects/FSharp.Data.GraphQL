@@ -10,6 +10,7 @@ open System.Collections.Immutable
 open System.Linq
 open System.Runtime.InteropServices
 open System.Text.Json.Serialization
+open Microsoft.FSharp.Core.CompilerServices
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Ast
 open FSharp.Data.GraphQL.Extensions
@@ -1530,138 +1531,486 @@ module Ast =
                     Success)
 
     /// <summary>
-    /// The results of comparing the pairs of selections for the checks of the field selection merging rule.
+    /// The object types of the selection sets that hold a field and the fields it is selected under, with none for a
+    /// selection set of an interface or a union.
     /// </summary>
     /// <remarks>
-    /// Fragment spreads inline one field many times, so without this the same pairs are compared again on every path that
-    /// leads to them, which grows exponentially with the nesting of the spreads. A failing pair is remembered as well as a
-    /// passing one, and reports the path of the pair that is compared.
+    /// <para>
+    /// Two fields have to have the same name and arguments only when no level of their paths names two different object
+    /// types: fields of different object types are never part of the same object of a response.
+    /// </para>
+    /// <para>
+    /// A path has a single instance, so that fields selected under the same object types are compared once.
+    /// </para>
     /// </remarks>
-    type private ComparedPairs () =
-        let ids = Dictionary<SelectedField, int> (selectedFieldComparer)
+    [<Sealed>]
+    type private ObjectTypePath
+        /// <param name="parent">The path of the field whose selection set holds the field of this path.</param>
+        /// <param name="objectType">The object type of that selection set, none for an interface or a union.</param>
+        (parent : ObjectTypePath voption, objectType : string voption) =
 
-        let idOf (selection : SelectionInfo) =
-            let field = selectedField selection
-            match ids.TryGetValue field with
-            | true, id -> id
-            | false, _ ->
-                let id = ids.Count
-                ids[field] <- id
-                id
+        let length =
+            match parent with
+            | ValueSome (parent : ObjectTypePath) -> parent.Length + 1
+            | ValueNone -> 1
 
-        member val Shapes = RememberedResults<struct (int * int)> (EqualityComparer.Default)
-        member val Merges = RememberedResults<struct (int * int)> (EqualityComparer.Default)
-        /// The pairs of the groups whose selections are checked together, which do not compare the fields selected under them
-        member val GroupPairs = RememberedResults<struct (int * int)> (EqualityComparer.Default)
+        member _.Parent = parent
+        member _.ObjectType = objectType
 
-        member _.Check (remembered : RememberedResults<struct (int * int)>, fieldA : SelectionInfo, fieldB : SelectionInfo, check) =
-            remembered.GetOrCheck (struct (idOf fieldA, idOf fieldB), fieldA.Path, check, ())
+        /// The number of levels of the path
+        member _.Length : int = length
 
-    let rec private sameResponseShape (compared : ComparedPairs) (fieldA : SelectionInfo, fieldB : SelectionInfo) =
-        compared.Check (
-            compared.Shapes,
-            fieldA,
-            fieldB,
-            fun () ->
-                if fieldA.FieldType = fieldB.FieldType then
-                    // At most one name for every selection of the two fields
-                    let fieldsForName =
-                        Dictionary<string, SelectionInfo list> (
-                            fieldA.SelectionSet.Length + fieldB.SelectionSet.Length,
-                            StringComparer.Ordinal
-                        )
-                    fieldA.SelectionSet
-                    |> List.iter (fun selection -> Dictionary.addWith (List.append) selection.AliasOrName [ selection ] fieldsForName)
-                    fieldB.SelectionSet
-                    |> List.iter (fun selection -> Dictionary.addWith (List.append) selection.AliasOrName [ selection ] fieldsForName)
-                    fieldsForName
-                    |> ValidationResult.collect (fun (KeyValue (_, selectionSet)) ->
-                        if selectionSet.Length < 2 then
-                            Success
-                        else
-                            // List.pairwise rather than Enumerable.Zip of the list with its tail, which yields struct tuples:
-                            // for the groups of two or three selections that documents have, the iterators of Zip allocate
-                            // more than the tuples of List.pairwise do, and it only pays off from about ten selections in a group
-                            List.pairwise selectionSet
-                            |> ValidationResult.collect (sameResponseShape compared)
-                    )
-                else
-                    AstError.AsResult (
-                        $"Field name or alias '%s{fieldA.AliasOrName}' appears two times, but they do not have the same return types in the scope of the parent type.",
-                        fieldA.Path
-                    )
+        /// The object types of all the levels, the outermost one first
+        member this.ToImmutableArray () : ImmutableArray<string voption> =
+            let objectTypes = Array.zeroCreate length
+            let mutable level = ValueSome this
+            while level.IsSome do
+                objectTypes[level.Value.Length - 1] <- level.Value.ObjectType
+                level <- level.Value.Parent
+            // Wraps the new array instead of copying it: nothing else refers to it
+            ImmutableCollectionsMarshal.AsImmutableArray objectTypes
+
+    /// <summary>
+    /// A field selected under a response name, as <see cref="EarlierFields"/> keeps it.
+    /// </summary>
+    [<Struct>]
+    type private IndexedField = {
+        /// The field.
+        Field : SelectionInfo
+        /// A number that fields with the same name and arguments share.
+        Signature : int
+        /// The position of the field among the fields it was added after, so that an earlier field has a lower one.
+        Order : int
+    }
+
+    /// <summary>
+    /// A node of <see cref="EarlierFields"/>: the fields whose paths lead to it through the same object types, outermost
+    /// level first.
+    /// </summary>
+    /// <remarks>
+    /// A node knows the first field below it and the first one below it with another signature than the first one, which
+    /// is enough to tell the first field below it with a signature that is not a given one.
+    /// </remarks>
+    [<Sealed>]
+    type private PathNode () =
+
+        let mutable first : IndexedField voption = ValueNone
+        let mutable firstWithOtherSignature : IndexedField voption = ValueNone
+        let mutable objectChildren : Dictionary<string, PathNode> voption = ValueNone
+        let mutable abstractChild : PathNode voption = ValueNone
+
+        /// Remembers a field added below the node
+        member _.Record (field : IndexedField) =
+            match first with
+            | ValueNone -> first <- ValueSome field
+            | ValueSome first when firstWithOtherSignature.IsNone && first.Signature <> field.Signature ->
+                firstWithOtherSignature <- ValueSome field
+            | ValueSome _ -> ()
+
+        /// The first field added below the node whose signature is not the given one
+        member _.FirstWithOtherSignature (signature : int) =
+            match first with
+            | ValueSome first when first.Signature <> signature -> ValueSome first
+            | ValueSome _ -> firstWithOtherSignature
+            | ValueNone -> ValueNone
+
+        /// The node of the fields whose next level is the object type, or an interface or a union when there is none
+        member _.GetOrAddChild (objectType : string voption) =
+            match objectType with
+            | ValueSome objectType ->
+                let children =
+                    match objectChildren with
+                    | ValueSome children -> children
+                    | ValueNone ->
+                        // Not sized: how many object types follow the node is not known
+                        let children = Dictionary<string, PathNode> (StringComparer.Ordinal)
+                        objectChildren <- ValueSome children
+                        children
+                match children.TryGetValue objectType with
+                | true, child -> child
+                | false, _ ->
+                    let child = PathNode ()
+                    children.Add (objectType, child)
+                    child
+            | ValueNone ->
+                match abstractChild with
+                | ValueSome child -> child
+                | ValueNone ->
+                    let child = PathNode ()
+                    abstractChild <- ValueSome child
+                    child
+
+        /// <summary>
+        /// The first field below the node whose path can be of the same object of a response as the rest of the path, and
+        /// whose signature is not the given one, unless <paramref name="best"/> is an earlier field.
+        /// </summary>
+        /// <param name="path">The object types of the path, see <see cref="ObjectTypePath.ToImmutableArray"/>.</param>
+        /// <param name="level">The position in the path of the first level that is left.</param>
+        /// <param name="signature">The signature that the field must not have.</param>
+        /// <param name="best">The earliest field found so far.</param>
+        member this.FindConflict (path : ImmutableArray<string voption>, level : int, signature : int, best : IndexedField voption) =
+            match this.FirstWithOtherSignature signature with
+            | ValueNone -> best
+            // Nothing below the node comes before the best field found
+            | ValueSome earliest when best.IsSome && earliest.Order >= best.Value.Order -> best
+            | ValueSome earliest when level = path.Length -> ValueSome earliest
+            | ValueSome _ ->
+                let mutable best = best
+                // Fields of different object types are never of the same object, whereas an interface or a union
+                // allows every object type
+                match objectChildren, path[level] with
+                | ValueSome children, ValueSome objectType ->
+                    match children.TryGetValue objectType with
+                    | true, child -> best <- child.FindConflict (path, level + 1, signature, best)
+                    | false, _ -> ()
+                | ValueSome children, ValueNone ->
+                    for child in children.Values do
+                        best <- child.FindConflict (path, level + 1, signature, best)
+                | ValueNone, _ -> ()
+                match abstractChild with
+                | ValueSome child -> best <- child.FindConflict (path, level + 1, signature, best)
+                | ValueNone -> ()
+                best
+
+    /// <summary>
+    /// The fields of one response name found so far, indexed by the object types of their paths, so that a field is
+    /// compared only with the earlier fields whose paths allow it to be of the same object of a response.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Two fields can be of the same object of a response unless a level of their paths names two different object types:
+    /// the index is a trie over those levels, with a node for the fields selected under an interface or a union at a level,
+    /// which can be of any object type.
+    /// </para>
+    /// <para>
+    /// Comparing a field with every earlier field instead takes time quadratic in the number of fields, even when the
+    /// fields with other arguments are selected under different object types, and so cannot conflict.
+    /// </para>
+    /// <para>
+    /// The index does not make every document linear: a field selected under an interface or a union at a level can be of
+    /// the same object as the fields under any object type of that level, so finding its conflict visits all their nodes
+    /// that hold a field with another signature. The levels are counted from the root of the operation, so a node stands for
+    /// at least one selection of the document, and a lookup visits no more nodes than the document has selections. Counted
+    /// from the innermost level, every field would have nodes of its own for all the levels above it. The selections that a
+    /// document may have, see <see cref="DocumentLimitsDefaults.MaxRecursiveSelections"/>, thus bound the visits of all the
+    /// lookups to a fraction of a second.
+    /// </para>
+    /// </remarks>
+    [<Sealed>]
+    type private EarlierFields () =
+
+        let root = PathNode ()
+        let mutable count = 0
+
+        /// Adds the field with the object types of its path after those added so far
+        member _.Add (field : SelectionInfo, path : ImmutableArray<string voption>, signature : int) =
+            let indexed = { Field = field; Signature = signature; Order = count }
+            count <- count + 1
+            let mutable node = root
+            node.Record indexed
+            for objectType in path do
+                node <- node.GetOrAddChild objectType
+                node.Record indexed
+
+        /// The earliest field added that can be of the same object as the field and has another signature
+        member _.FindConflict (path : ImmutableArray<string voption>, signature : int) =
+            root.FindConflict (path, 0, signature, ValueNone)
+
+    /// Orders the names and arguments of fields. The structural comparer of F# boxes both struct tuples for every comparison.
+    let private signatureComparer =
+        Comparer<struct (string * Argument list)>.Create (fun struct (name, arguments) struct (otherName, otherArguments) ->
+            match String.CompareOrdinal (name, otherName) with
+            | 0 -> compare arguments otherArguments
+            | order -> order
         )
 
-    let rec private fieldsInSetCanMerge (compared : ComparedPairs) (set : SelectionInfo list) =
-        let fieldsForName = set |> List.groupBy _.AliasOrName
-        fieldsForName
-        |> ValidationResult.collect (fun (aliasOrName, selectionSet) ->
-            if selectionSet.Length < 2 then
-                Success
-            else
-                // Neighbours are compared, so with more than two fields the first and the last never meet, and neither do the
-                // fields selected under them. Fields that can be of one object are merged by planning, so the selections of
-                // all of them are checked together instead of pair by pair
-                let checksSelectionsTogether =
-                    selectionSet.Length > 2
-                    && (selectionSet
-                        |> Seq.map _.FragmentOrParentType
-                        |> Seq.filter (fun parentType -> parentType.Kind = TypeKind.OBJECT)
-                        |> Seq.distinct
-                        |> Seq.truncate 2
-                        |> Seq.length) < 2
-                // A pair of such a group leaves the fields selected under it to the check of the whole group, so its result is
-                // remembered apart from that of a pair that compares them itself
-                let remembered = if checksSelectionsTogether then compared.GroupPairs else compared.Merges
-                let pairsCanMerge =
-                    // List.pairwise for the reason given in sameResponseShape
-                    List.pairwise selectionSet
-                    |> ValidationResult.collect (fun (fieldA, fieldB) ->
-                        compared.Check (
-                            remembered,
-                            fieldA,
-                            fieldB,
-                            fun () ->
-                                let hasSameShape = sameResponseShape compared (fieldA, fieldB)
-                                if
-                                    fieldA.FragmentOrParentType = fieldB.FragmentOrParentType
-                                    || fieldA.FragmentOrParentType.Kind <> TypeKind.OBJECT
-                                    || fieldB.FragmentOrParentType.Kind <> TypeKind.OBJECT
-                                then
-                                    if fieldA.Field.Name <> fieldB.Field.Name then
-                                        hasSameShape
-                                        @@ AstError.AsResult (
-                                            $"Field name or alias '%s{aliasOrName}' is referring to fields '%s{fieldA.Field.Name}' and '%s{fieldB.Field.Name}', but they are different fields in the scope of the parent type.",
-                                            fieldA.Path
-                                        )
-                                    else if fieldA.Field.Arguments <> fieldB.Field.Arguments then
-                                        hasSameShape
-                                        @@ AstError.AsResult (
-                                            $"Field name or alias '%s{aliasOrName}' refers to field '%s{fieldA.Field.Name}' two times, but each reference has different argument sets.",
-                                            fieldA.Path
-                                        )
-                                    else if checksSelectionsTogether then
-                                        hasSameShape
-                                    else
-                                        // The operator @ rather than a list initializer with yield!: both copy only the first list
-                                        // and share the second one, but @ does not copy the first one either when the second is
-                                        // empty, and it is cheaper for the empty selection sets of the fields that have none
-                                        let mergedSet = fieldA.SelectionSet @ fieldB.SelectionSet
-                                        hasSameShape @@ (fieldsInSetCanMerge compared mergedSet)
-                                else
-                                    hasSameShape
-                        )
-                    )
-                if checksSelectionsTogether then
-                    pairsCanMerge @@ (selectionSet |> List.collect _.SelectionSet |> fieldsInSetCanMerge compared)
+    /// <summary>
+    /// The state of the field selection merging rule for one document.
+    /// </summary>
+    /// <remarks>
+    /// The rule stops once it has found more errors than validation reports.
+    /// </remarks>
+    type private FieldMergingState
+        /// <param name="maxErrors">The number of errors validation reports; the rule stops once it has found more.</param>
+        (maxErrors : int) =
+
+        // Neither these nor the numbers of the signatures are sized: the distinct paths and fields are known only by the walk
+        let paths = Dictionary<struct (ObjectTypePath voption * string voption), ObjectTypePath> ()
+        // The structural hash of F# forgets the first items of a long list, so thousands of lists can be made to share a hash
+        // code: the names and arguments of fields are numbered through a sorted dictionary instead, once for every field of
+        // the document however often it is inlined
+        let signatures = SortedDictionary<struct (string * Argument list), int> (signatureComparer)
+        let fieldSignatures = Dictionary<Field, int> (HashIdentity.Reference)
+
+        member val ErrorCount = 0 with get, set
+        member this.IsOverBudget = this.ErrorCount > maxErrors
+        member this.Report (message : string, path : FieldPath) =
+            this.ErrorCount <- this.ErrorCount + 1
+            AstError.AsResult (message, path)
+
+        /// <summary>
+        /// The items, up to the one after which the rule is over the budget: the items after it are not enumerated.
+        /// </summary>
+        /// <remarks>
+        /// <see cref="ValidationResult.collect"/> counts the errors of the items it is given only, whereas the budget is
+        /// that of the rule: the groups of fields that precede a group may have used it up, or nearly.
+        /// </remarks>
+        member this.WithinBudget (items : 'T seq) = items |> Seq.takeWhile (fun _ -> not this.IsOverBudget)
+
+        /// The path of a field selected under the field with the parent path
+        member _.PathOf (parent : ObjectTypePath voption, selection : SelectionInfo) =
+            let parentType = selection.FragmentOrParentType
+            let objectType =
+                if parentType.Kind = TypeKind.OBJECT then ValueSome parentType.Name else ValueNone
+            let key = struct (parent, objectType)
+            match paths.TryGetValue key with
+            | true, path -> path
+            | false, _ ->
+                let path = ObjectTypePath (parent, objectType)
+                paths.Add (key, path)
+                path
+
+        /// A number that two fields share when they have the same name and arguments
+        member _.SignatureOf (field : Field) =
+            match fieldSignatures.TryGetValue field with
+            | true, signature -> signature
+            | false, _ ->
+                // The order of arguments carries no meaning, so the same arguments in another order share a number. The
+                // fields of an input object are in a map, which is ordered already
+                let arguments =
+                    field.Arguments
+                    |> List.sortWith (fun first second -> String.CompareOrdinal (first.Name, second.Name))
+                let key = struct (field.Name, arguments)
+                let signature =
+                    match signatures.TryGetValue key with
+                    | true, signature -> signature
+                    | false, _ ->
+                        let signature = signatures.Count
+                        signatures.Add (key, signature)
+                        signature
+                fieldSignatures.Add (field, signature)
+                signature
+
+    /// How a field conflicts with an earlier one, if it does
+    [<Struct; RequireQualifiedAccess; NoEquality; NoComparison>]
+    type private Conflict =
+        | Nothing
+        /// Both select the same field and differ in its arguments only, such as `x: name(a: 1)` beside `x: name(a: 2)`
+        | InArguments of sameName : SelectionInfo
+        /// The earlier one selects another field
+        | InField of otherName : SelectionInfo
+
+    /// The conflict of the field of this name with the one found for it. A pattern of more than one case can't return a
+    /// struct, so the kinds of conflict are the cases of a struct behind a pattern of one case, which allocates nothing
+    let private (|Classified|) struct (name : string, conflicting : IndexedField voption) =
+        match conflicting with
+        | ValueNone -> Conflict.Nothing
+        | ValueSome { Field = other } when String.Equals (other.Field.Name, name, StringComparison.Ordinal) -> Conflict.InArguments other
+        | ValueSome { Field = other } -> Conflict.InField other
+
+    /// <summary>
+    /// Reports the fields, all with one response name, that can be of the same object as an earlier one but select another
+    /// field or other arguments.
+    /// </summary>
+    /// <remarks>
+    /// Fields with the same name and arguments under the same object types are interchangeable here, so each such kind of
+    /// field is compared once with the earlier kinds, and reported once. Comparing every pair of fields instead grows
+    /// quadratically with the number of times a field is selected, and so does comparing a kind with every earlier kind,
+    /// so the earlier kinds are indexed by their paths, see <see cref="EarlierFields"/>.
+    /// </remarks>
+    let private fieldsMustBeIdentical (state : FieldMergingState) (fields : struct (SelectionInfo * ObjectTypePath)[]) =
+        let signatureOf struct (field : SelectionInfo, _ : ObjectTypePath) = state.SignatureOf field.Field
+
+        let haveOneSignature () =
+            let first = signatureOf fields[0]
+            fields |> Array.forall (fun field -> signatureOf field = first)
+        // The signatures are found only up to the first one that differs, and after it as far as the budget lets the rule
+        // go: the fields of a document that already has too many errors are not numbered at all
+        if state.IsOverBudget || haveOneSignature () then
+            Success
+        else
+            // Not sized, as a HashSet takes no capacity in the netstandard2.0 build
+            let kinds = HashSet<struct (ObjectTypePath * int)> ()
+            let earlier = EarlierFields ()
+            fields
+            |> state.WithinBudget
+            |> ValidationResult.collect (fun (struct (field, path) as selected) ->
+                let signature = signatureOf selected
+                if not (kinds.Add (struct (path, signature))) then
+                    Success
                 else
-                    pairsCanMerge
+                    let objectTypes = path.ToImmutableArray ()
+                    let conflicting = earlier.FindConflict (objectTypes, signature)
+                    earlier.Add (field, objectTypes, signature)
+                    match struct (field.Field.Name, conflicting) with
+                    | Classified Conflict.Nothing -> Success
+                    | Classified (Conflict.InArguments other) ->
+                        state.Report (
+                            $"Field name or alias '%s{other.AliasOrName}' refers to field '%s{other.Field.Name}' two times, but each reference has different argument sets.",
+                            other.Path
+                        )
+                    | Classified (Conflict.InField other) ->
+                        state.Report (
+                            $"Field name or alias '%s{other.AliasOrName}' is referring to fields '%s{other.Field.Name}' and '%s{field.Field.Name}', but they are different fields in the scope of the parent type.",
+                            other.Path
+                        ))
+
+    /// The return type that stands for every object, interface and union type in the shape of a response
+    let private compositeShape = {
+        Kind = TypeKind.OBJECT
+        Name = ValueNone
+        Description = ValueNone
+        OfType = ValueNone
+    }
+
+    /// <summary>
+    /// What fields with one response name must share of their return types: the lists and non-null wrappers, and the type
+    /// of a leaf.
+    /// </summary>
+    /// <remarks>
+    /// Which composite type a field returns does not matter here, only what the fields select from it: fields of different
+    /// object types are never of the same object, so they can return different types of the same shape.
+    /// </remarks>
+    let rec private responseShape (typeRef : IntrospectionTypeRef) =
+        match typeRef.Kind with
+        | TypeKind.NON_NULL
+        | TypeKind.LIST when typeRef.OfType.IsSome -> { typeRef with OfType = ValueSome (responseShape typeRef.OfType.Value) }
+        | TypeKind.OBJECT
+        | TypeKind.INTERFACE
+        | TypeKind.UNION -> compositeShape
+        | _ -> typeRef
+
+    /// Whether two fields return the same type. The schema has one reference for the type of each field, so most comparisons
+    /// end at the reference instead of going through the type.
+    let private returnSameType (first : SelectionInfo) (second : SelectionInfo) =
+        match first.FieldType, second.FieldType with
+        | ValueSome first, ValueSome second -> obj.ReferenceEquals (first, second) || first = second
+        | ValueNone, ValueNone -> true
+        | _ -> false
+
+    /// <summary>
+    /// Checks fields that share a response name, and then the fields they select, all together.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Checking them as one group covers every pair of them, and every field of the document is in one group only, so the
+    /// rule does not revisit the fields however deep fields with the same response name are nested.
+    /// </para>
+    /// <para>
+    /// The groups are checked one after another, and the errors of all of them count against the number that the rule
+    /// reports: a group reports no more once its errors and those of the groups before it are more than that number, rather
+    /// than as many as it would report on its own.
+    /// </para>
+    /// <para>
+    /// The rule does not look at the fields under a field whose response name is selected once, although they can conflict
+    /// with each other: documents in which they do have always been accepted, such as one that selects <c>id</c> from two
+    /// types of a union when only one of them has a non-null <c>id</c>. Fields that return different composite types have
+    /// always been rejected instead, so all the fields under them are checked.
+    /// </para>
+    /// </remarks>
+    /// <param name="state">The state of the rule for the document.</param>
+    /// <param name="checksSingleFields">Whether the fields under a field with a response name of its own are checked.</param>
+    /// <param name="fields">The fields that share a response name.</param>
+    let rec private fieldsCanMerge (state : FieldMergingState) (checksSingleFields : bool) (fields : struct (SelectionInfo * ObjectTypePath)[]) =
+        let struct (first, _) = fields[0]
+        if state.IsOverBudget then
+            Success
+        elif fields |> Array.forall (fun struct (field, _) -> returnSameType first field) then
+            // Fields that return one type are of one shape, so there is nothing to group
+            let identical = fieldsMustBeIdentical state fields
+            if
+                state.IsOverBudget
+                || fields |> Array.forall (fun struct (field, _) -> field.SelectionSet.IsEmpty)
+            then
+                identical
+            else
+                identical @@ selectionSetsCanMerge state checksSingleFields fields
+        else
+            // Only the selections of fields of one shape are merged, so those of different shapes are checked apart
+            let fieldsByShape = fields.ToLookup (fun struct (field, _) -> field.FieldType |> ValueOption.map responseShape)
+            let sameShape =
+                fieldsByShape
+                |> Seq.skip 1
+                |> state.WithinBudget
+                |> ValidationResult.collect (fun _ ->
+                    state.Report (
+                        $"Field name or alias '%s{first.AliasOrName}' appears two times, but they do not have the same return types in the scope of the parent type.",
+                        first.Path
+                    ))
+            let identical = fieldsMustBeIdentical state fields
+            let selected =
+                fieldsByShape
+                |> state.WithinBudget
+                |> ValidationResult.collect (fun fieldsOfShape ->
+                    let struct (first, _) = Seq.head fieldsOfShape
+                    let returnDifferentTypes =
+                        fieldsOfShape
+                        |> Seq.exists (fun struct (field, _) -> not (returnSameType first field))
+                    selectionSetsCanMerge state (checksSingleFields || returnDifferentTypes) fieldsOfShape
+                )
+            // Joins the three results with one collector, which is faster than a chain of @@
+            let mutable errors = ListCollector<GQLProblemDetails> ()
+            match sameShape with
+            | ValidationError reported -> errors.AddMany reported
+            | Success -> ()
+            match identical with
+            | ValidationError reported -> errors.AddMany reported
+            | Success -> ()
+            match selected with
+            // The last list is linked rather than copied
+            | ValidationError reported -> ValidationError (errors.AddManyAndClose reported)
+            | Success ->
+                match errors.Close () with
+                | [] -> Success
+                | reported -> ValidationError reported
+
+    /// Checks the fields that the fields select, all together
+    and private selectionSetsCanMerge
+        (state : FieldMergingState)
+        (checksSingleFields : bool)
+        (fields : struct (SelectionInfo * ObjectTypePath) seq)
+        =
+        seq {
+            for struct (field, path) in fields do
+                for selection in field.SelectionSet -> struct (selection, state.PathOf (ValueSome path, selection))
+        }
+        |> selectionsCanMerge state checksSingleFields
+
+    /// Checks the fields of the selections that share a response name
+    and private selectionsCanMerge
+        (state : FieldMergingState)
+        (checksSingleFields : bool)
+        (selections : struct (SelectionInfo * ObjectTypePath) seq)
+        =
+        selections.ToLookup ((fun struct (field, _) -> field.AliasOrName), StringComparer.Ordinal)
+        |> ValidationResult.collect (fun sameName ->
+            // A group of a lookup knows its size, so only the fields that are compared are copied to an array
+            if sameName.Count () > 1 then
+                fieldsCanMerge state checksSingleFields (Seq.toArray sameName)
+            elif checksSingleFields then
+                // The field has nothing to be compared with, but the fields that it selects may conflict with each other
+                selectionSetsCanMerge state checksSingleFields sameName
+            else
+                Success
+        )
+
+    /// The field selection merging rule, stopping once it has found more than the given number of errors.
+    let internal validateFieldSelectionMergingWithin (maxErrors : int) (ctx : ValidationContext) =
+        let state = FieldMergingState maxErrors
+        ctx.Definitions
+        |> ValidationResult.collect (fun def ->
+            match def.SelectionSet with
+            // A single selection has nothing to be merged with
+            | []
+            | [ _ ] -> Success
+            | selectionSet ->
+                selectionSet
+                |> Seq.map (fun selection -> struct (selection, state.PathOf (ValueNone, selection)))
+                |> selectionsCanMerge state false
         )
 
     let internal validateFieldSelectionMerging (ctx : ValidationContext) =
-        let compared = ComparedPairs ()
-        ctx.Definitions
-        |> ValidationResult.collect (fun def -> fieldsInSetCanMerge compared def.SelectionSet)
+        validateFieldSelectionMergingWithin DocumentLimitsDefaults.MaxValidationErrors ctx
 
     let rec private checkLeafFieldSelection (selection : SelectionInfo) =
         /// Checks that the field selects something below it if its type is composite, and nothing if it is a leaf,
@@ -4461,13 +4810,17 @@ module Ast =
                 | _ -> Success)
         literalErrors @@ uniquenessErrors
 
+    /// <summary>
+    /// The rules, in the order they run. Each of them stops collecting errors once it has found more than
+    /// <see cref="ErrorLimit"/> allows, the field selection merging rule included, which counts its errors itself.
+    /// </summary>
     let private allValidations = [
         validateFragmentsMustNotFormCycles
         validateOperationNameUniqueness
         validateLoneAnonymousOperation
         validateSubscriptionSingleRootField
         validateSelectionFieldTypes
-        validateFieldSelectionMerging
+        (fun ctx -> validateFieldSelectionMergingWithin (ErrorLimit.current ()) ctx)
         validateLeafFieldSelections
         validateArgumentNames
         validateArgumentUniqueness

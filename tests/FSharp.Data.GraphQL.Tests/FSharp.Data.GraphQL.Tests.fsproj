@@ -143,6 +143,7 @@
     <Compile Include="ValidationDoSTests\DocumentSizeTests.fs" />
     <Compile Include="ValidationDoSTests\ErrorLimitTests.fs" />
     <Compile Include="ValidationDoSTests\SharedFieldTests.fs" />
+    <Compile Include="ValidationDoSTests\FieldMergingTests.fs" />
     <Compile Include="ValidationDoSTests\InputValueTests.fs" />
     <Compile Include="ValidationDoSTests\OperationTests.fs" />
     <Compile Include="PlanningDoSTests\Common.fs" />
