@@ -159,11 +159,29 @@ services
 #### Limits of a WebSocket connection
 
 * A client message over `GraphQLTransportWSOptions.MaxReceiveMessageSize`, 4 MiB by default, closes the connection with `1009`.
+* At most `GraphQLTransportWSOptions.MaxActiveOperations` operations of a connection run at once, 100 by default. A further one is not executed: it gets an `error` message, while the others go on. Only subscriptions and operations with `@defer`, `@stream` or `@live` run beside each other. The server executes any other query or mutation to its end before it handles the next message of the connection.
 * While about 1 MiB of messages waits for a client to read them, the server starts no operation and sends no event for it, so a client that reads slowly still gets everything. A subscription ends with an `error` message once more than 65 536 of its events wait to be sent.
 * A client that never reads on keeps its connection until it leaves or the application stops. While 16 messages of the client wait to be handled, or after one over the size limit, the server does not read from the socket and cannot see the client leave: a client that then takes nothing of what waits for it for 2 minutes is disconnected. To end such connections earlier, set a keep-alive timeout, which must leave a slow client enough time to read what waits for it and to answer the ping that follows:
 
 ```fsharp
 services.Configure<WebSocketOptions> (fun (options : WebSocketOptions) -> options.KeepAliveTimeout <- TimeSpan.FromSeconds 30.0)
+```
+
+* A connection may stay open without doing anything, unless `GraphQLTransportWSOptions.IdleTimeout` is set. Then it is closed with `1000` once its client has sent no message for that long while none of its operations ran. Clients connect again when they need to: `graphql-ws` does with the next operation. A client that sends `ping` messages, such as `graphql-ws` with its `keepAlive` option, is not idle:
+
+```fsharp
+services.AddGraphQL<Root> (
+    Schema.executor,
+    rootFactory,
+    configure = (fun options -> {
+        options with
+            WebsocketOptions = {
+                options.WebsocketOptions with
+                    MaxActiveOperations = 20
+                    IdleTimeout = ValueSome (TimeSpan.FromMinutes 10.0)
+            }
+    })
+)
 ```
 
 ### Securing the WebSocket endpoint

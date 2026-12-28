@@ -1,6 +1,7 @@
 namespace FSharp.Data.GraphQL.Tests.AspNetCore
 
 open System
+open System.Threading.Tasks
 
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Types
@@ -417,6 +418,23 @@ module TestSchema =
                 )
             )
         )
+
+    /// Creates an executor whose field "slow" has its value only once the test sets it, while the field "fast" has one at once
+    let createGatedExecutor () : struct (TaskCompletionSource<string> * Executor<Root>) =
+        let slow = TaskCompletionSource<string> TaskCreationOptions.RunContinuationsAsynchronously
+        let slowValue () = async {
+            let! value = Async.AwaitTask slow.Task
+            return Some value
+        }
+        let query =
+            Define.Object<Root> (
+                name = "Query",
+                fields = [
+                    Define.Field ("fast", StringType, (fun _ (_ : Root) -> "fast"))
+                    Define.AsyncField ("slow", Nullable StringType, (fun _ (_ : Root) -> slowValue ()))
+                ]
+            )
+        struct (slow, Executor (Schema query :> ISchema<Root>, []))
 
     /// Creates an executor whose subscription "events" gets its events from the source
     let createExecutorWithSource (source : IObservable<obj>) =
