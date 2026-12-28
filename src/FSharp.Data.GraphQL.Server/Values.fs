@@ -937,6 +937,60 @@ type CoerceVariableInputContext = {
 /// The value of a field that the JSON object of a variable does not have.
 let private nullElement = JsonDocument.Parse("null").RootElement
 
+/// Tells that the text at the path inside a variable is not valid Unicode. JSON allows such text, as the lone surrogate "\uD800", and
+/// only reading it fails. It is an exception because the first such text rejects the whole variable: catching the failure of every
+/// item would make a long list of them expensive
+exception private UnreadableTextException of Path : FieldPath
+
+/// The paths of the texts in the JSON value that cannot be read, each with the exception that reading it throws
+let rec private findUnreadableTexts (path : FieldPath) (element : JsonElement) : struct (FieldPath * InvalidOperationException) seq =
+    let tryGetReadFailure (read : unit -> string | null) =
+        try
+            read () |> ignore
+            ValueNone
+        with :? InvalidOperationException as failure ->
+            ValueSome failure
+    seq {
+        match element.ValueKind with
+        | JsonValueKind.String ->
+            match tryGetReadFailure element.GetString with
+            | ValueSome failure -> struct (path, failure)
+            | ValueNone -> ()
+        | JsonValueKind.Array ->
+            yield!
+                element.EnumerateArray ()
+                |> Seq.mapi (fun i item -> findUnreadableTexts (box i :: path) item)
+                |> Seq.concat
+        | JsonValueKind.Object ->
+            for property in element.EnumerateObject () do
+                match tryGetReadFailure (fun () -> property.Name) with
+                | ValueSome failure ->
+                    struct (path, failure)
+                    // The name cannot be a part of the path
+                    yield! findUnreadableTexts path property.Value
+                | ValueNone -> yield! findUnreadableTexts (box property.Name :: path) property.Value
+        | _ -> ()
+    }
+
+/// How many texts that cannot be read are compared with the failure of a scalar. Every one of them costs an exception, so the 1 MiB
+/// that the variables of a request may take by default would keep the server busy for more than a second
+let [<Literal>] private MaxComparedTexts = 100
+
+/// Coerces a value with the function of a scalar, which reads the text itself, whatever it is made of. So the text is looked for only
+/// once the function has failed, and only in the value that it got. The function need not have read all of that value, so only the
+/// failure that reading the text causes is blamed on it: any other exception stays as it is, for masking and logging
+let private coerceScalarValue (path : FieldPath) (element : JsonElement) (coerceInput : InputParameterValue -> Result<obj, IGQLError list>) =
+    try
+        coerceInput (InputParameterValue.Variable element)
+    with :? InvalidOperationException as failure ->
+        let cause =
+            findUnreadableTexts path element
+            |> Seq.truncate MaxComparedTexts
+            |> Seq.vtryFind (fun struct (_, readFailure) -> String.Equals (failure.Message, readFailure.Message, StringComparison.Ordinal))
+        match cause with
+        | ValueSome struct (path, _) -> raise (UnreadableTextException path)
+        | ValueNone -> reraise ()
+
 let rec internal coerceVariableValue (ctx : CoerceVariableContext, inputContext : InputExecutionContextProvider) : Result<obj, IGQLError list> =
 
     //let {
@@ -981,7 +1035,8 @@ let rec internal coerceVariableValue (ctx : CoerceVariableContext, inputContext 
             createNullError ctx.OriginalTypeDef
         else
             let result =
-                scalarDef.CoerceInput (InputParameterValue.Variable ctx.Input)
+                scalarDef.CoerceInput
+                |> coerceScalarValue ctx.InputObjectPath ctx.Input
                 |> explainRefusal scalarDef
             match result with
             | Ok null when ctx.IsNullable -> Ok null
@@ -1082,7 +1137,11 @@ let rec internal coerceVariableValue (ctx : CoerceVariableContext, inputContext 
         | _ when ctx.Input.ValueKind = JsonValueKind.Null ->
             createVariableCoercionError $"A variable '$%s{ctx.VarDef.Name}' expected value of type '%s{enumDef.Name}!', but no value was found."
         | _ when ctx.Input.ValueKind = JsonValueKind.String ->
-            let value = ctx.Input.GetString ()
+            let value =
+                try
+                    ctx.Input.GetString ()
+                with :? InvalidOperationException ->
+                    raise (UnreadableTextException ctx.InputObjectPath)
             match
                 enumDef.Options
                 |> Array.tryFind (fun o -> o.Name.Equals (value, StringComparison.InvariantCultureIgnoreCase))
@@ -1094,7 +1153,8 @@ let rec internal coerceVariableValue (ctx : CoerceVariableContext, inputContext 
         if ctx.Input.ValueKind = JsonValueKind.Null then
             createNullError ctx.OriginalTypeDef
         else
-            match customDef.CoerceInput inputContext (InputParameterValue.Variable ctx.Input) ImmutableDictionary.Empty with
+            let coerceInput input = customDef.CoerceInput inputContext input ImmutableDictionary.Empty
+            match coerceInput |> coerceScalarValue ctx.InputObjectPath ctx.Input with
             | Ok null when ctx.IsNullable -> Ok null
             // TODO: Capture position in the JSON document
             | Ok null -> createNullError ctx.OriginalTypeDef
@@ -1107,6 +1167,24 @@ let rec internal coerceVariableValue (ctx : CoerceVariableContext, inputContext 
 and private coerceVariableInputObject (ctx : CoerceVariableInputContext, getInputContext : InputExecutionContextProvider) =
     match ctx.Input.ValueKind with
     | JsonValueKind.Object -> result {
+        // The specification refuses an entry that no field of the type has the name of, as validation does for a literal. All
+        // of them are reported, along with the errors of the fields that the type has. They come first, because a name that is not
+        // valid Unicode, which is the only thing that can fail here, would also fail the lookup of the fields
+        let unknownFieldErrors =
+            try
+                [
+                    for property in ctx.Input.EnumerateObject () do
+                        if not (ctx.ObjectDef.Fields |> Array.exists (fun field -> property.NameEquals field.Name)) then
+                            CoercionError.Create (
+                                inputSource = InputSource.Variable ctx.VarDef,
+                                message = $"A field '%s{property.Name}' is not defined in input object '%s{ctx.ObjectDef.Name}'.",
+                                path = (box property.Name) :: ctx.InputObjectPath,
+                                fieldErrorDetails = { ObjectDef = ctx.OriginalObjectDef; FieldDef = ValueNone }
+                            )
+                ]
+            with :? InvalidOperationException ->
+                raise (UnreadableTextException ctx.InputObjectPath)
+
         let mappedResult =
             ctx.ObjectDef.Fields
             |> Seq.vchoose (fun field ->
@@ -1137,19 +1215,6 @@ and private coerceVariableInputObject (ctx : CoerceVariableInputContext, getInpu
                     | ValueNone -> coerce nullElement
                     |> ValueSome)
             |> ImmutableDictionary.CreateRange
-
-        // The specification refuses an entry that no field of the type has the name of, as validation does for a literal. All
-        // of them are reported, along with the errors of the fields that the type has
-        let unknownFieldErrors = [
-            for property in ctx.Input.EnumerateObject () do
-                if not (ctx.ObjectDef.Fields |> Array.exists (fun field -> property.NameEquals field.Name)) then
-                    CoercionError.Create (
-                        inputSource = InputSource.Variable ctx.VarDef,
-                        message = $"A field '%s{property.Name}' is not defined in input object '%s{ctx.ObjectDef.Name}'.",
-                        path = (box property.Name) :: ctx.InputObjectPath,
-                        fieldErrorDetails = { ObjectDef = ctx.OriginalObjectDef; FieldDef = ValueNone }
-                    )
-        ]
 
         let! mapped =
             match splitObjectErrorsList mappedResult with
@@ -1185,43 +1250,10 @@ and private coerceVariableInputObject (ctx : CoerceVariableInputContext, getInpu
             )
         ]
 
-/// The path of the first text in the JSON value that cannot be read as a string, and the exception that reading it throws. JSON allows
-/// text that is not valid Unicode, such as the lone surrogate "\uD800", and only reading it fails
-let rec private tryFindUnreadableText (path : FieldPath) (element : JsonElement) : struct (FieldPath * InvalidOperationException) voption =
-    let tryGetReadFailure (read : unit -> string | null) =
-        try
-            read () |> ignore
-            ValueNone
-        with :? InvalidOperationException as failure ->
-            ValueSome failure
-    match element.ValueKind with
-    | JsonValueKind.String -> element.GetString |> tryGetReadFailure |> ValueOption.map (fun failure -> struct (path, failure))
-    | JsonValueKind.Array ->
-        element.EnumerateArray ()
-        |> Seq.mapi (fun i item -> tryFindUnreadableText (box i :: path) item)
-        |> Seq.vchoose id
-        |> Seq.vtryHead
-    | JsonValueKind.Object ->
-        element.EnumerateObject ()
-        |> Seq.vchoose (fun property ->
-            match tryGetReadFailure (fun () -> property.Name) with
-            | ValueSome failure -> ValueSome (struct (path, failure))
-            | ValueNone -> tryFindUnreadableText (box property.Name :: path) property.Value
-        )
-        |> Seq.vtryHead
-    | _ -> ValueNone
-
 /// Coerces the whole value of a variable
 let internal coerceVariable (ctx : CoerceVariableContext, inputContext : InputExecutionContextProvider) : Result<obj, IGQLError list> =
     try
         coerceVariableValue (ctx, inputContext)
-    // Scalars, custom ones included, read the text themselves, so it is searched only once something failed to read it. The first
-    // such text rejects the whole variable: catching an exception for every item would make a long list of them expensive
-    with :? InvalidOperationException as failure ->
-        match tryFindUnreadableText ctx.InputObjectPath ctx.Input with
-        // Only the failure that reading that text causes is blamed on it: any other exception, such as the one that a custom scalar
-        // throws for a value that is fine, must not be hidden by a text that happens to be in another place of the variable
-        | ValueSome struct (path, readFailure) when String.Equals (failure.Message, readFailure.Message, StringComparison.Ordinal) ->
-            let message = $"A variable '$%s{ctx.VarDef.Name}' contains text that is not valid Unicode."
-            Error [ CoercionError.Create (InputSource.Variable ctx.VarDef, message, path) ]
-        | _ -> reraise ()
+    with UnreadableTextException path ->
+        let message = $"A variable '$%s{ctx.VarDef.Name}' contains text that is not valid Unicode."
+        Error [ CoercionError.Create (InputSource.Variable ctx.VarDef, message, path) ]
