@@ -20,33 +20,45 @@ module private RedirectRules =
     /// 308 Permanent Redirect, which HttpStatusCode has no member for in netstandard2.0
     let private permanentRedirect = enum<HttpStatusCode> 308
 
-    /// <summary>
-    /// Whether a redirect of the status is followed. <c>307</c> and <c>308</c> send the request again as it is. The other ones
-    /// turn a <c>POST</c> request into a <c>GET</c> one without its query, so they are followed for a <c>GET</c> request only.
-    /// </summary>
-    let private isFollowed (statusCode : HttpStatusCode) (httpMethod : HttpMethod) =
-        match statusCode with
-        | HttpStatusCode.TemporaryRedirect -> true
-        | HttpStatusCode.MultipleChoices
-        | HttpStatusCode.Moved
-        | HttpStatusCode.Found
-        | HttpStatusCode.SeeOther -> httpMethod = HttpMethod.Get
-        | _ -> statusCode = permanentRedirect
+    /// What a response asks the client to do
+    [<Struct; RequireQualifiedAccess>]
+    type private Redirect =
+        /// Nothing: the response is no redirect, or does not say where to
+        | NotRedirected
+        /// <summary>To send the request again as it is, with <c>307</c> or <c>308</c></summary>
+        | SameRequest of Location : Uri
+        /// <summary>
+        /// To send a <c>GET</c> request, with <c>300</c> to <c>303</c>: a <c>POST</c> request would lose its query
+        /// </summary>
+        | GetRequest of Location : Uri
+
+    let private readRedirect (response : HttpResponseMessage) =
+        match response.StatusCode, response.Headers.Location with
+        | _, null -> Redirect.NotRedirected
+        | HttpStatusCode.TemporaryRedirect, location -> Redirect.SameRequest location
+        | statusCode, location when statusCode = permanentRedirect -> Redirect.SameRequest location
+        | (HttpStatusCode.MultipleChoices | HttpStatusCode.Moved | HttpStatusCode.Found | HttpStatusCode.SeeOther), location ->
+            Redirect.GetRequest location
+        | _ -> Redirect.NotRedirected
 
     /// <summary>
-    /// The address a response redirects to, unless the redirect is not followed. An address of another protocol than HTTP and
-    /// a downgrade from HTTPS to HTTP are not followed either, as an <see cref="HttpClient"/> follows neither.
+    /// The absolute address of a redirect from the source, unless it cannot be followed: an address of another protocol than
+    /// HTTP and a downgrade from HTTPS to HTTP cannot, as an <see cref="HttpClient"/> follows neither.
     /// </summary>
+    let private tryResolve (source : Uri) (location : Uri) : Uri voption =
+        // The address may be relative to the one of the request, which HttpClient has made absolute
+        let target = if location.IsAbsoluteUri then location else new Uri (source, location)
+        let isHttps = target.Scheme = Uri.UriSchemeHttps
+        let isDowngrade = source.Scheme = Uri.UriSchemeHttps && not isHttps
+        if (isHttps || target.Scheme = Uri.UriSchemeHttp) && not isDowngrade then ValueSome target else ValueNone
+
+    /// The address a response redirects the request to, unless the redirect is not followed
     let tryGetTarget (request : HttpRequestMessage) (response : HttpResponseMessage) : Uri voption =
-        match response.Headers.Location with
-        | null -> ValueNone
-        | _ when not (isFollowed response.StatusCode request.Method) -> ValueNone
-        | location ->
-            // The address may be relative to the one of the request, which HttpClient has made absolute
-            let target = if location.IsAbsoluteUri then location else new Uri (request.RequestUri, location)
-            let isHttps = target.Scheme = Uri.UriSchemeHttps
-            let isDowngrade = request.RequestUri.Scheme = Uri.UriSchemeHttps && not isHttps
-            if (isHttps || target.Scheme = Uri.UriSchemeHttp) && not isDowngrade then ValueSome target else ValueNone
+        match readRedirect response with
+        | Redirect.NotRedirected -> ValueNone
+        | Redirect.GetRequest _ when request.Method <> HttpMethod.Get -> ValueNone
+        | Redirect.SameRequest location
+        | Redirect.GetRequest location -> location |> tryResolve request.RequestUri
 
     /// Whether two addresses have the same scheme, host and port, the host compared with the scope of an IPv6 address
     let isSameOrigin (first : Uri) (second : Uri) =
@@ -94,6 +106,9 @@ type internal RedirectHandler
     /// nor its address, so in a browser the redirects are left to it, under its CORS rules.
     /// </summary>
     static member CreateHttpClient () =
+        // What OperatingSystem.IsBrowser checks, which netstandard2.0 does not have: whether the client runs as WebAssembly in
+        // a browser. Its HttpClientHandler sends with fetch, which, told not to follow redirects, gives a response without the
+        // status and the Location of the redirect, so this handler would have nothing to follow
         if RuntimeInformation.IsOSPlatform (OSPlatform.Create "BROWSER") then
             new HttpClient ()
         else

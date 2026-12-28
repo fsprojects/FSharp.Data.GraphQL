@@ -14,7 +14,7 @@ open Microsoft.Net.Http.Headers
 open Xunit
 
 open FSharp.Data.GraphQL
-open FSharp.Data.GraphQL.IntegrationTests.CsrfPreventionTests
+open FSharp.Data.GraphQL.IntegrationTests.ClientRequests
 
 [<Literal>]
 let private FirstUrl = "http://first.example/graphql"
