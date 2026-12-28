@@ -4,6 +4,7 @@ open System
 open System.Collections.Immutable
 open System.Net.Mime
 open Microsoft.AspNetCore.Http
+open Microsoft.Extensions.Options
 open Microsoft.Extensions.Primitives
 open Microsoft.Net.Http.Headers
 
@@ -117,6 +118,108 @@ module internal CsrfPrevention =
     /// between processes for a case-insensitive comparer, and the message must not change with it
     let private joinSorted (names : string seq) =
         String.Join (", ", names |> Seq.sortWith (fun first second -> String.CompareOrdinal (first, second)))
+
+    /// The headers that a browser adds to a request itself or lets a page of another site set without a CORS preflight
+    let private headersWithoutPreflight =
+        ImmutableHashSet.Create (
+            StringComparer.OrdinalIgnoreCase,
+            HeaderNames.Accept,
+            HeaderNames.AcceptCharset,
+            HeaderNames.AcceptEncoding,
+            HeaderNames.AcceptLanguage,
+            HeaderNames.AccessControlRequestHeaders,
+            HeaderNames.AccessControlRequestMethod,
+            HeaderNames.Authorization,
+            HeaderNames.CacheControl,
+            HeaderNames.Connection,
+            HeaderNames.ContentLanguage,
+            HeaderNames.ContentLength,
+            HeaderNames.ContentType,
+            HeaderNames.Cookie,
+            "Cookie2",
+            HeaderNames.Date,
+            HeaderNames.DNT,
+            HeaderNames.Expect,
+            HeaderNames.Host,
+            HeaderNames.IfModifiedSince,
+            HeaderNames.IfNoneMatch,
+            HeaderNames.KeepAlive,
+            "Last-Event-ID",
+            HeaderNames.Origin,
+            HeaderNames.Pragma,
+            "Priority",
+            "Purpose",
+            HeaderNames.Range,
+            HeaderNames.Referer,
+            HeaderNames.SetCookie,
+            HeaderNames.TE,
+            HeaderNames.Trailer,
+            HeaderNames.TransferEncoding,
+            HeaderNames.Upgrade,
+            HeaderNames.UpgradeInsecureRequests,
+            HeaderNames.UserAgent,
+            HeaderNames.Via,
+            // Android WebView adds it to requests on its own
+            HeaderNames.XRequestedWith,
+            // Chromium adds it to a request that it has intervened in, and its older versions let a page set it
+            "Intervention",
+            // Chromium adds them to the requests of elements with an attributionsrc attribute, such as an image of any page
+            "Attribution-Reporting-Eligible",
+            "Attribution-Reporting-Support",
+            // A browser adds them to the requests that it has a compression dictionary for
+            "Available-Dictionary",
+            "Dictionary-ID",
+            // Client hints, which the Fetch standard has safelisted
+            "Device-Memory",
+            "DPR",
+            "Downlink",
+            "ECT",
+            "RTT",
+            "Save-Data",
+            "Viewport-Width",
+            "Width"
+        )
+
+    /// Whether the text is the name of an HTTP header: a token, as the name of a header parameter is
+    let private isHeaderName (headerName : string) =
+        match NameValueHeaderValue.TryParse (StringSegment headerName) with
+        // A name that is cut short by a value or by white space is not a token
+        | true, parameter -> parameter.Name.Equals (headerName, StringComparison.Ordinal)
+        | false, _ -> false
+
+    /// Whether a request to another site can carry the header without a CORS preflight, so that the header does not tell a
+    /// request a browser preflighted from a forged one
+    let private canBeSentWithoutPreflight (headerName : string) =
+        headersWithoutPreflight.Contains headerName
+        || headerName.StartsWith ("Proxy-", StringComparison.OrdinalIgnoreCase)
+        || headerName.StartsWith ("Sec-", StringComparison.OrdinalIgnoreCase)
+
+    /// <summary>
+    /// Throws <see cref="OptionsValidationException"/> when a configured request header is not an HTTP header name, which
+    /// no client could send, or does not make a browser preflight the request that carries it, as such a header would let
+    /// a forged request through.
+    /// </summary>
+    let validateRequestHeaders (optionsType : Type) (options : CsrfPreventionOptions voption) =
+        match options with
+        | ValueNone -> ()
+        | ValueSome csrfPrevention ->
+            let invalid =
+                csrfPrevention.RequestHeaders
+                |> Seq.filter (isHeaderName >> not)
+                |> Seq.map (fun headerName -> $"'{headerName}'")
+                |> joinSorted
+            if invalid.Length > 0 then
+                let message = $"The CSRF prevention request headers must be HTTP header names, but these are not: {invalid}."
+                raise (OptionsValidationException (Options.DefaultName, optionsType, [ message ]))
+            // None of them is empty, as an empty name is not valid
+            let unsuitable =
+                csrfPrevention.RequestHeaders
+                |> Seq.filter canBeSentWithoutPreflight
+                |> joinSorted
+            if unsuitable.Length > 0 then
+                let message =
+                    $"The CSRF prevention request headers must make a browser preflight the requests that carry them, but a browser sends these without a preflight: {unsuitable}."
+                raise (OptionsValidationException (Options.DefaultName, optionsType, [ message ]))
 
     /// The part of the error message of a blocked request that does not depend on the options
     let private contentTypeAdvice =

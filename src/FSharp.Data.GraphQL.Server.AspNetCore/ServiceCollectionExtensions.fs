@@ -74,6 +74,7 @@ module ServiceCollectionExtensions =
                     | null -> options
                     | _ -> configure.Invoke options
                 validateRequestLimits options
+                CsrfPrevention.validateRequestHeaders typeof<GraphQLOptions<'Root>> options.CsrfPrevention
                 options
 
             services
