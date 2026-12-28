@@ -2,6 +2,7 @@ module internal FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketConnectionTests.Co
 
 open System
 open System.Collections.Concurrent
+open System.Collections.Generic
 open System.Diagnostics
 open System.IO
 open System.Net.WebSockets
@@ -485,6 +486,9 @@ let withConnectionInitHandler (handler : ConnectionInitHandler) (options : Graph
     options with
         WebsocketOptions = { options.WebsocketOptions with ConnectionInitHandler = ValueSome handler }
 }
+
+/// The extensions of an error with a value that the serializer cannot write, as an application may put one into them by mistake
+let unserializableExtensions () = Dictionary<string, obj> (dict [ "handler", box typeof<Root> ], StringComparer.Ordinal)
 
 /// Counts the operations that a connection executes
 let countingOperations () =
