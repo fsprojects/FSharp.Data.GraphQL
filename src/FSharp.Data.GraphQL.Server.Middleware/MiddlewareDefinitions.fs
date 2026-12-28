@@ -1,7 +1,9 @@
 namespace FSharp.Data.GraphQL.Server.Middleware
 
+open System
 open System.Collections.Generic
 open System.Collections.Immutable
+open System.Reflection
 open FSharp.Data.GraphQL.Shared
 open FsToolkit.ErrorHandling
 
@@ -170,44 +172,66 @@ type IdentityNameResolver = ObjectDef -> string
 
 type internal LiveQueryMiddleware (identityNameResolver : IdentityNameResolver) =
 
-    let middleware (ctx : SchemaCompileContext) (next : SchemaCompileContext -> unit) =
-        let identity (identityName : string) (x : obj) = x.GetType().GetProperty(identityName).GetValue(x)
-        let project (fieldName : string) (x : obj) = x.GetType().GetProperty(fieldName).GetValue(x)
-        let makeSubscription id typeName fieldName : LiveFieldSubscription = {
-            Filter = (fun x y -> identity id x = identity id y)
-            Project = project fieldName
-            TypeName = typeName
+    // The property with the very name of the field comes first. A field is usually named in camel case after the property that
+    // holds its value, such as isMoon after IsMoon, so without such a property the case of the letters is ignored
+    let tryFindProperty (objectType : Type) (fieldName : string) =
+        // An indexer takes an argument, so it holds the value of no field. GetProperty would throw for overloaded ones
+        let properties =
+            objectType.GetProperties ()
+            |> Seq.where (fun property -> property.GetIndexParameters().Length = 0)
+
+        let tryFind (comparison : StringComparison) =
+            properties
+            |> Seq.vtryFind (fun property -> property.Name.Equals (fieldName, comparison))
+
+        tryFind StringComparison.Ordinal
+        |> ValueOption.orElseWith (fun () -> tryFind StringComparison.OrdinalIgnoreCase)
+
+    // The property of the type of the schema is found once. A published object can be of another type, such as a DTO,
+    // whose property is then found by its own type
+    let readProperty (objdef : ObjectDef) (fieldName : string) (propertyName : string) : obj -> obj =
+        let declared = tryFindProperty objdef.Type propertyName
+
+        fun source ->
+            let property =
+                match declared with
+                | ValueSome property when objdef.Type.IsInstanceOfType source -> ValueSome property
+                | _ -> tryFindProperty (source.GetType ()) propertyName
+
+            match property with
+            | ValueSome property -> property.GetValue source
+            | ValueNone ->
+                // Such as a field that computes its value: only a subscription of one's own can tell it from the object
+                raise (
+                    MissingMemberException (
+                        $"The type '%s{(source.GetType ()).FullName}' has no property for the live field '%s{objdef.Name}.%s{fieldName}', register a subscription for the field with its own projection"
+                    )
+                )
+
+    let makeSubscription (identityName : string) (objdef : ObjectDef) (fieldName : string) : LiveFieldSubscription =
+        let identity = readProperty objdef fieldName identityName
+
+        {
+            Filter = (fun x y -> identity x = identity y)
+            Project = readProperty objdef fieldName fieldName
+            TypeName = objdef.Name
             FieldName = fieldName
         }
-        let getObjDefs (def : FieldDef) =
-            let rec helper (acc : ObjectDef list) (def : TypeDef) =
-                match def with
-                | Object objdef ->
-                    if not (acc |> List.exists (fun x -> x.Name = objdef.Name)) then
-                        helper (objdef :: acc) objdef
-                    else
-                        acc
-                | Nullable innerdef -> helper acc innerdef
-                | List innerdef -> helper acc innerdef
-                | Union udef -> (udef.Options |> List.ofArray) @ acc
-                | _ -> []
-            helper [] def.TypeDef
-        ctx.Schema.Query.Fields
-        |> Map.toSeq
-        |> Seq.collect (snd >> getObjDefs)
-        |> Seq.map (fun objdef -> identityNameResolver objdef, objdef)
-        |> Seq.filter (fun (id, objdef) -> not (isNull (objdef.Type.GetProperty (id))))
-        |> Seq.collect (fun (id, objdef) ->
-            objdef.Fields
-            |> Map.toSeq
-            |> Seq.map (
-                snd
-                >> (fun fdef -> makeSubscription id objdef.Name fdef.Name)
-            ))
-        |> Seq.iter (fun x ->
-            if not (ctx.Schema.LiveFieldSubscriptionProvider.IsRegistered x.TypeName x.FieldName) then
-                ctx.Schema.LiveFieldSubscriptionProvider.Register x)
+
+    let middleware (ctx : SchemaCompileContext) (next : SchemaCompileContext -> unit) =
+        // The middlewares that follow can add types, so the types are looked at once all of them have run
         next ctx
+
+        let provider = ctx.Schema.LiveFieldSubscriptionProvider
+
+        for objdef in ctx.TypeMap.OfType<ObjectDef> () do
+            let identityName = identityNameResolver objdef
+
+            // The identity is looked for as it is read, so a type whose property is id is registered for Id too
+            if (tryFindProperty objdef.Type identityName).IsSome then
+                for fieldName in objdef.Fields.Keys do
+                    if not (provider.IsRegistered objdef.Name fieldName) then
+                        provider.Register (makeSubscription identityName objdef fieldName)
 
     interface IExecutorMiddleware with
         member _.CompileSchema = ValueSome middleware
