@@ -77,6 +77,9 @@ module ServiceCollectionExtensions =
                 CsrfPrevention.validateRequestHeaders typeof<GraphQLOptions<'Root>> options.CsrfPrevention
                 options
 
+            // Builds the options when the host starts, so that invalid ones stop the server instead of failing each request
+            services.AddOptions<GraphQLOptions<'Root>>().ValidateOnStart() |> ignore
+
             services
                 // We need this for output serialization purposes as we use <see href="IResult" />
                 // Surprisingly minimal APIs use Microsoft.AspNetCore.Http.Json.JsonOptions

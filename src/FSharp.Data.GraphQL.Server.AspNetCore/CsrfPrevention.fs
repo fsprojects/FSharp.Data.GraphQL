@@ -123,6 +123,7 @@ module internal CsrfPrevention =
     let private headersWithoutPreflight =
         ImmutableHashSet.Create (
             StringComparer.OrdinalIgnoreCase,
+            // Values:
             HeaderNames.Accept,
             HeaderNames.AcceptCharset,
             HeaderNames.AcceptEncoding,

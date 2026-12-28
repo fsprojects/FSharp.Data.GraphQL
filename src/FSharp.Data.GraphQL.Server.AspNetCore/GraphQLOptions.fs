@@ -69,8 +69,8 @@ type CsrfPreventionOptions = {
     /// executed.
     /// <para>
     /// Every name must make a browser preflight the request that carries it: a name that a browser sends without one, such
-    /// as <c>Content-Type</c>, <c>Origin</c> or any <c>Sec-</c> header, is rejected with an
-    /// <see cref="Microsoft.Extensions.Options.OptionsValidationException"/> when the options are built.
+    /// as <c>Content-Type</c>, <c>Origin</c> or any <c>Sec-</c> header, stops the server from starting with an
+    /// <see cref="Microsoft.Extensions.Options.OptionsValidationException"/>.
     /// </para>
     /// <para>
     /// Only the clients of the server may set it. A header that a proxy in front of the server adds to the requests it

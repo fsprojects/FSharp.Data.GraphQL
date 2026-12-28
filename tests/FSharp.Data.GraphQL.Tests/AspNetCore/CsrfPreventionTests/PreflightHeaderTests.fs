@@ -5,6 +5,7 @@ open System.Collections.Immutable
 open System.Net.Mime
 open System.Threading.Tasks
 open Microsoft.AspNetCore.Http
+open Microsoft.Extensions.Hosting
 open Microsoft.Extensions.Options
 open Microsoft.Extensions.Primitives
 open Microsoft.Net.Http.Headers
@@ -145,6 +146,22 @@ let ``A configured request header that is not an HTTP header name is rejected`` 
         )
 
     Assert.EndsWith ($"these are not: '{headerName}'.", error.Message, StringComparison.Ordinal)
+}
+
+[<Fact>]
+let ``A server with a configured request header a browser sends without a preflight does not start`` () : Task = task {
+    let builder = Host.CreateEmptyApplicationBuilder null
+    builder.Services.AddGraphQL<Root> (
+        TestSchema.executor,
+        (fun _ -> { RequestId = "test" }),
+        Func<_, _> (withRequestHeaders (ImmutableHashSet.Create HeaderNames.Origin))
+    )
+    |> ignore
+    use host = builder.Build ()
+
+    let! error = Assert.ThrowsAsync<OptionsValidationException> (fun () -> host.StartAsync TestContext.Current.CancellationToken)
+
+    Assert.EndsWith ($"sends these without a preflight: {HeaderNames.Origin}.", error.Message, StringComparison.Ordinal)
 }
 
 [<Fact>]
