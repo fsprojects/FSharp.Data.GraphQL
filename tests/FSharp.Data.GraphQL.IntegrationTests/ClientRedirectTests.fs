@@ -4,6 +4,7 @@ open System
 open System.IO
 open System.Net
 open System.Net.Http
+open System.Net.Mime
 open System.Text
 open System.Threading
 open System.Threading.Tasks
@@ -324,6 +325,74 @@ let ``The connection of a client keeps the headers of the caller from the server
     Assert.Equal<string> ([| ApiKey; ApiKey |], firstKeys)
     Assert.Equal<string> ([| "" |], secondKeys)
     Assert.Contains (HeroQuery, secondBody.Value, StringComparison.Ordinal)
+}
+
+/// Starts a server that reads every request with the delegate and redirects it to another server, which reads it too. What the
+/// two of them have read is in the order of the requests.
+let private startRedirectingServer (read : HttpContext -> Task<'Value>) = task {
+    let received = ResizeArray<'Value> ()
+    let! struct (destination, destinationUrl) =
+        startServer (fun context -> task {
+            let! value = read context
+            received.Add value
+            do! context.Response.WriteAsync (EmptyResponse, Encoding.UTF8)
+        })
+    let! struct (server, serverUrl) =
+        startServer (fun context -> task {
+            let! value = read context
+            received.Add value
+            context.Response.Redirect (destinationUrl.ToString (), permanent = false, preserveMethod = true)
+        })
+    return struct {| Server = server; ServerUrl = serverUrl; Destination = destination; Received = received |}
+}
+
+[<Fact>]
+let ``The connection of a client sends the file of an upload again to the server a real redirect leads to`` () : Task = task {
+    let! servers =
+        startRedirectingServer (fun context -> task {
+            let! form = context.Request.ReadFormAsync ()
+            use reader = new StreamReader (form.Files |> Seq.exactlyOne |> _.OpenReadStream())
+            return! reader.ReadToEndAsync ()
+        })
+    use _ = servers.Server
+    use _ = servers.Destination
+    use connection = new GraphQLClientConnection ()
+    use upload = createUpload ()
+    let request = {
+        createRequestWithApiKey UploadMutation with
+            ServerUrl = servers.ServerUrl.ToString ()
+            Variables = [| "file", box upload |]
+    }
+
+    use! response = GraphQLClient.sendMultipartRequestAsync CancellationToken.None connection request
+
+    Assert.Equal (HttpStatusCode.OK, response.StatusCode)
+    Assert.Equal<string> ([| FileContent; FileContent |], servers.Received)
+}
+
+[<Fact>]
+let ``The connection of a client keeps a header that the caller adds to the body from the server a real redirect leads to`` () : Task = task {
+    let! servers =
+        startRedirectingServer (fun context -> task {
+            use reader = new StreamReader (context.Request.Body)
+            let! body = reader.ReadToEndAsync ()
+            return struct (string context.Request.Headers[ApiKeyHeader], context.Request.ContentType, body)
+        })
+    use _ = servers.Server
+    use _ = servers.Destination
+    use connection = new GraphQLClientConnection ()
+    use content = new StringContent (HeroQuery, Encoding.UTF8, MediaTypeNames.Text.Plain)
+    let contentType = content.Headers.ContentType.ToString ()
+    content.Headers.Add (ApiKeyHeader, ApiKey)
+    use request = new HttpRequestMessage (HttpMethod.Post, servers.ServerUrl, Content = content)
+
+    use! response = connection.Invoker.SendAsync (request, CancellationToken.None)
+
+    Assert.Equal (HttpStatusCode.OK, response.StatusCode)
+    Assert.Equal<struct (string * string * string)> (
+        [| struct (ApiKey, contentType, HeroQuery); struct ("", contentType, HeroQuery) |],
+        servers.Received
+    )
 }
 
 [<Fact>]
