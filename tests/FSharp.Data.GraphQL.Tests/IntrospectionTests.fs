@@ -182,6 +182,164 @@ let ``Input field must be marked as nullable when its type is nullable and have 
         empty errors
         data |> equals (upcast expected)
 
+[<RequireQualifiedAccess>]
+type DesiredAttendanceMode =
+    | Local
+    | Remote
+    /// Not a value of the GraphQL enum
+    | Hybrid
+
+type InputAttendee = { UserId : string; AttendanceMode : DesiredAttendanceMode }
+
+let private desiredAttendanceModeType =
+    Define.Enum<DesiredAttendanceMode> (
+        "DesiredAttendanceMode",
+        [ Define.EnumValue ("LOCAL", DesiredAttendanceMode.Local); Define.EnumValue ("REMOTE", DesiredAttendanceMode.Remote) ]
+    )
+
+// The fields are declared out of alphabetical order, so a default value printed with sorted fields does not pass
+let private inputAttendeeType =
+    Define.InputObject<InputAttendee> (
+        "InputAttendee",
+        [
+            Define.Input ("userId", StringType)
+            Define.Input ("attendanceMode", desiredAttendanceModeType, defaultValue = DesiredAttendanceMode.Local)
+        ]
+    )
+
+[<Fact>]
+let ``Default values must be reported as GraphQL literals`` () =
+    let root =
+        Define.Object (
+            "Query",
+            [
+                Define.Field (
+                    "attend",
+                    StringType,
+                    "",
+                    [
+                        Define.Input ("attendee", inputAttendeeType, defaultValue = { UserId = "1"; AttendanceMode = DesiredAttendanceMode.Remote })
+                        Define.Input ("modes", ListOf desiredAttendanceModeType, defaultValue = [ DesiredAttendanceMode.Local; DesiredAttendanceMode.Remote ])
+                        Define.Input ("comment", StringType, defaultValue = "Say \"hi\"\n")
+                    ],
+                    fun _ _ -> ""
+                )
+            ]
+        )
+    // The JSON options of the default schema config serialize a union case as {"Case":"Local"}, which is not a GraphQL literal
+    let schema = Schema (root)
+    let query = """{
+      query: __type(name: "Query") { fields { args { name defaultValue } } }
+      attendee: __type(name: "InputAttendee") { inputFields { name defaultValue } }
+    }"""
+    let inputValue (name : string) (defaultValue : string) = NameValueLookup.ofList [ "name", upcast name; "defaultValue", upcast defaultValue ]
+    let expected =
+        NameValueLookup.ofList [
+            "query",
+            upcast NameValueLookup.ofList [
+                "fields",
+                upcast [
+                    NameValueLookup.ofList [
+                        "args",
+                        upcast [
+                            inputValue "attendee" "{userId: \"1\", attendanceMode: REMOTE}"
+                            inputValue "modes" "[LOCAL, REMOTE]"
+                            inputValue "comment" "\"Say \\\"hi\\\"\\n\""
+                        ]
+                    ]
+                ]
+            ]
+            "attendee",
+            upcast NameValueLookup.ofList [
+                "inputFields", upcast [ inputValue "userId" null; inputValue "attendanceMode" "LOCAL" ]
+            ]
+        ]
+    let result = sync <| Executor(schema).AsyncExecute (query, getMockInputContext)
+    ensureDirect result <| fun data errors ->
+        empty errors
+        data |> equals (upcast expected)
+
+type DefaultValueDotNetKind =
+    | FooBar = 0
+    | Baz = 1
+
+// The GraphQL names differ from the CLR names on purpose: a default value must be rendered with the GraphQL name
+let private defaultValueDotNetKindType =
+    Define.Enum (
+        "DefaultValueDotNetKind",
+        [ Define.EnumValue ("FOO_BAR", DefaultValueDotNetKind.FooBar); Define.EnumValue ("BAZ", DefaultValueDotNetKind.Baz) ]
+    )
+
+/// Asserts the default value that introspection reports for the only argument of a field.
+let private assertArgumentDefaultValue (expected : string) (argument : InputFieldDef) =
+    let root =
+        Define.Object ("Query", [ Define.Field ("onlyField", StringType, "The only field", [ argument ], (fun _ _ -> "Only value")) ])
+    let query = """{ __type(name: "Query") { fields { args { defaultValue } } } }"""
+    let argumentValue = NameValueLookup.ofList [ "defaultValue", upcast expected ]
+    let expected =
+        NameValueLookup.ofList [
+            "__type", upcast NameValueLookup.ofList [ "fields", upcast [ NameValueLookup.ofList [ "args", upcast [ argumentValue ] ] ] ]
+        ]
+    let result = sync <| Executor(Schema (root)).AsyncExecute (query, getMockInputContext)
+    ensureDirect result <| fun data errors ->
+        empty errors
+        data |> equals (upcast expected)
+
+[<Fact>]
+let ``Enum argument default value backed by an F# union is rendered as the GraphQL enum value name`` () =
+    Define.Input ("in", desiredAttendanceModeType, defaultValue = DesiredAttendanceMode.Remote)
+    |> assertArgumentDefaultValue "REMOTE"
+
+[<Fact>]
+let ``Enum argument default value backed by a .NET enum is rendered as the GraphQL enum value name`` () =
+    Define.Input ("in", defaultValueDotNetKindType, defaultValue = DefaultValueDotNetKind.FooBar)
+    |> assertArgumentDefaultValue "FOO_BAR"
+
+[<Fact>]
+let ``Nullable enum argument default value is rendered as the GraphQL enum value name`` () =
+    Define.Input ("in", Nullable desiredAttendanceModeType, defaultValue = Some DesiredAttendanceMode.Remote)
+    |> assertArgumentDefaultValue "REMOTE"
+
+/// Asserts that introspection reports no default value for the only argument of a field, and the given nullable type for it.
+let private assertPublishedAsNullable (kind : string) (typeName : string) (argument : InputFieldDef) =
+    let root =
+        Define.Object ("Query", [ Define.Field ("onlyField", StringType, "The only field", [ argument ], (fun _ _ -> "Only value")) ])
+    let schema = Schema (root)
+    let result = sync <| Executor(schema).AsyncExecute (inputFieldQuery, getMockInputContext)
+    let expected =
+        NameValueLookup.ofList [
+            "__type",
+            upcast NameValueLookup.ofList [
+                "fields",
+                upcast [
+                    NameValueLookup.ofList [
+                        "name", upcast "onlyField"
+                        "args",
+                        upcast [
+                            NameValueLookup.ofList [
+                                "name", upcast "in"
+                                "type", upcast NameValueLookup.ofList [ "kind", upcast kind; "name", upcast typeName ]
+                                "defaultValue", null
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ensureDirect result <| fun data errors ->
+        empty errors
+        data |> equals (upcast expected)
+
+[<Fact>]
+let ``Default value without a GraphQL literal must not be reported, and its non-null input must be published as nullable`` () =
+    Define.Input ("in", desiredAttendanceModeType, defaultValue = DesiredAttendanceMode.Hybrid)
+    |> assertPublishedAsNullable "ENUM" "DesiredAttendanceMode"
+
+[<Fact>]
+let ``Default text with half of a surrogate pair must not be reported, and its non-null input must be published as nullable`` () =
+    Define.Input ("in", StringType, defaultValue = string (char 0xD800))
+    |> assertPublishedAsNullable "SCALAR" "String"
+
 [<Fact>]
 let ``Introspection schema must be serializable back and forth using json`` () =
     let root = Define.Object("Query", [ Define.Field("onlyField", StringType) ])
