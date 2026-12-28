@@ -56,9 +56,9 @@ module GraphQLClient =
     /// </summary>
     /// <remarks>
     /// Only the requests a browser would send to another site without a CORS preflight need it: a <c>GET</c> request and a
-    /// multipart upload, which such a server rejects without it. A JSON request, which a browser preflights anyway, is sent
-    /// without it, so that a client hosted in a browser does not need the CORS policy of every server it calls to allow the
-    /// header.
+    /// multipart upload, which such a server, FSharp.Data.GraphQL.Server.AspNetCore by default, rejects without it. A JSON
+    /// request, which a browser preflights anyway, is sent without it, so that a client hosted in a browser does not need
+    /// the CORS policy of every server it calls to allow the header.
     /// </remarks>
     let private addPreflightHeader (connection : GraphQLClientConnection) (requestMessage : HttpRequestMessage) =
         let isDefaultHeader =

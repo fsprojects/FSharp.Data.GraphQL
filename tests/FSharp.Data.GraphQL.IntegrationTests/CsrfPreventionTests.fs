@@ -1,7 +1,9 @@
 module FSharp.Data.GraphQL.IntegrationTests.CsrfPreventionTests
 
+open System
 open System.Net
 open System.Net.Http
+open System.Net.Http.Headers
 open System.Net.Mime
 open System.Text
 open System.Threading
@@ -191,4 +193,57 @@ let ``The client sends no preflight header when its connection turns it off`` ()
     Assert.Equal (2, handler.Requests.Count)
     for request in handler.Requests do
         Assert.Empty (preflightValuesOf request)
+}
+
+/// A multipart file upload of the GraphQL multipart request specification, built without the GraphQL client
+let private createUploadContent () =
+    let content = new MultipartFormDataContent ()
+    content.Add (new StringContent ($"""{{"query":"{UploadMutation}","variables":{{"file":"hello"}}}}"""), MultipartRequestParts.Operations)
+    content.Add (new StringContent ("""{"0":["variables.file"]}"""), MultipartRequestParts.Map)
+    let file = new ByteArrayContent (Encoding.UTF8.GetBytes FileContent)
+    file.Headers.ContentType <- System.Net.Http.Headers.MediaTypeHeaderValue MediaTypeNames.Text.Plain
+    content.Add (file, "hello", "hello.txt")
+    content
+
+[<Fact>]
+let ``Server blocks a multipart file upload without a preflight header`` () : Task = task {
+    use httpClient = TestHosts.createIntegrationHttpClient ()
+    use content = createUploadContent ()
+
+    use! response = httpClient.PostAsync ("/", content)
+    let! body = response.Content.ReadAsStringAsync ()
+
+    Assert.Equal (HttpStatusCode.BadRequest, response.StatusCode)
+    Assert.Contains ("blocked as a potential Cross-Site Request Forgery (CSRF)", body, StringComparison.Ordinal)
+}
+
+[<Fact>]
+let ``Server executes a multipart file upload with a preflight header`` () : Task = task {
+    use httpClient = TestHosts.createIntegrationHttpClient ()
+    use content = createUploadContent ()
+    use request = new HttpRequestMessage (HttpMethod.Post, "/", Content = content)
+    request.Headers.Add (CsrfPreventionHeaders.GraphQLPreflight, "1")
+
+    use! response = httpClient.SendAsync request
+    let! body = response.Content.ReadAsStringAsync ()
+
+    Assert.Equal (HttpStatusCode.OK, response.StatusCode)
+    Assert.Contains (FileContent, body, StringComparison.Ordinal)
+}
+
+[<Fact>]
+let ``Server executes a multipart file upload the GraphQL client sends`` () : Task = task {
+    use httpClient = TestHosts.createIntegrationHttpClient ()
+    use connection = new GraphQLClientConnection (httpClient)
+    use upload = createUpload ()
+    let request = {
+        createRequest UploadMutation [| "file", box upload |] with
+            ServerUrl = TestHosts.integrationServerUrl
+    }
+
+    // The client throws on a status code other than success, so a blocked upload fails here
+    use! response = GraphQLClient.sendMultipartRequestAsync CancellationToken.None connection request
+    let! body = response.Content.ReadAsStringAsync ()
+
+    Assert.Contains (FileContent, body, StringComparison.Ordinal)
 }

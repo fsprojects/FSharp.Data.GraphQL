@@ -13,6 +13,7 @@ open System.Threading.Tasks
 open Microsoft.AspNetCore.Http
 open Microsoft.AspNetCore.Http.Features
 open Microsoft.Extensions.DependencyInjection
+open Microsoft.Extensions.Primitives
 open Xunit
 
 open FSharp.Data.GraphQL
@@ -149,11 +150,17 @@ let createConfiguredHandlerFor<'Handler when 'Handler :> GraphQLRequestHandler<R
     let handler = serviceProvider.GetRequiredService<GraphQLRequestHandler<Root>>()
     struct (handler, (handler :?> 'Handler), (ctx :> HttpContext), (scope :> IDisposable))
 
-/// <summary>Builds a handler as <see cref="createConfiguredHandlerFor"/> does, with the default options.</summary>
+/// <summary>
+/// Builds a handler as <see cref="createConfiguredHandlerFor"/> does, with the default options, for a request that the CSRF
+/// prevention lets through, as the tests that use it are not about the protection.
+/// </summary>
 let createHandlerFor<'Handler when 'Handler :> GraphQLRequestHandler<Root> and 'Handler : not struct>
     (configureRequest : HttpContext -> unit)
     : struct (GraphQLRequestHandler<Root> * 'Handler * HttpContext * IDisposable) =
-    createConfiguredHandlerFor<'Handler> id configureRequest
+    createConfiguredHandlerFor<'Handler> id (fun ctx ->
+        ctx.Request.Headers[CsrfPreventionHeaders.GraphQLPreflight] <- StringValues "1"
+        configureRequest ctx
+    )
 
 /// <summary>Builds a handler as <see cref="createHandlerFor"/> does, for a request with the given method and JSON body.</summary>
 let createHandler<'Handler when 'Handler :> GraphQLRequestHandler<Root> and 'Handler : not struct>

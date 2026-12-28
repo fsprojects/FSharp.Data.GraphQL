@@ -70,4 +70,54 @@ let send
 
 let sendWithDefaults method headers body = send id method headers body
 
+let withoutCsrfPrevention (options : GraphQLOptions<Root>) = { options with CsrfPrevention = ValueNone }
+
 let contentType (value : string) = struct (HeaderNames.ContentType, StringValues value)
+
+/// The preflight header that the GraphQL client of this repository sends
+let preflight = struct (CsrfPreventionHeaders.GraphQLPreflight, StringValues "1")
+
+/// The response body for a failure message, cut short so that a whole introspection result does not drown the message
+let private describe (body : JsonElement) =
+    let text = body.GetRawText ()
+    if text.Length <= 300 then
+        text
+    else
+        text.Substring (0, 300) + "…"
+
+/// Asserts that the handler refused to execute the request as a potential cross-site request forgery and returns the error message
+let assertBlocked (response : struct {| StatusCode : int; Body : JsonElement |}) =
+    Assert.Equal (StatusCodes.Status400BadRequest, response.StatusCode)
+    let hasData, _ = response.Body.TryGetProperty "data"
+    Assert.False (hasData, $"Expected a blocked request to produce no data, but got: {describe response.Body}")
+
+    match response.Body.TryGetProperty "errors" with
+    | true, errors ->
+        let error = Assert.Single (errors.EnumerateArray ())
+        let message = error.GetProperty("message").GetString()
+        Assert.Contains ("blocked as a potential Cross-Site Request Forgery (CSRF)", message, StringComparison.Ordinal)
+
+        // The code Apollo Server reports a blocked request with, which clients written for it may match
+        Assert.Equal (CsrfPrevention.BlockedRequestCode, error.GetProperty("extensions").GetProperty("code").GetString ())
+        message
+    | false, _ ->
+        fail $"Expected a GraphQL error explaining the block, but the response has no errors: {describe response.Body}"
+        ""
+
+/// Asserts that the handler executed the request and the response data carries the given root field
+let private assertExecuted (rootField : string) (response : struct {| StatusCode : int; Body : JsonElement |}) =
+    Assert.Equal (StatusCodes.Status200OK, response.StatusCode)
+    let hasErrors, _ = response.Body.TryGetProperty "errors"
+    Assert.False (hasErrors, $"Expected the request to be executed without errors, but got: {describe response.Body}")
+
+    match response.Body.TryGetProperty "data" with
+    | true, data ->
+        let hasRootField, _ = data.TryGetProperty rootField
+        Assert.True (hasRootField, $"Expected the data to contain '{rootField}', but got: {describe response.Body}")
+    | false, _ -> fail $"Expected the response to carry data, but got: {describe response.Body}"
+
+/// The operation the request bodies of these tests carry
+let assertOperationExecuted = assertExecuted "hero"
+
+/// What the handler answers a request without an operation with
+let assertIntrospectionExecuted = assertExecuted "__schema"

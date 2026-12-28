@@ -4,8 +4,8 @@ namespace FSharp.Data.GraphQL
 /// The names of the request headers that show a GraphQL server a browser would have sent the request only after a CORS preflight.
 /// </summary>
 /// <remarks>
-/// They are defined here, rather than in the client, so that the client that sends one and a server that checks for it share a
-/// single definition.
+/// They are defined here, rather than next to the server options that accept them, so that the client that sends one and
+/// the server that checks for it share a single definition.
 /// </remarks>
 [<RequireQualifiedAccess>]
 module CsrfPreventionHeaders =

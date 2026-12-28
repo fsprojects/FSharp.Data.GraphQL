@@ -520,7 +520,14 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
     }
 
     /// <summary>
-    /// Answers a CORS preflight instead of executing it, as it carries no operation.
+    /// Rejects a request a browser could have sent from a page of another site without a CORS preflight: a request with no
+    /// <c>Content-Type</c>, with one that is not a valid media type, or with <c>application/x-www-form-urlencoded</c>,
+    /// <c>multipart/form-data</c> or <c>text/plain</c>, whatever its method, that carries none of the
+    /// <see cref="CsrfPreventionOptions.RequestHeaders"/> with a non-empty value. Nothing is rejected when
+    /// <see cref="GraphQLOptions{Root}.CsrfPrevention"/> is <see cref="ValueNone"/>.
+    /// <para>
+    /// A CORS preflight carries no operation, so it is not to be executed either, whatever the options.
+    /// </para>
     /// </summary>
     /// <remarks>
     /// <see cref="HandleAsync"/> calls this before it reads the request, so an override of <see cref="HandleAsync"/> that
@@ -528,14 +535,35 @@ and [<AbstractClass>] GraphQLRequestHandler<'Root>
     /// </remarks>
     /// <returns>
     /// <see cref="Ok"/> when the request may be executed, or <see cref="Error"/> with the response to answer it with instead:
-    /// <c>204 No Content</c> for a CORS preflight.
+    /// <c>204 No Content</c> for a CORS preflight, or a <c>400 Bad Request</c> GraphQL response whose error explains how
+    /// to get through for a blocked request.
     /// </returns>
     member _.CheckCsrfPrevention () : Result<unit, IResult> =
+        match options.CurrentValue.CsrfPrevention with
         // An override of HandleAsync that dispatched a preflight would answer it with the introspection of the schema
-        if CsrfPrevention.isCorsPreflight ctx.Request then
-            Error (TypedResults.NoContent () :> IResult)
-        else
-            Ok ()
+        | _ when CsrfPrevention.isCorsPreflight ctx.Request -> Error (TypedResults.NoContent () :> IResult)
+        | ValueNone -> Ok ()
+        | ValueSome csrfPrevention ->
+            let request = ctx.Request
+            if
+                CsrfPrevention.isPreflightFreeContentType request.Headers.ContentType
+                && not (CsrfPrevention.hasAnyHeader request.Headers csrfPrevention.RequestHeaders)
+            then
+                // At the debug level: a page of another site decides how many such requests the browsers visiting it send
+                logger.LogDebug (
+                    "Blocked a {method} request with Content-Type '{contentType}' and no CSRF prevention header as a potential cross-site request forgery",
+                    request.Method,
+                    request.ContentType
+                )
+                let error =
+                    GQLProblemDetails.Create (
+                        CsrfPrevention.blockedRequestMessage csrfPrevention.RequestHeaders,
+                        extensions = CsrfPrevention.blockedRequestExtensions
+                    )
+                // No document has been read, so there is no document id to report
+                Error (TypedResults.BadRequest (GQLResponse.RequestError (0, [ error ])) :> IResult)
+            else
+                Ok ()
 
     /// Handle the request and return the result: the GraphQL response, or a problem details result
     /// (usually 400 or 413) when the request body cannot be read as a GraphQL request. Other status codes supplied

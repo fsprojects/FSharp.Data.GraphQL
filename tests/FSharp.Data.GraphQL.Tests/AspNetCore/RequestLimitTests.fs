@@ -10,8 +10,10 @@ open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Logging
 open Microsoft.Extensions.Options
+open Microsoft.Extensions.Primitives
 open Xunit
 
+open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Server.AspNetCore
 open FSharp.Data.GraphQL.Shared
 open FSharp.Data.GraphQL.Tests.AspNetCore.RequestBodyTests.Common
@@ -53,6 +55,8 @@ let private send (configureOptions : GraphQLOptions<Root> -> GraphQLOptions<Root
     let struct (handler, recorder, ctx, scope) =
         createConfiguredHandlerFor<RecordingHandler> configureOptions (fun ctx ->
             ctx.Request.Method <- HttpMethods.Post
+            // A multipart request gets through the CSRF prevention only with a preflight header
+            ctx.Request.Headers[CsrfPreventionHeaders.GraphQLPreflight] <- StringValues "1"
             ctx.Request
             |> if isMultipart then setMultipartOperations json else setJsonBody json
         )

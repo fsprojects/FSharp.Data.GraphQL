@@ -26,6 +26,7 @@ module ServiceCollectionExtensions =
         }
         MaxVariablesSize = GraphQLOptionsDefaults.MaxVariablesSize
         MaxExtensionsSize = GraphQLOptionsDefaults.MaxExtensionsSize
+        CsrfPrevention = ValueSome CsrfPreventionOptions.Default
     }
 
     /// Fails for options with a size limit that no request could meet
