@@ -19,23 +19,26 @@ let private monitorOf (services : IServiceProvider) = services.GetRequiredServic
 
 [<Fact>]
 let ``Configure of an application applies to the options`` () =
-    let services = ServiceCollection () |> addGraphQL id
-    services.Configure<GraphQLOptions<Root>> (fun (options : GraphQLOptions<Root>) -> options.SerializerOptions.MaxDepth <- 7)
-    |> ignore
-    use provider = services.BuildServiceProvider ()
+    use provider =
+        ServiceCollection ()
+        |> addGraphQL id
+        |> _.Configure<GraphQLOptions<Root>>(fun (options : GraphQLOptions<Root>) -> options.SerializerOptions.MaxDepth <- 7)
+        |> _.BuildServiceProvider()
 
-    Assert.Equal (7, (monitorOf provider).CurrentValue.SerializerOptions.MaxDepth)
+    let options = provider |> monitorOf |> _.CurrentValue
+
+    Assert.Equal (7, options.SerializerOptions.MaxDepth)
 
 [<Fact>]
 let ``Validate of an application applies to the options`` () =
     let services = ServiceCollection () |> addGraphQL id
     services
-        .AddOptions<GraphQLOptions<Root>>()
-        .Validate ((fun options -> options.ReadBufferSize > GraphQLOptionsDefaults.ReadBufferSize), "The buffer is too small")
+    |> _.AddOptions<GraphQLOptions<Root>>()
+    |> _.Validate((fun options -> options.ReadBufferSize > GraphQLOptionsDefaults.ReadBufferSize), "The buffer is too small")
     |> ignore
     use provider = services.BuildServiceProvider ()
 
-    let error = Assert.Throws<OptionsValidationException> (fun () -> (monitorOf provider).CurrentValue |> ignore)
+    let error = Assert.Throws<OptionsValidationException> (fun () -> provider |> monitorOf |> _.CurrentValue |> ignore)
 
     Assert.Equal ("The buffer is too small", Assert.Single error.Failures)
 
@@ -47,9 +50,12 @@ let ``Everything that is wrong with the options is reported at once`` () =
             MaxExtensionsSize = -1
             CsrfPrevention = ValueSome { RequestHeaders = ImmutableHashSet.Create ("X App", HeaderNames.Origin) }
     }
-    use provider = (ServiceCollection () |> addGraphQL configureOptions).BuildServiceProvider ()
+    use provider =
+        ServiceCollection ()
+        |> addGraphQL configureOptions
+        |> _.BuildServiceProvider()
 
-    let error = Assert.Throws<OptionsValidationException> (fun () -> (monitorOf provider).CurrentValue |> ignore)
+    let error = Assert.Throws<OptionsValidationException> (fun () -> provider |> monitorOf |> _.CurrentValue |> ignore)
 
     Assert.Collection (
         error.Failures,
@@ -65,9 +71,12 @@ let ``A configured request header without a name is reported with the other ones
         options with
             CsrfPrevention = ValueSome { RequestHeaders = ImmutableHashSet.Create (Unchecked.defaultof<string>, HeaderNames.Origin) }
     }
-    use provider = (ServiceCollection () |> addGraphQL configureOptions).BuildServiceProvider ()
+    use provider =
+        ServiceCollection ()
+        |> addGraphQL configureOptions
+        |> _.BuildServiceProvider()
 
-    let error = Assert.Throws<OptionsValidationException> (fun () -> (monitorOf provider).CurrentValue |> ignore)
+    let error = Assert.Throws<OptionsValidationException> (fun () -> provider |> monitorOf |> _.CurrentValue |> ignore)
 
     Assert.Collection (
         error.Failures,
@@ -92,7 +101,9 @@ let ``The indented options leave the serializer options of the application as th
     // Options that have been used cannot be changed
     serializerOptions.MakeReadOnly true
     use provider =
-        (ServiceCollection () |> addGraphQL (fun options -> { options with SerializerOptions = serializerOptions })).BuildServiceProvider ()
+        ServiceCollection ()
+        |> addGraphQL (fun options -> { options with SerializerOptions = serializerOptions })
+        |> _.BuildServiceProvider()
     let monitor = monitorOf provider
 
     let indented = monitor.Get(GraphQLOptions.IndentedOptionsName).SerializerOptions
@@ -103,25 +114,26 @@ let ``The indented options leave the serializer options of the application as th
 
 [<Fact>]
 let ``Configure of an application applies to the indented options`` () =
-    let services = ServiceCollection () |> addGraphQL id
-    services.Configure<GraphQLOptions<Root>> (fun (options : GraphQLOptions<Root>) -> options.SerializerOptions.MaxDepth <- 7)
-    |> ignore
-    use provider = services.BuildServiceProvider ()
+    use provider =
+        ServiceCollection ()
+        |> addGraphQL id
+        |> _.Configure<GraphQLOptions<Root>>(fun (options : GraphQLOptions<Root>) -> options.SerializerOptions.MaxDepth <- 7)
+        |> _.BuildServiceProvider()
 
-    let indented = (monitorOf provider).Get(GraphQLOptions.IndentedOptionsName).SerializerOptions
+    let indented = provider |> monitorOf |> _.Get(GraphQLOptions.IndentedOptionsName).SerializerOptions
 
     Assert.Equal (7, indented.MaxDepth)
 
 /// They are built for the trace log, after a request has been executed, when a failure would lose its response
 [<Fact>]
 let ``The indented options have no checks of their own`` () =
-    let services = ServiceCollection () |> addGraphQL id
-    services.AddSingleton<IValidateOptions<GraphQLOptions<Root>>> (
-        ValidateOptions<GraphQLOptions<Root>> (GraphQLOptions.IndentedOptionsName, (fun _ -> false), "Rejected")
-    )
-    |> ignore
-    use provider = services.BuildServiceProvider ()
+    let rejectIndented = ValidateOptions<GraphQLOptions<Root>> (GraphQLOptions.IndentedOptionsName, (fun _ -> false), "Rejected")
+    use provider =
+        ServiceCollection ()
+        |> addGraphQL id
+        |> _.AddSingleton<IValidateOptions<GraphQLOptions<Root>>>(rejectIndented)
+        |> _.BuildServiceProvider()
 
-    let indented = (monitorOf provider).Get(GraphQLOptions.IndentedOptionsName).SerializerOptions
+    let indented = provider |> monitorOf |> _.Get(GraphQLOptions.IndentedOptionsName).SerializerOptions
 
     Assert.True (indented.WriteIndented, "The indented options do not indent")
