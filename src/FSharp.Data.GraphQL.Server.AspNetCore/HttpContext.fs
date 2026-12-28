@@ -1,8 +1,6 @@
 [<AutoOpen>]
 module FSharp.Data.GraphQL.Server.AspNetCore.HttpContextExtensions
 
-open System.Collections.Generic
-open System.Collections.Immutable
 open System.IO
 open System.Runtime.CompilerServices
 open System.Text.Json
@@ -16,14 +14,20 @@ open FsToolkit.ErrorHandling
 type HttpContext with
 
     /// <summary>
-    /// Uses the <see cref="Json.ISerializer"/> to deserializes the entire body
-    /// of the <see cref="Microsoft.AspNetCore.Http.HttpRequest"/> asynchronously into an object of type 'T.
+    /// Uses the serializer options of <see cref="IGraphQLOptions"/> to deserialize the body of the
+    /// <see cref="Microsoft.AspNetCore.Http.HttpRequest"/> asynchronously into an object of type 'T.
+    /// A multipart or URL-encoded form request carries the JSON in its <c>operations</c> field,
+    /// as the GraphQL multipart request specification defines. The body of a form request without that field is taken for the JSON.
     /// </summary>
+    /// <remarks>
+    /// A body that is not JSON of the expected shape is answered with a 400 problem details result. The result never repeats the
+    /// body. It quotes at most the first 256 characters of the reason the deserializer gives, because such a reason can name parts
+    /// of the body.
+    /// </remarks>
     /// <typeparam name="'T">Type to deserialize to</typeparam>
+    /// <param name="expectedJson">An example of the expected JSON, which a 400 result shows the client.</param>
     /// <returns>
-    /// Returns a <see cref="System.Threading.Tasks.Task{T}"/>Deserialized object or
-    /// <see cref="ProblemDetails">ProblemDetails</see> as <see cref="IResult">IResult</see>
-    /// if a body could not be deserialized.
+    /// The deserialized object, or the problem details <see cref="IResult"/> that tells why the body could not be deserialized.
     /// </returns>
     [<Extension>]
     member ctx.TryBindJsonAsync<'T>(expectedJson : string) = taskResult {
@@ -35,7 +39,7 @@ type HttpContext with
                 task {
                     if request.HasFormContentType then
                         let! form = request.ReadFormAsync(ctx.RequestAborted)
-                        match form.TryGetValue("operations") with
+                        match form.TryGetValue(RequestBody.OperationsField) with
                         | true, values when values.Count > 0 ->
                             let bytes = System.Text.Encoding.UTF8.GetBytes(values[0])
                             return new MemoryStream(bytes) :> Stream
@@ -48,28 +52,6 @@ type HttpContext with
                 }
 
             return! JsonSerializer.DeserializeAsync<'T>(jsonStream, serializerOptions, ctx.RequestAborted)
-        with :? JsonException ->
-            let body = request.Body
-            body.Seek(0, SeekOrigin.Begin) |> ignore
-            let reader = new StreamReader(body)
-            let! body = reader.ReadToEndAsync()
-            let message = "Expected JSON similar to value in 'expected', but received value as in 'received'"
-
-            let extensions =
-                seq {
-                    KeyValuePair("expected", (expectedJson :> obj))
-                    KeyValuePair("received", (body :> obj))
-                }
-                |> ImmutableDictionary.CreateRange
-
-            let problem =
-                Results.Problem(
-                    message,
-                    request.Path,
-                    StatusCodes.Status400BadRequest,
-                    "Invalid JSON body",
-                    extensions = extensions
-                )
-
-            return! Error problem
+        with :? JsonException as ex ->
+            return! Error (RequestBody.invalidJson request expectedJson ex.Message)
     }
