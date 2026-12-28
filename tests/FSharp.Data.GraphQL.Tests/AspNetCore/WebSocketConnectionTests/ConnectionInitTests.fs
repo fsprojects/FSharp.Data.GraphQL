@@ -42,7 +42,7 @@ let ``Without a handler every client is accepted and the acknowledgement has no 
 [<Fact>]
 let ``The handler accepts a client by its payload and answers with a payload of its own`` () : Task = task {
     // Open a connection whose handler greets the user that the payload names
-    let handler : ConnectionInitHandler = fun _ payload ->
+    let handler : ConnectionInitHandler = fun _ _ payload ->
         let user = (wantValueSome payload).RootElement.GetProperty("user").GetString ()
         ConnectionInitResult.Accepted (ValueSome (JsonSerializer.SerializeToDocument {| greeting = $"Hello %s{user}" |}))
         |> Task.FromResult
@@ -72,7 +72,7 @@ let ``The handler accepts a client by its payload and answers with a payload of 
 let ``The handler gets no payload when the client sends none`` (connectionInit : string) : Task = task {
     // Open a connection whose handler keeps the payload
     let received = ref ValueNone
-    let handler : ConnectionInitHandler = fun _ payload ->
+    let handler : ConnectionInitHandler = fun _ _ payload ->
         received.Value <- ValueSome payload
         Task.FromResult (ConnectionInitResult.Accepted ValueNone)
     let session = startConnection (withConnectionInitHandler handler)
@@ -92,7 +92,7 @@ let ``The handler gets no payload when the client sends none`` (connectionInit :
 let ``A rejected client gets 4403 with the reason, and the operation it has sent already does not run`` () : Task = task {
     // Open a connection whose handler waits before it rejects the client
     let gate = TaskCompletionSource TaskCreationOptions.RunContinuationsAsynchronously
-    let handler : ConnectionInitHandler = fun _ _ -> task {
+    let handler : ConnectionInitHandler = fun _ _ _ -> task {
         do! gate.Task
         return ConnectionInitResult.Rejected "The token has expired"
     }
@@ -124,7 +124,7 @@ let ``A rejected client gets 4403 with the reason, and the operation it has sent
 [<Fact>]
 let ``A handler that fails lets nobody in, and only the log tells why`` () : Task = task {
     // Open a connection whose handler cannot reach the service that knows the tokens
-    let handler : ConnectionInitHandler = fun _ _ -> raise (InvalidOperationException "The token service at 10.0.0.1 is down")
+    let handler : ConnectionInitHandler = fun _ _ _ -> raise (InvalidOperationException "The token service at 10.0.0.1 is down")
     let logger = RecordingLogger ()
     let session = startConnectionLogging logger (withConnectionInitHandler handler)
     use _ = session.Scope
@@ -143,6 +143,36 @@ let ``A handler that fails lets nobody in, and only the log tells why`` () : Tas
         |> Seq.filter (fun struct (level, _) -> level = LogLevel.Error)
         |> Assert.Single
     Assert.Equal ("The handler of ConnectionInit failed", message)
+    let failure = Assert.Single logger.Exceptions
+    Assert.Equal ("The token service at 10.0.0.1 is down", failure.Message)
+}
+
+[<Literal>]
+let private Secret = "eyJhbGciOiJIUzI1NiJ9"
+
+/// The credentials in the payload must not get into the log of a server that has the tracing on, as every reader of the log could use them
+[<Theory>]
+[<InlineData("""{"type":"connection_init"}""", """{"type":"connection_init","payload":{"token":"eyJhbGciOiJIUzI1NiJ9"}}""")>]
+[<InlineData("""{"type":"connection_init"}""", """{"type":"connection_init","payload":{"token":"eyJhbGciOiJIUzI1NiJ9"}""")>]
+[<InlineData("""{"type":"connection_init","payload":{"token":"eyJhbGciOiJIUzI1NiJ9"}}""", """{"type":"connection_init"}""")>]
+[<InlineData("""{"type":"connection_init","payload":{"token":"eyJhbGciOiJIUzI1NiJ9"}""", "")>]
+let ``The log never has the credentials of a client`` (first : string) (second : string) : Task = task {
+    // Open a connection that logs everything
+    let logger = RecordingLogger ()
+    let session = startConnectionLogging logger id
+    use _ = session.Scope
+
+    // Send credentials in a message that ends the connection, or before one
+    session.Socket.EnqueueText first
+    if second.Length > 0 then
+        session.Socket.EnqueueText second
+    do! waitForTask timeout "The connection did not end after a message that it cannot accept" session.Run
+    do! session.Run
+
+    // The log has neither the message nor an exception that quotes it
+    Assert.NotEmpty logger.Entries
+    Assert.All (logger.Entries, (fun struct (_, message) -> Assert.DoesNotContain (Secret, message, StringComparison.Ordinal)))
+    Assert.All (logger.Exceptions, (fun ex -> Assert.DoesNotContain (Secret, string ex, StringComparison.Ordinal)))
 }
 
 [<Fact>]
@@ -150,9 +180,9 @@ let ``A handler that stops with the connection is no failure`` () : Task = task 
     // Open a connection whose handler waits until the application stops
     use stopping = new CancellationTokenSource ()
     let started = TaskCompletionSource TaskCreationOptions.RunContinuationsAsynchronously
-    let handler : ConnectionInitHandler = fun _ _ -> task {
+    let handler : ConnectionInitHandler = fun cancellationToken _ _ -> task {
         started.SetResult ()
-        do! Task.Delay (Timeout.InfiniteTimeSpan, stopping.Token)
+        do! Task.Delay (Timeout.InfiniteTimeSpan, cancellationToken)
         return ConnectionInitResult.Accepted ValueNone
     }
     let session =

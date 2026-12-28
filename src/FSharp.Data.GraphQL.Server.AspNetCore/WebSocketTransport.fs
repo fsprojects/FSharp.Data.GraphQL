@@ -85,11 +85,9 @@ type internal WebSocketMessageReader
         | :? InvalidWebsocketMessageException as ex ->
             logger.LogError (ex, "Invalid websocket message")
             Error (InvalidMessage (CustomWebSocketStatus.InvalidMessage, ex.Message.ToString ()))
-        | :? JsonException as ex when logger.IsEnabled (LogLevel.Trace) ->
-            logger.LogError (ex, "Cannot deserialize WebSocket message:\n{payload}", Encoding.UTF8.GetString (json.AsSpan ()))
-            invalidJsonInClientMessageError
         | :? JsonException as ex ->
-            logger.LogError (ex, "Cannot deserialize WebSocket message")
+            // Without the text of the message, as a connection_init message may hold the credentials of the client. The exception tells the place
+            logger.LogError (ex, "Cannot deserialize WebSocket message of {size} bytes", json.Length)
             invalidJsonInClientMessageError
         | ex ->
             logger.LogError (ex, $"Unexpected exception '{ex.GetType().Name}' in GraphQLWebsocketMiddleware")

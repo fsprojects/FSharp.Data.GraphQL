@@ -192,12 +192,12 @@ app
 * **Clients that are gone.** `KeepAliveTimeout` ends the connection of a client that does not answer a ping in time. It is infinite by default.
 * **Authorization of single fields.** `RootFactory` is called for every operation with the `HttpContext` of the handshake. Give the root what the resolvers need to know about the user, and check it in the resolvers of the fields and in the filters of the subscriptions, which run for every event.
 
-The handler gets the `HttpContext` of the handshake and the payload of `connection_init`. It either accepts the client, with an optional payload for `connection_ack`, or rejects it, which closes the connection with `4403` and the reason. The user that it sets is the one that `RootFactory` sees for every operation:
+The handler gets a `CancellationToken`, the `HttpContext` of the handshake and the payload of `connection_init`. It either accepts the client, with an optional payload for `connection_ack`, or rejects it, which closes the connection with `4403` and the reason. The user that it sets is the one that `RootFactory` sees for every operation:
 
 ```fsharp
-let authenticate : ConnectionInitHandler = fun context payload -> task {
+let authenticate : ConnectionInitHandler = fun cancellationToken context payload -> task {
     // validateToken is yours, for example around JsonWebTokenHandler.ValidateTokenAsync
-    match! validateToken context.RequestAborted (tokenOf payload) with
+    match! validateToken cancellationToken (tokenOf payload) with
     | ValueSome (user : ClaimsPrincipal) ->
         context.User <- user
         return ConnectionInitResult.Accepted ValueNone
@@ -215,6 +215,8 @@ services.AddGraphQL<Root> (
 ```
 
 Validate the token in the handler itself: `HttpContext.AuthenticateAsync` returns the result of the handshake again when its scheme has run there, as the default scheme does with `UseAuthentication`. A handler that throws lets nobody in: the connection is closed with `1011` and the exception is logged.
+
+The `CancellationToken` is cancelled when the client leaves or the application stops, while `HttpContext.RequestAborted` does not tell that the application stops. `ConnectionInitTimeout` only limits how long the client may take to send `connection_init`, so set a limit of your own for a service that the handler calls.
 
 ### Error masking
 

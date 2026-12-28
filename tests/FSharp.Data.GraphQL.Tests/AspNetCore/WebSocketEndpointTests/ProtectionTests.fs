@@ -50,7 +50,7 @@ let ``An endpoint that requires authorization runs the operations as the user of
 }
 
 /// Signs the client in as the user that its connection_init message names, and rejects it when it names none
-let private signIn : ConnectionInitHandler = fun context payload ->
+let private signIn : ConnectionInitHandler = fun _ context payload ->
     match payload with
     | ValueNone -> ConnectionInitResult.Rejected "Forbidden"
     | ValueSome payload ->
