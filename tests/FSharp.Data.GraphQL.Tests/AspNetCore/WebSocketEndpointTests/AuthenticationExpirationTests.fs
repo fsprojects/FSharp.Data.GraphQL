@@ -61,11 +61,17 @@ let ``A connection is closed with 4403 when the authentication of its handshake 
     let! user = runOperation socket UserQuery
     Assert.Equal ("luke", user)
 
-    // The connection ends with the authentication
+    // A minute before the authentication expires the connection still works
     let connected = clock.GetUtcNow ()
+    clock.Advance (AuthenticationLifetime - TimeSpan.FromMinutes 1.0)
+    let! user = runInitialized socket UserQuery
+    Assert.Equal ("luke", user)
+
+    // It ends with the authentication
     let! status = receiveCloseLater clock socket
     Assert.Equal (ValueSome (enum<WebSocketCloseStatus> CustomWebSocketStatus.Forbidden), status)
-    Assert.InRange (clock.GetUtcNow (), connected + AuthenticationLifetime, DateTimeOffset.MaxValue)
+    // The clock goes on by ten minutes at a time while the close is on its way, so it may show some hours more
+    Assert.InRange (clock.GetUtcNow (), connected + AuthenticationLifetime, connected + 23.0 * AuthenticationLifetime)
 }
 
 [<Fact>]
