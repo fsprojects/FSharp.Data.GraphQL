@@ -104,7 +104,7 @@ WebSocket connections are handled by the WebSocket middleware and are not checke
 
 The protection is on by default. Configure it through `GraphQLOptions.CsrfPrevention`, either to accept other headers or to turn it off. Turn it off only when a page of another site gains nothing by sending requests through the browser of a user: your server must neither authenticate requests by anything that a browser attaches by itself, such as cookies, HTTP authentication or a TLS client certificate, nor rely on where it can be reached from, such as the local machine, an internal network or a list of allowed IP addresses.
 
-A header you accept must be one that makes a browser preflight the request, and only your clients may set it. A header that a proxy in front of your server adds to the requests it forwards, such as `X-Forwarded-For` or `X-Request-ID`, would let forged requests through, and the server cannot tell that it comes from the proxy:
+A header you accept must be one that makes a browser preflight the request, and only your clients may set it. Names a browser can send without a preflight, such as `Content-Type`, `Origin`, `X-Requested-With` or any `Sec-` header, stop the server from starting with an `OptionsValidationException`. A header that a proxy in front of your server adds to the requests it forwards, such as `X-Forwarded-For` or `X-Request-ID`, would let forged requests through, and the server cannot tell that it comes from the proxy:
 
 ```fsharp
 open System.Collections.Immutable

@@ -5,6 +5,8 @@ open System.Collections.Immutable
 open System.Net.Mime
 open System.Threading.Tasks
 open Microsoft.AspNetCore.Http
+open Microsoft.Extensions.Hosting
+open Microsoft.Extensions.Options
 open Microsoft.Extensions.Primitives
 open Microsoft.Net.Http.Headers
 open Xunit
@@ -102,6 +104,64 @@ let ``Configured request headers replace the default ones`` () : Task = task {
     let! appHeaderResponse =
         sendWithAppHeader [| contentType MediaTypeNames.Text.Plain; struct (AppPreflightHeader, StringValues "1") |] body
     assertOperationExecuted appHeaderResponse
+}
+
+[<Theory>]
+[<InlineData("Content-Type")>]
+// Spelled out, as its case differs from the constant on purpose
+[<InlineData("origin")>]
+[<InlineData("Sec-Fetch-Mode")>]
+[<InlineData("X-Requested-With")>]
+[<InlineData("Intervention")>]
+[<InlineData("Attribution-Reporting-Eligible")>]
+[<InlineData("Available-Dictionary")>]
+let ``A configured request header a browser sends without a preflight is rejected`` (headerName : string) : Task = task {
+    let withUnsuitableHeader = withRequestHeaders (ImmutableHashSet.Create (AppPreflightHeader, headerName))
+
+    let! error =
+        Assert.ThrowsAsync<OptionsValidationException> (fun () ->
+            send withUnsuitableHeader HttpMethods.Post [| contentType MediaTypeNames.Application.Json |] [||] :> Task
+        )
+
+    Assert.EndsWith ($"sends these without a preflight: {headerName}.", error.Message, StringComparison.Ordinal)
+}
+
+[<Theory>]
+[<InlineData("")>]
+[<InlineData("X-App-Preflight ")>]
+[<InlineData(" X-App-Preflight")>]
+[<InlineData("X App Preflight")>]
+[<InlineData("X-App-Preflight:")>]
+[<InlineData("X-App-Preflight=1")>]
+[<InlineData("X-Äpp-Preflight")>]
+let ``A configured request header that is not an HTTP header name is rejected`` (headerName : string) : Task = task {
+    let! error =
+        Assert.ThrowsAsync<OptionsValidationException> (fun () ->
+            send
+                (withRequestHeaders (ImmutableHashSet.Create headerName))
+                HttpMethods.Post
+                [| contentType MediaTypeNames.Application.Json |]
+                [||]
+            :> Task
+        )
+
+    Assert.EndsWith ($"these are not: '{headerName}'.", error.Message, StringComparison.Ordinal)
+}
+
+[<Fact>]
+let ``A server with a configured request header a browser sends without a preflight does not start`` () : Task = task {
+    let builder = Host.CreateEmptyApplicationBuilder null
+    builder.Services.AddGraphQL<Root> (
+        TestSchema.executor,
+        (fun _ -> { RequestId = "test" }),
+        Func<_, _> (withRequestHeaders (ImmutableHashSet.Create HeaderNames.Origin))
+    )
+    |> ignore
+    use host = builder.Build ()
+
+    let! error = Assert.ThrowsAsync<OptionsValidationException> (fun () -> host.StartAsync TestContext.Current.CancellationToken)
+
+    Assert.EndsWith ($"sends these without a preflight: {HeaderNames.Origin}.", error.Message, StringComparison.Ordinal)
 }
 
 [<Fact>]
