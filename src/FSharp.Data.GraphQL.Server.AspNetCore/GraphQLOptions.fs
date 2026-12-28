@@ -32,7 +32,7 @@ module GraphQLOptions =
     let [<Literal>] IndentedOptionsName = "Indented"
 
 type GraphQLTransportWSOptions = {
-    /// The path of the WebSocket endpoint, unless the endpoint is mapped to a pattern of its own.
+    /// The path at which the server accepts WebSocket connections, "/ws" by default. A pattern given to MapGraphQLWebSockets is used instead.
     EndpointUrl : string
     ConnectionInitTimeout : TimeSpan
     CustomPingHandler : PingHandler voption
@@ -132,7 +132,7 @@ type GraphQLOptions<'Root> = {
     /// and up to about 30 times for many variables with short names and values.
     /// </para>
     /// <para>
-    /// Must be positive, which is checked when the options are created: when an application with the WebSocket middleware starts,
+    /// Must be positive, which is checked when the options are created: when an application with the WebSocket endpoint starts,
     /// or else at the first request.
     /// </para>
     /// </summary>
