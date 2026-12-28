@@ -6,6 +6,7 @@ open System.Collections.Immutable
 open System.Diagnostics
 open System.Net.WebSockets
 open System.Text.Json
+open System.Text.Json.Serialization
 open System.Text.Unicode
 open System.Threading
 open System.Threading.Channels
@@ -16,6 +17,7 @@ open Microsoft.Extensions.Logging
 open Collections.Pooled
 open FsToolkit.ErrorHandling
 
+open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Shared
 open FSharp.Data.GraphQL.Shared.WebSockets
 open FSharp.Data.GraphQL.Server.AspNetCore.ErrorMasking
@@ -186,6 +188,20 @@ type internal SenderQueue
             UnboundedChannelOptions (SingleReader = true, SingleWriter = false, AllowSynchronousContinuations = false)
         )
 
+    /// The JSON of a message. An application may put a value into the extensions of an error that the serializer cannot write. An error message is
+    /// then sent without extensions, because it is the last one of its operation: without it the client would wait for the end of a subscription
+    /// forever, and an operation that has failed to start would end the whole connection. Any other message fails, and its operation with it.
+    let serialize (message : ServerMessage) =
+        try
+            serializeServerMessage serializerOptions message
+        with ex ->
+            match message with
+            | ServerError (id, errors) when errors |> List.exists _.Extensions.isInclude ->
+                logger.LogError (ex, "The error of the operation with Id = '{id}' is sent without extensions, as they cannot be serialized", id)
+                ServerError (id, errors |> List.map (fun error -> { error with Extensions = Skip }))
+                |> serializeServerMessage serializerOptions
+            | _ -> reraise ()
+
     /// The messages for the sender loop.
     member _.Reader = queue.Reader
 
@@ -201,7 +217,7 @@ type internal SenderQueue
         let message = maskServerMessage maskUnexpectedErrors logger message
         if logger.IsEnabled LogLevel.Trace then
             logger.LogTrace ("<- Response: {response}", message)
-        let json = serializeServerMessage serializerOptions message
+        let json = serialize message
         let! lease = room.AcquireAsync (min permitLimit (1 + json.Length / bytesPerPermit), cancellationToken)
         return fun () ->
             // A producer that was cancelled sends nothing further. Its subscription may have been completed by the client, and its id used again by
