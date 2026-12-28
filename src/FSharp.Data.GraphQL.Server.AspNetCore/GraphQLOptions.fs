@@ -169,8 +169,9 @@ type GraphQLOptions<'Root> = {
     /// <para>
     /// A masked error gets the message <c>Unexpected error</c> and keeps its <c>path</c>, its <c>locations</c> and its
     /// <c>kind</c> extension, but no other extension. Its exception is logged instead: the exceptions of the errors in one
-    /// response or message are logged once at the error level, with their number, their first paths and the first
-    /// exception, so that a client cannot multiply the entries of the log, and each one at the debug level.
+    /// response or message, or in one event of a deferred result or a subscription, are logged once at the error level, with
+    /// their number, their first paths and the first exception, so that a client cannot multiply the entries of the log, and
+    /// each one at the debug level.
     /// </para>
     /// <para>
     /// Masking applies to HTTP responses and to the <c>next</c> and <c>error</c> messages of <c>graphql-transport-ws</c>,

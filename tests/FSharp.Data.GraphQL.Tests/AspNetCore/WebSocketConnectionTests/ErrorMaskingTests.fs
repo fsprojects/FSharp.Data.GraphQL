@@ -8,6 +8,7 @@ open Xunit
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Server.AspNetCore
 open FSharp.Data.GraphQL.Shared.WebSockets
+open FSharp.Data.GraphQL.Types
 open FSharp.Data.GraphQL.Tests.AspNetCore
 open FSharp.Data.GraphQL.Tests.AspNetCore.RequestHandlerHelpers
 open FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketConnectionTests.Common
@@ -294,6 +295,114 @@ let ``An unexpected exception completing a deferred fragment reaches a WebSocket
     match completedErrors with
     | [| error |] -> messageOf error |> equals ErrorMasking.UnexpectedErrorMessage
     | _ -> fail $"Expected a single error in the completed entries, but received:\n%s{received}"
+
+    // Close the connection
+    do! closeFromClient session
+}
+
+// The items of a streamed list are sent in the order of the list, so one that is resolved early waits for those before it. Its error
+// is logged when it occurs, as it may never be sent
+
+/// An executor with a list of two items: the first one is resolved once the gate opens, and the second one fails at once with an
+/// unexpected exception
+let private outOfOrderExecutor (gate : Task) =
+    let resolveName (index : int) = async {
+        if index = 0 then
+            do! Async.AwaitTask gate
+            return Some "first"
+        else
+            return raise (InvalidOperationException TestSchema.SecretDetail)
+    }
+    let itemType = Define.Object<int> ("Item", [ Define.AsyncField ("name", Nullable StringType, (fun _ index -> resolveName index)) ])
+    Executor (Schema<Root> (Define.Object<Root> ("Query", [ Define.Field ("items", ListOf itemType, (fun _ _ -> [ 0; 1 ])) ])))
+
+/// Waits until the exception of the second item is logged
+let private waitForLoggedItem (logger : RecordingLogger) =
+    let isLogged () = logger |> entriesAbout "items/1/name" LogLevel.Error |> Seq.isEmpty |> not
+    isLogged |> waitUntil (fun () -> "The exception of the item was not logged while the item waits for the one before it")
+
+[<Fact>]
+let ``The unexpected exception of a streamed item is logged when the client leaves before the item can be sent`` () : Task = task {
+    // Stream a list whose second item fails while its first one is still being resolved
+    let logger = RecordingLogger ()
+    let gate = TaskCompletionSource TaskCreationOptions.RunContinuationsAsynchronously
+    let session = startConnectionLoggingWith logger (outOfOrderExecutor gate.Task) id
+    use _ = session.Scope
+    do! initialize session
+    subscribe session "1" "{ items @stream { name } }"
+    let! initial = receive session
+    Assert.DoesNotContain ("incremental", rawPayloadOf initial, StringComparison.Ordinal)
+
+    // The exception is logged without waiting for the first item
+    do! waitForLoggedItem logger
+
+    // The client completes the operation and leaves, and nothing is logged a second time
+    session.Socket.EnqueueText """{"id":"1","type":"complete"}"""
+    do! closeFromClient session
+    logger |> entriesAbout "unexpected error" LogLevel.Error |> single |> ignore
+
+    // Let the resolver of the first item end
+    gate.SetResult ()
+}
+
+[<Fact>]
+let ``The unexpected exception of a streamed item that is sent later is logged once`` () : Task = task {
+    // Stream a list whose second item fails while its first one is still being resolved
+    let logger = RecordingLogger ()
+    let gate = TaskCompletionSource TaskCreationOptions.RunContinuationsAsynchronously
+    let session = startConnectionLoggingWith logger (outOfOrderExecutor gate.Task) id
+    use _ = session.Scope
+    do! initialize session
+    subscribe session "1" "{ items @stream { name } }"
+    do! waitForLoggedItem logger
+
+    // The first item is resolved, so both are sent, the second one with a generic error
+    gate.SetResult ()
+    let! messages = receiveUntilTerminal session "1"
+    Assert.DoesNotContain (TestSchema.SecretDetail, describe messages)
+    let error =
+        resultsOf messages
+        |> Seq.filter (hasProperty "incremental")
+        |> Seq.collect _.GetProperty("incremental").EnumerateArray()
+        |> Seq.filter (hasProperty "errors")
+        |> Seq.collect errorsOf
+        |> single
+    messageOf error |> equals ErrorMasking.UnexpectedErrorMessage
+
+    // Sending the item has logged nothing more
+    logger |> entriesAbout "unexpected error" LogLevel.Error |> single |> ignore
+    logger |> entriesAbout "unexpected error" LogLevel.Debug |> single |> ignore
+
+    // Close the connection
+    do! closeFromClient session
+}
+
+/// An execution error, an error of a request that is not executed, one next to the deferred parts of a result, and one in a deferred
+/// field and in a deferred fragment
+[<Theory>]
+[<InlineData("""{ hero(id: "1000") { deliberateFailure } }""", TestSchema.DeliberateFailureMessage)>]
+[<InlineData("{ unknown }", "unknown")>]
+[<InlineData("""{ hero(id: "1000") { deliberateFailure ... @defer { name } } }""", TestSchema.DeliberateFailureMessage)>]
+[<InlineData("""{ hero(id: "1000") @defer { deliberateFailure } }""", TestSchema.DeliberateFailureMessage)>]
+[<InlineData("""{ hero(id: "1000") { name ... @defer { deliberateFailure } } }""", TestSchema.DeliberateFailureMessage)>]
+let ``The message of a deliberate error is logged at the debug level`` (query : string, message : string) : Task = task {
+    // Open a connection that logs
+    let logger = RecordingLogger ()
+    let session = startConnectionLogging logger id
+    use _ = session.Scope
+    do! initialize session
+
+    // Run a query with an error that no unexpected exception has caused
+    subscribe session "1" query
+    let! messages = receiveUntilTerminal session "1"
+    Assert.Contains (message, describe messages)
+
+    // Its message is in the log, but a client cannot fill the log of a server in production with it
+    let levels =
+        logger.Entries
+        |> Seq.filter (fun struct (level, entry) -> level > LogLevel.Trace && entry.Contains (message, StringComparison.Ordinal))
+        |> Seq.map (fun struct (level, _) -> level)
+    Assert.Equal<LogLevel> ([| LogLevel.Debug |], levels)
 
     // Close the connection
     do! closeFromClient session

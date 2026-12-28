@@ -61,7 +61,7 @@ let private maskExtensions (extensions : IReadOnlyDictionary<string, obj> Skippa
     | Skip -> Skip
 
 /// <summary>
-/// The unexpected exceptions found in one response or message, logged together once it is processed, whether the errors
+/// The unexpected exceptions found in one response, message or event, logged together once it is processed, whether the errors
 /// that they caused are masked or not.
 /// </summary>
 /// <remarks>
@@ -187,6 +187,34 @@ let maskErrors (maskUnexpected : bool) (logger : ILogger) (errors : GQLProblemDe
         errors
     else
         errors
+
+/// <summary>
+/// The event of a deferred result as a client may see it, its errors masked; see <see cref="maskErrors"/>.
+/// </summary>
+/// <remarks>
+/// An event is masked as soon as it occurs, and not only with the message that carries its errors, since there may be none: a
+/// streamed item waits for those before it and is dropped when the operation ends first, and its exception has to be logged anyway.
+/// The message logs nothing more then, as a masked error has no exception.
+/// </remarks>
+let maskDeferredEvent (maskUnexpected : bool) (logger : ILogger) (event : GQLDeferredResponseContent) =
+    match event with
+    | DeferredErrors (data, errors, path) -> DeferredErrors (data, maskErrors maskUnexpected logger errors, path)
+    | DeferredFragmentResult (data, errors, path, fragmentId) ->
+        DeferredFragmentResult (data, maskErrors maskUnexpected logger errors, path, fragmentId)
+    | DeferredPending _
+    | DeferredResult _
+    | DeferredCompleted _
+    | DeferredFragmentPending _
+    | DeferredFragmentCompleted _ -> event
+
+/// <summary>
+/// The event of a subscription as a client may see it, its errors masked as soon as it occurs, for the reason that
+/// <see cref="maskDeferredEvent"/> has: the events that wait to be sent are dropped when the subscription ends.
+/// </summary>
+let maskSubscriptionEvent (maskUnexpected : bool) (logger : ILogger) (event : GQLSubscriptionResponseContent) =
+    match event with
+    | SubscriptionErrors (data, errors) -> SubscriptionErrors (data, maskErrors maskUnexpected logger errors)
+    | SubscriptionResult _ -> event
 
 /// <summary>
 /// The <c>next</c> payload as a client may see it: its own errors and those of its incremental and completed entries

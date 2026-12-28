@@ -165,7 +165,8 @@ type internal WebSocketMessageReader
 /// </para>
 /// <para>
 /// Being the only way of a message to the client, it is where the errors caused by unexpected exceptions are masked and their exceptions logged, so
-/// that no message can bypass that.
+/// that no message can bypass that. The errors of a deferred result and of the events of an operation are masked before they get here, since the
+/// operation may end before they are sent, and nothing is logged for them a second time.
 /// </para>
 /// </remarks>
 [<Sealed>]

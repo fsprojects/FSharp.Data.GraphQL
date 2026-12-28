@@ -265,15 +265,19 @@ let startConnectionForStalledClient (stalledClientTimeout : TimeSpan) (configure
         TestSchema.executor
         configure
 
-/// Starts a connection that writes its log to the logger
-let startConnectionLogging (logger : ILogger) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
+/// Starts a connection that executes requests with the executor and writes its log to the logger
+let startConnectionLoggingWith (logger : ILogger) (executor : Executor<Root>) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
     startConnectionWithTimeouts
         logger
         CancellationToken.None
         WebSocketConnectionLimits.GracefulCloseTimeout
         WebSocketConnectionLimits.StalledClientTimeout
-        TestSchema.executor
+        executor
         configure
+
+/// Starts a connection that writes its log to the logger
+let startConnectionLogging (logger : ILogger) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
+    startConnectionLoggingWith logger TestSchema.executor configure
 
 let startConnectionWith (executor : Executor<Root>) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
     startEndingConnectionWith CancellationToken.None WebSocketConnectionLimits.GracefulCloseTimeout executor configure
