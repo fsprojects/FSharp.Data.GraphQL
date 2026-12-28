@@ -361,8 +361,9 @@ type internal GraphQLWebSocketConnection<'Root>
     /// Handles one client message; returns whether the connection keeps running.
     let handleClientMessage (message : ClientMessage) : Task<bool> = task {
         match message with
-        | ConnectionInit payload ->
-            nameof ConnectionInit |> logMessageReceived payload
+        | ConnectionInit _ ->
+            // The payload may hold the credentials of the client, which do not belong in a log
+            nameof ConnectionInit |> logMessageReceived ValueNone
             closeWith CustomWebSocketStatus.TooManyInitializationRequests "Too many initialization requests"
             return false
         | ClientPing payload ->
@@ -506,7 +507,7 @@ type internal GraphQLWebSocketConnection<'Root>
                 try
                     // Awaited to its end even when the connection ends meanwhile: the server may reuse the HTTP context for another
                     // request after this one, whose user a handler left behind would replace
-                    let! decision = handler httpContext payload
+                    let! decision = handler connectionToken httpContext payload
                     return ValueSome decision
                 with ex when not connectionToken.IsCancellationRequested ->
                     logger.LogError (ex, $"The handler of {nameof ConnectionInit} failed")

@@ -5,6 +5,7 @@ open FSharp.Data.GraphQL.Shared
 open System
 open System.Collections.Immutable
 open System.Text.Json
+open System.Threading
 open System.Threading.Tasks
 open Microsoft.AspNetCore.Http
 
@@ -34,15 +35,20 @@ type ConnectionInitResult =
 /// </para>
 /// <para>
 /// The handler runs once, before any operation. When it fails, the connection is closed with
-/// <see cref="System.Net.WebSockets.WebSocketCloseStatus.InternalServerError"/> (1011), and the exception is logged. The connection does not end
-/// before the handler does, so one that calls another service should pass <see cref="HttpContext.RequestAborted"/> on.
+/// <see cref="System.Net.WebSockets.WebSocketCloseStatus.InternalServerError"/> (1011), and the exception is logged.
+/// </para>
+/// <para>
+/// The <see cref="CancellationToken"/> is cancelled when the client leaves or the application stops. The connection does not end before the handler
+/// does, so pass the token on to everything that the handler waits for. <see cref="HttpContext.RequestAborted"/> does not tell that the application
+/// stops. <see cref="GraphQLTransportWSOptions.ConnectionInitTimeout"/> does not limit the time of the handler either: one that calls another service
+/// should set a limit of its own.
 /// </para>
 /// <para>
 /// The payload comes from a client that nobody has checked yet: there is none when the client sends <c>null</c> or leaves it out, and it may be any
 /// other JSON value instead of an object.
 /// </para>
 /// </remarks>
-type ConnectionInitHandler = HttpContext -> JsonDocument voption -> Task<ConnectionInitResult>
+type ConnectionInitHandler = CancellationToken -> HttpContext -> JsonDocument voption -> Task<ConnectionInitResult>
 
 [<RequireQualifiedAccess>]
 module GraphQLOptionsDefaults =
@@ -68,6 +74,7 @@ module GraphQLOptions =
 type GraphQLTransportWSOptions = {
     /// The path at which the server accepts WebSocket connections, "/ws" by default. A pattern given to MapGraphQLWebSockets is used instead.
     EndpointUrl : string
+    /// How long a client may take to send its connection_init message. The time that the ConnectionInitHandler takes does not count.
     ConnectionInitTimeout : TimeSpan
     /// <summary>
     /// Decides whether a client may run operations, from the payload of its <c>connection_init</c> message. Without a handler, which is the default,
