@@ -8,8 +8,11 @@ open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Shared
 open FSharp.Data.GraphQL.Shared.WebSockets
 
+/// <summary>Reads a <see cref="ClientMessage"/> of the <c>graphql-transport-ws</c> protocol.</summary>
 [<Sealed>]
-type ClientMessageConverter () =
+type ClientMessageConverter
+    /// <param name="limits">The largest sizes of the members of a request, or none to read a request of any size.</param>
+    internal (limits : RequestLimits voption) =
     inherit JsonConverter<ClientMessage> ()
 
     let raiseInvalidMsg explanation = raise <| InvalidWebsocketMessageException explanation
@@ -44,7 +47,7 @@ type ClientMessageConverter () =
         | ValueSome s -> Ok s
         | ValueNone ->
             invalidMsg
-            <| "Property \"id\" is required for this message but was not present."
+            <| $"Property \"{MessageMembers.Id}\" is required for this message but was not present."
 
     let requireSubscribePayload
         (serializerOptions : JsonSerializerOptions)
@@ -62,44 +65,69 @@ type ClientMessageConverter () =
                 invalidMsg
                 <| $"Invalid payload received: {ex.Message}."
 
-    let readRawMessage (reader : byref<Utf8JsonReader>, options : JsonSerializerOptions) : RawMessage =
+    /// Reads the message. A request with an oversized member is left out of it, and the member is returned instead
+    let readRawMessage (reader : byref<Utf8JsonReader>, options : JsonSerializerOptions) : struct (RawMessage * OversizedMember voption) =
         if not (reader.TokenType.Equals (JsonTokenType.StartObject)) then
             raise (new JsonException ($"reader's first token was not \"%A{JsonTokenType.StartObject}\", but \"%A{reader.TokenType}\""))
         else
             let mutable id : string voption = ValueNone
             let mutable theType : string voption = ValueNone
-            let mutable payload : JsonDocument voption = ValueNone
+            // The payload is parsed once the type of the message is known, which can come after it: a request that is over a limit
+            // is not parsed at all
+            let mutable payloadReader = reader
+            let mutable payloadSize = 0L
             while reader.Read ()
                   && (not (reader.TokenType.Equals (JsonTokenType.EndObject))) do
                 match reader.GetString () with
-                | "id" -> id <- readPropertyValueAsAString "id" &reader
-                | "type" -> theType <- readPropertyValueAsAString "type" &reader
-                | "payload" -> payload <- ValueSome <| JsonDocument.ParseValue (&reader)
+                | MessageMembers.Id -> id <- readPropertyValueAsAString MessageMembers.Id &reader
+                | MessageMembers.Type -> theType <- readPropertyValueAsAString MessageMembers.Type &reader
+                | MessageMembers.Payload ->
+                    reader.Read () |> ignore
+                    payloadReader <- reader
+                    JsonReader.skipValue &reader
+                    payloadSize <- reader.BytesConsumed - payloadReader.TokenStartIndex
                 | other -> raiseInvalidMsg <| $"Unknown property \"%s{other}\""
 
             match theType with
-            | ValueNone -> raiseInvalidMsg "Property \"type\" is missing"
-            | ValueSome msgType -> { Id = id; Type = msgType; Payload = payload }
+            | ValueNone -> raiseInvalidMsg $"Property \"{MessageMembers.Type}\" is missing"
+            | ValueSome msgType ->
+                let oversized =
+                    match limits with
+                    | ValueSome limits when msgType = MessageTypes.Subscribe ->
+                        limits.TryFindOversized (payloadReader, payloadSize, options)
+                    | _ -> ValueNone
+                let payload =
+                    if payloadSize > 0L && oversized.IsNone then
+                        ValueSome (JsonDocument.ParseValue &payloadReader)
+                    else
+                        ValueNone
+                struct ({ Id = id; Type = msgType; Payload = payload }, oversized)
+
+    /// Reads messages with requests of any size
+    new () = ClientMessageConverter ValueNone
 
     override __.Read (reader : byref<Utf8JsonReader>, typeToConvert : Type, options : JsonSerializerOptions) : ClientMessage =
-        let raw = readRawMessage (&reader, options)
+        let struct (raw, oversized) = readRawMessage (&reader, options)
         match raw.Type with
-        | "connection_init" -> ConnectionInit raw.Payload
-        | "ping" -> ClientPing raw.Payload
-        | "pong" -> ClientPong raw.Payload
-        | "complete" ->
+        | MessageTypes.ConnectionInit -> ConnectionInit raw.Payload
+        | MessageTypes.Ping -> ClientPing raw.Payload
+        | MessageTypes.Pong -> ClientPong raw.Payload
+        | MessageTypes.Complete ->
             raw
             |> requireId
             |> Result.map ClientComplete
             |> unpackRopResult
-        | "subscribe" ->
+        | MessageTypes.Subscribe ->
             raw
             |> requireId
             |> Result.bind (fun id ->
-                raw.Payload
-                |> requireSubscribePayload options
-                |> Result.map (fun payload -> (id, payload)))
-            |> Result.map Subscribe
+                match oversized with
+                | ValueSome oversized -> Ok (RejectedSubscribe (id, GQLProblemDetails.Create oversized.Message))
+                | ValueNone ->
+                    raw.Payload
+                    |> requireSubscribePayload options
+                    |> Result.map (fun payload -> Subscribe (id, payload))
+            )
             |> unpackRopResult
         | other ->
             raiseInvalidMsg
@@ -118,23 +146,23 @@ type RawServerMessageConverter () =
 
     override __.Write (writer : Utf8JsonWriter, value : RawServerMessage, options : JsonSerializerOptions) =
         writer.WriteStartObject ()
-        writer.WriteString ("type", value.Type)
+        writer.WriteString (MessageMembers.Type, value.Type)
         match value.Id with
         | ValueNone -> ()
-        | ValueSome id -> writer.WriteString ("id", id)
+        | ValueSome id -> writer.WriteString (MessageMembers.Id, id)
 
         match value.Payload with
         | ValueNone -> ()
         | ValueSome serverRawPayload ->
             match serverRawPayload with
             | ExecutionResult output ->
-                writer.WritePropertyName ("payload")
+                writer.WritePropertyName MessageMembers.Payload
                 JsonSerializer.Serialize (writer, output, options)
             | ErrorMessages msgs ->
-                writer.WritePropertyName ("payload")
+                writer.WritePropertyName MessageMembers.Payload
                 JsonSerializer.Serialize (writer, msgs, options)
             | CustomResponse jsonDocument ->
-                writer.WritePropertyName ("payload")
+                writer.WritePropertyName MessageMembers.Payload
                 jsonDocument.WriteTo (writer)
 
         writer.WriteEndObject ()

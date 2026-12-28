@@ -384,7 +384,6 @@ let ``GET with both a query and a persisted query hash is answered with Persiste
 [<InlineData("""{"persistedQuery":1e-400}""")>]
 [<InlineData("""{"persistedQuery":{},"persistedQuery":null}""")>]
 [<InlineData("""{"tracing":{"persistedQuery":true}}""")>]
-[<InlineData("""[]""")>]
 let ``POST operation whose extensions do not ask for a persisted query is executed as before`` (extensions : string) : Task = task {
     let query = "query { hero(id: \"1000\") { id name } }"
     let body = $"""{{"query":%s{JsonSerializer.Serialize query},"extensions":%s{extensions}}}"""
@@ -454,10 +453,10 @@ let ``GET whose extensions do not ask for a persisted query is still answered wi
 
 [<Fact>]
 let ``POST operation is deserialized from a single read of its body`` () : Task = task {
-    // A body larger than the buffer of the deserializer, with the extensions after the query
+    // A body larger than the buffer of the deserializer, with the extensions at its end
     let padding = String ('x', 100_000)
     let json =
-        $"""{{"query":%s{JsonSerializer.Serialize persistedQueryText},"extensions":{{"tracing":"%s{padding}"}}}}"""
+        $"""{{"query":%s{JsonSerializer.Serialize persistedQueryText},"variables":{{"padding":"%s{padding}"}},"extensions":{{"tracing":true}}}}"""
     use body = new CountingStream (Encoding.UTF8.GetBytes json)
     let struct (handler, recorder, _, scope) =
         createHandlerFor<RecordingHandler> (fun ctx ->
@@ -480,7 +479,8 @@ let ``POST operation is deserialized from a single read of its body`` () : Task 
 /// A request of exactly the given size that asks for a persisted query if the extension is not null
 let private requestOfSize (size : int) (persistedQuery : string) =
     let request (padding : string) =
-        $"""{{"query":%s{JsonSerializer.Serialize persistedQueryText},"extensions":{{"tracing":"%s{padding}","persistedQuery":%s{persistedQuery}}}}}"""
+        let query = JsonSerializer.Serialize persistedQueryText
+        $"""{{"query":%s{query},"variables":{{"padding":"%s{padding}"}},"extensions":{{"persistedQuery":%s{persistedQuery}}}}}"""
     request (String ('x', size - (request "").Length))
 
 // The serializer reads a body into a buffer of 16 KiB, which it doubles until the request fits. A body that fills the buffer

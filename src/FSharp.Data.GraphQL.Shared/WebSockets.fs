@@ -14,6 +14,55 @@ type InvalidWebsocketMessageException
     (explanation : string) =
     inherit System.Exception (explanation)
 
+/// <summary>The types of the messages of the <c>graphql-transport-ws</c> protocol.</summary>
+[<RequireQualifiedAccess>]
+module internal MessageTypes =
+
+    /// The client opens the conversation
+    [<Literal>]
+    let ConnectionInit = "connection_init"
+
+    /// The server accepts the client
+    [<Literal>]
+    let ConnectionAck = "connection_ack"
+
+    /// Either side checks that the other one is there
+    [<Literal>]
+    let Ping = "ping"
+
+    /// The answer to a ping
+    [<Literal>]
+    let Pong = "pong"
+
+    /// The client starts an operation
+    [<Literal>]
+    let Subscribe = "subscribe"
+
+    /// The server sends a result of an operation
+    [<Literal>]
+    let Next = "next"
+
+    /// The server ends an operation with its errors
+    [<Literal>]
+    let Error = "error"
+
+    /// Either side ends an operation
+    [<Literal>]
+    let Complete = "complete"
+
+/// <summary>The names of the members of a message of the <c>graphql-transport-ws</c> protocol.</summary>
+[<RequireQualifiedAccess>]
+module internal MessageMembers =
+
+    [<Literal>]
+    let Id = "id"
+
+    [<Literal>]
+    let Type = "type"
+
+    [<Literal>]
+    let Payload = "payload"
+
 /// Identifies a GraphQL WebSocket subscription.
 type SubscriptionId = string
 
@@ -196,6 +245,8 @@ type ClientMessage =
     | ClientPong of payload : JsonDocument voption
     /// Starts a GraphQL subscription or operation.
     | Subscribe of id : string * query : GQLRequestContent
+    /// Would start an operation, but the request is over a limit of the server. The operation gets the error instead of a result.
+    | RejectedSubscribe of id : string * error : GQLProblemDetails
     /// Completes a client-side operation.
     | ClientComplete of id : string
 

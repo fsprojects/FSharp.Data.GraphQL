@@ -110,6 +110,29 @@ let ``Deserializes client subscription correctly`` () =
         Assert.Equal ("subscription { watchMoon(id: \"1\") { id name isMoon } }", payload.Query)
         Assert.Equal (Skip, payload.OperationName)
         Assert.Equal (Skip, payload.Variables)
+        Assert.Equal (Skip, payload.Extensions)
+    | other -> Assert.Fail ($"unexpected actual value: '%A{other}'")
+
+[<Fact>]
+let ``Deserializes the extensions of a client subscription`` () =
+    let input =
+        """{
+            "id": "1",
+            "type": "subscribe",
+            "payload" : {
+                "query": "subscription { watchMoon(id: \"1\") { id } }",
+                "extensions": { "tracing": true }
+            }
+           }
+        """
+
+    let result = JsonSerializer.Deserialize<ClientMessage>(input, serializerOptions)
+
+    match result with
+    | Subscribe (_, { Extensions = Include extensions }) ->
+        let extension = Assert.Single extensions
+        Assert.Equal ("tracing", extension.Key)
+        Assert.True (extension.Value.GetBoolean ())
     | other -> Assert.Fail ($"unexpected actual value: '%A{other}'")
 
 open FSharp.Data.GraphQL
@@ -117,7 +140,7 @@ open FSharp.Data.GraphQL
 let private serializePayload (payload : SubscriptionExecutionResult) =
     let message : RawServerMessage = {
         Id = ValueSome "1"
-        Type = "next"
+        Type = MessageTypes.Next
         Payload = ValueSome (ExecutionResult payload)
     }
     JsonSerializer.Serialize (message, serializerOptions)
@@ -299,7 +322,7 @@ let ``Serializes an error message with its problem details as the payload`` () =
     // WritePropertyName ("payload"), which Utf8JsonWriter rejects, so every "error" message failed to serialize
     let message : RawServerMessage = {
         Id = ValueSome "1"
-        Type = "error"
+        Type = MessageTypes.Error
         Payload = ValueSome (ErrorMessages [ GQLProblemDetails.Create "Boom" ])
     }
     let json = JsonSerializer.Serialize (message, serializerOptions)
@@ -317,7 +340,7 @@ let ``Serializes a pong message with its payload`` () =
     use responseDocument = JsonDocument.Parse "\"pong!\""
     let message : RawServerMessage = {
         Id = ValueNone
-        Type = "pong"
+        Type = MessageTypes.Pong
         Payload = ValueSome (CustomResponse responseDocument)
     }
     let json = JsonSerializer.Serialize (message, serializerOptions)

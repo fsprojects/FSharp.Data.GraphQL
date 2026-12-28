@@ -1,6 +1,7 @@
 namespace FSharp.Data.GraphQL.Server.AspNetCore
 
 open FSharp.Data.GraphQL
+open FSharp.Data.GraphQL.Shared
 open System
 open System.Text.Json
 open System.Threading.Tasks
@@ -14,6 +15,10 @@ module GraphQLOptionsDefaults =
     let [<Literal>] ReadBufferSize = 4096
     let [<Literal>] WebSocketEndpoint = "/ws"
     let [<Literal>] WebSocketConnectionInitTimeoutInMs = 3000.0
+    /// <summary>The default of <see cref="GraphQLOptions{Root}.MaxVariablesSize"/>: 1 MiB.</summary>
+    let [<Literal>] MaxVariablesSize = 1024 * 1024
+    /// <summary>The default of <see cref="GraphQLOptions{Root}.MaxExtensionsSize"/>: 64 KiB.</summary>
+    let [<Literal>] MaxExtensionsSize = 64 * 1024
 
 module GraphQLOptions =
 
@@ -36,7 +41,35 @@ type GraphQLOptions<'Root> = {
     ReadBufferSize : int
     SerializerOptions : JsonSerializerOptions
     WebsocketOptions : GraphQLTransportWSOptions
+    /// <summary>
+    /// The largest size in bytes of the JSON of the <c>variables</c> of a request, <see cref="GraphQLOptionsDefaults.MaxVariablesSize"/>
+    /// by default.
+    /// <para>
+    /// A request over it is not executed. It is answered with <c>413 Content Too Large</c> over HTTP, and with an <c>error</c>
+    /// message for the operation over WebSocket. Files are not a part of the variables, as they are sent beside them.
+    /// </para>
+    /// <para>
+    /// The parsed variables take more memory than their JSON: twice as much for long strings, 7 times for a list of small numbers,
+    /// and up to about 30 times for many variables with short names and values.
+    /// </para>
+    /// <para>
+    /// Must be positive, which is checked when the options are created: when an application with the WebSocket middleware starts,
+    /// or else at the first request.
+    /// </para>
+    /// </summary>
+    MaxVariablesSize : int
+    /// <summary>
+    /// The largest size in bytes of the JSON of the <c>extensions</c> of a request,
+    /// <see cref="GraphQLOptionsDefaults.MaxExtensionsSize"/> by default. A request over it is answered like one over
+    /// <see cref="MaxVariablesSize"/>, and this limit must be positive too.
+    /// </summary>
+    MaxExtensionsSize : int
 } with
+
+    member internal this.RequestLimits : RequestLimits = {
+        MaxVariablesSize = this.MaxVariablesSize
+        MaxExtensionsSize = this.MaxExtensionsSize
+    }
 
     interface IGraphQLOptions with
         member this.SerializerOptions = this.SerializerOptions

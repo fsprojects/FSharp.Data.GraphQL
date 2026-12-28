@@ -1,5 +1,6 @@
 module FSharp.Data.GraphQL.Tests.AspNetCore.InvalidMessageTests
 
+open System
 open System.Text.Json
 open Xunit
 open FSharp.Data.GraphQL.Shared.WebSockets
@@ -89,6 +90,28 @@ let ``String payload wrongly used in subscribe will result in invalid message`` 
     """
     |> willResultInInvalidMessage
         "Invalid payload received: Failed to parse type FSharp.Data.GraphQL.Shared.GQLRequestContent: expected JSON object, found String."
+
+[<Theory>]
+[<InlineData("[]")>]
+[<InlineData("true")>]
+[<InlineData("1")>]
+[<InlineData("\"tracing\"")>]
+let ``Extensions that are not an object in a subscribe message will result in invalid message`` (extensions : string) =
+    let message =
+        $"""{{
+              "type": "subscribe",
+              "id": "b5d4d2ff-d262-4882-a7b9-d6aec5e4faa6",
+              "payload": {{
+                  "query": "subscription {{ watchMoon(id: \"1\") {{ id name isMoon }} }}",
+                  "extensions": %s{extensions}
+              }}
+           }}
+        """
+
+    let error = Assert.Throws<InvalidWebsocketMessageException> (fun () -> toClientMessage message |> ignore)
+
+    // The rest is the text of the serializer
+    Assert.StartsWith ("Invalid payload received: ", error.Message, StringComparison.Ordinal)
 
 [<Fact>]
 let ``Id is incorrectly a number in a subscribe message will result in JsonException`` () =

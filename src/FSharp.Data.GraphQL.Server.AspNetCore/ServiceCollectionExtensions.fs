@@ -23,7 +23,17 @@ module ServiceCollectionExtensions =
             ConnectionInitTimeout = TimeSpan.FromMilliseconds (GraphQLOptionsDefaults.WebSocketConnectionInitTimeoutInMs)
             CustomPingHandler = ValueNone
         }
+        MaxVariablesSize = GraphQLOptionsDefaults.MaxVariablesSize
+        MaxExtensionsSize = GraphQLOptionsDefaults.MaxExtensionsSize
     }
+
+    /// Fails for options with a size limit that no request could meet
+    let private validateRequestLimits (options : GraphQLOptions<'Root>) =
+        let ensurePositive (name : string) (limit : int) =
+            if limit <= 0 then
+                raise (ArgumentOutOfRangeException (name, limit, $"GraphQLOptions.%s{name} must be positive."))
+        options.MaxVariablesSize |> ensurePositive (nameof options.MaxVariablesSize)
+        options.MaxExtensionsSize |> ensurePositive (nameof options.MaxExtensionsSize)
 
     // See https://learn.microsoft.com/en-us/dotnet/api/microsoft.aspnetcore.mvc.jsonoptions
     type MvcJsonOptions = Microsoft.AspNetCore.Mvc.JsonOptions
@@ -57,9 +67,12 @@ module ServiceCollectionExtensions =
             let getOptions sp =
                 let executor = executorFactory.Invoke sp
                 let options = createStandardOptions executor rootFactory additionalConverters webSocketEndpointPath
-                match configure with
-                | null -> options
-                | _ -> configure.Invoke options
+                let options =
+                    match configure with
+                    | null -> options
+                    | _ -> configure.Invoke options
+                validateRequestLimits options
+                options
 
             services
                 // We need this for output serialization purposes as we use <see href="IResult" />

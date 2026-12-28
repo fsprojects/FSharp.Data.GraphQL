@@ -14,6 +14,7 @@ open Microsoft.Extensions.Options
 open Xunit
 
 open FSharp.Data.GraphQL.Server.AspNetCore
+open FSharp.Data.GraphQL.Shared
 open FSharp.Data.GraphQL.Shared.WebSockets
 open FSharp.Data.GraphQL.Tests.ParserTests.SyntaxErrorTests
 
@@ -117,25 +118,29 @@ let private receive (session : Session) : Task<JsonDocument> = task {
     return JsonDocument.Parse json
 }
 
-let private typeOf (message : JsonDocument) = message.RootElement.GetProperty("type").GetString ()
-let private idOf (message : JsonDocument) = message.RootElement.GetProperty("id").GetString ()
-let private payloadOf (message : JsonDocument) = message.RootElement.GetProperty "payload"
+let private typeOf (message : JsonDocument) = message.RootElement.GetProperty(MessageMembers.Type).GetString ()
+let private idOf (message : JsonDocument) = message.RootElement.GetProperty(MessageMembers.Id).GetString ()
+let private payloadOf (message : JsonDocument) = message.RootElement.GetProperty MessageMembers.Payload
 
 let private hasProperty (name : string) (element : JsonElement) =
     let mutable ignored = Unchecked.defaultof<JsonElement>
     element.TryGetProperty (name, &ignored)
 
 let private subscribe (session : Session) (id : string) (query : string) =
-    session.Socket.EnqueueText (JsonSerializer.Serialize {| id = id; ``type`` = "subscribe"; payload = {| query = query |} |})
+    session.Socket.EnqueueText (JsonSerializer.Serialize {| id = id; ``type`` = MessageTypes.Subscribe; payload = {| query = query |} |})
 
 let private subscribeToOperation (session : Session) (id : string) (operationName : string) (query : string) =
     let payload = {| query = query; operationName = operationName |}
-    session.Socket.EnqueueText (JsonSerializer.Serialize {| id = id; ``type`` = "subscribe"; payload = payload |})
+    session.Socket.EnqueueText (JsonSerializer.Serialize {| id = id; ``type`` = MessageTypes.Subscribe; payload = payload |})
+
+/// Sends a subscribe message with the JSON of its payload
+let private subscribeWithPayload (session : Session) (id : string) (payload : string) =
+    session.Socket.EnqueueText $"""{{"id":"%s{id}","type":"subscribe","payload":%s{payload}}}"""
 
 let private initialize (session : Session) : Task = task {
     session.Socket.EnqueueText """{"type":"connection_init"}"""
     use! ack = receive session
-    typeOf ack |> equals "connection_ack"
+    typeOf ack |> equals MessageTypes.ConnectionAck
 }
 
 let private closeFromClient (session : Session) : Task = task {
@@ -153,8 +158,8 @@ let private receiveUntilTerminal (session : Session) (id : string) : Task<JsonDo
         idOf message |> equals id
         received.Add message
         match typeOf message with
-        | "complete"
-        | "error" -> terminal <- true
+        | MessageTypes.Complete
+        | MessageTypes.Error -> terminal <- true
         | _ -> ()
     return List.ofSeq received
 }
@@ -209,7 +214,7 @@ let ``Ping is answered with pong`` () : Task = task {
     do! initialize session
     session.Socket.EnqueueText """{"type":"ping"}"""
     use! pong = receive session
-    typeOf pong |> equals "pong"
+    typeOf pong |> equals MessageTypes.Pong
     do! closeFromClient session
 }
 
@@ -220,7 +225,7 @@ let ``A query is answered with next and complete`` () : Task = task {
     do! initialize session
     subscribe session "1" """{ hero(id: "1000") { name } }"""
     let! messages = receiveUntilTerminal session "1"
-    messages |> List.map typeOf |> equals [ "next"; "complete" ]
+    messages |> List.map typeOf |> equals [ MessageTypes.Next; MessageTypes.Complete ]
     (payloadOf messages.Head).GetProperty("data").GetProperty("hero").GetProperty("name").GetString ()
     |> equals "Luke Skywalker"
     do! closeFromClient session
@@ -236,7 +241,7 @@ let ``The operation that the payload names is the one that runs`` () : Task = ta
     |> subscribeToOperation session "1" "B"
     let! messages = receiveUntilTerminal session "1"
 
-    messages |> List.map typeOf |> equals [ "next"; "complete" ]
+    messages |> List.map typeOf |> equals [ MessageTypes.Next; MessageTypes.Complete ]
     (payloadOf messages.Head).GetProperty("data").GetProperty("b").GetProperty("name").GetString ()
     |> equals "Darth Vader"
 
@@ -254,7 +259,7 @@ let ``A name that no operation has is answered with an error message`` () : Task
     let! messages = receiveUntilTerminal session "1"
 
     let error = List.exactlyOne messages
-    typeOf error |> equals "error"
+    typeOf error |> equals MessageTypes.Error
     let payload = payloadOf error
     payload[0].GetProperty("message").GetString ()
     |> equals "The document has no operation named 'B'."
@@ -270,7 +275,7 @@ let ``A request error is sent as an error message`` () : Task = task {
     subscribe session "1" """{ hero(id: "1000") { nope } }"""
     let! messages = receiveUntilTerminal session "1"
     let error = List.exactlyOne messages
-    typeOf error |> equals "error"
+    typeOf error |> equals MessageTypes.Error
     let payload = payloadOf error
     payload.ValueKind |> equals JsonValueKind.Array
     Assert.Contains ("nope", payload[0].GetProperty("message").GetString ())
@@ -288,7 +293,7 @@ let ``A syntax error is sent as an error message with its place`` (query : strin
     let! messages = receiveUntilTerminal session "1"
 
     let error = List.exactlyOne messages
-    typeOf error |> equals "error"
+    typeOf error |> equals MessageTypes.Error
     Assert.Single ((payloadOf error).EnumerateArray ())
     |> assertSyntaxErrorJson query line column
 
@@ -320,7 +325,7 @@ let ``Client complete cancels the subscription and frees its id`` () : Task = ta
     session.Socket.EnqueueText """{"id":"1","type":"complete"}"""
     subscribe session "1" """{ hero(id: "1000") { name } }"""
     let! messages = receiveUntilTerminal session "1"
-    messages |> List.map typeOf |> equals [ "next"; "complete" ]
+    messages |> List.map typeOf |> equals [ MessageTypes.Next; MessageTypes.Complete ]
     do! closeFromClient session
 }
 
@@ -331,8 +336,10 @@ let ``A query with defer delivers the incremental payloads then complete`` () : 
     do! initialize session
     subscribe session "1" """{ hero(id: "1000") { name homePlanet @defer } }"""
     let! messages = receiveUntilTerminal session "1"
-    messages |> List.map typeOf |> equals [ "next"; "next"; "next"; "next"; "complete" ]
-    let payloads = messages |> List.filter (fun message -> typeOf message = "next") |> List.map payloadOf
+    messages
+    |> List.map typeOf
+    |> equals [ MessageTypes.Next; MessageTypes.Next; MessageTypes.Next; MessageTypes.Next; MessageTypes.Complete ]
+    let payloads = messages |> List.filter (fun message -> typeOf message = MessageTypes.Next) |> List.map payloadOf
     let initial = List.head payloads
     Assert.True (initial.GetProperty("hasNext").GetBoolean (), "The initial payload must have hasNext true")
     initial.GetProperty("data").GetProperty("hero").GetProperty("homePlanet").ValueKind |> equals JsonValueKind.Null
@@ -352,4 +359,102 @@ let ``Closing the connection cancels a running subscription`` () : Task = task {
     subscribe session "1" """subscription { watchMoon(id: "1") { id isMoon } }"""
     do! closeFromClient session
     session.Socket.ServerCloseStatus |> equals (ValueSome WebSocketCloseStatus.NormalClosure)
+}
+
+// The limits of the members of a request that the server keeps as JSON
+
+let private requestLimit = 100
+
+let private startWithRequestLimits () =
+    startConnection (fun options -> { options with MaxVariablesSize = requestLimit; MaxExtensionsSize = requestLimit })
+
+/// The payload of a request with a member that is an object of exactly the given size, and has the variable of the query
+let private payloadWith (memberName : string) (size : int) =
+    let build (padding : string) = $"""{{"id":"1000","padding":"%s{padding}"}}"""
+    let value = build (String ('x', size - (build "").Length))
+    let variables = if memberName = RequestMembers.Variables then "" else ""","variables":{"id":"1000"}"""
+    $"""{{"query":"query ($id: String!) {{ hero(id: $id) {{ name }} }}"%s{variables},"%s{memberName}":%s{value}}}"""
+
+[<Theory>]
+[<InlineData(RequestMembers.Variables)>]
+[<InlineData(RequestMembers.Extensions)>]
+let ``A request over a limit gets an error message and the connection goes on`` (memberName : string) : Task = task {
+    let session = startWithRequestLimits ()
+    use _ = session.Scope
+    do! initialize session
+
+    payloadWith memberName (requestLimit + 1) |> subscribeWithPayload session "1"
+    let! messages = receiveUntilTerminal session "1"
+
+    let error = List.exactlyOne messages
+    typeOf error |> equals MessageTypes.Error
+    error
+    |> payloadOf
+    |> _.EnumerateArray()
+    |> Assert.Single
+    |> _.GetProperty("message")
+    |> _.GetString()
+    |> equals $"The '%s{memberName}' of the request exceed the maximum size of %d{requestLimit} bytes."
+
+    // The id is free again, and a request of the largest size is executed
+    payloadWith memberName requestLimit |> subscribeWithPayload session "1"
+    let! messages = receiveUntilTerminal session "1"
+    messages |> List.map typeOf |> equals [ MessageTypes.Next; MessageTypes.Complete ]
+
+    do! closeFromClient session
+}
+
+[<Fact>]
+let ``A request over a limit is recognized when the type of the message comes after it`` () : Task = task {
+    let session = startWithRequestLimits ()
+    use _ = session.Scope
+    do! initialize session
+
+    session.Socket.EnqueueText $"""{{"payload":%s{payloadWith RequestMembers.Variables (requestLimit + 1)},"id":"1","type":"subscribe"}}"""
+    let! messages = receiveUntilTerminal session "1"
+
+    messages |> List.map typeOf |> equals [ MessageTypes.Error ]
+    do! closeFromClient session
+}
+
+[<Fact>]
+let ``A request over a limit before connection_init closes the connection with 4401`` () : Task = task {
+    let session = startWithRequestLimits ()
+    use _ = session.Scope
+
+    payloadWith RequestMembers.Variables (requestLimit + 1) |> subscribeWithPayload session "1"
+
+    do! waitForTask timeout "The connection did not end after the unauthorized subscribe" session.Run
+    do! session.Run
+    session.Socket.ServerCloseStatus |> equals (ValueSome (enum<WebSocketCloseStatus> CustomWebSocketStatus.Unauthorized))
+}
+
+[<Fact>]
+let ``A request over a limit with the id of a running subscription closes the connection with 4409`` () : Task = task {
+    let session = startWithRequestLimits ()
+    use _ = session.Scope
+    do! initialize session
+
+    subscribe session "1" """subscription { watchMoon(id: "1") { id isMoon } }"""
+    payloadWith RequestMembers.Variables (requestLimit + 1) |> subscribeWithPayload session "1"
+
+    do! waitForTask timeout "The connection did not end after the duplicate subscription id" session.Run
+    do! session.Run
+    session.Socket.ServerCloseStatus
+    |> equals (ValueSome (enum<WebSocketCloseStatus> CustomWebSocketStatus.SubscriberAlreadyExists))
+}
+
+[<Fact>]
+let ``The limits of a request do not apply to the payload of a ping`` () : Task = task {
+    let session = startWithRequestLimits ()
+    use _ = session.Scope
+    do! initialize session
+
+    let payload = payloadWith RequestMembers.Variables (requestLimit + 1)
+    session.Socket.EnqueueText $"""{{"type":"ping","payload":%s{payload}}}"""
+    use! pong = receive session
+
+    typeOf pong |> equals MessageTypes.Pong
+    pong |> payloadOf |> _.GetRawText() |> equals payload
+    do! closeFromClient session
 }
