@@ -428,6 +428,120 @@ let ``Field that a middleware adds to the type of another field is executed`` ()
     do! executor |> ensurePublishes [ "items", upcast [ box item ] ] "{ items { name length } }"
 }
 
+[<Fact>]
+let ``Field that a middleware adds to the subscription type is executed`` () : Task = task {
+    let subscriptionField (name : string) =
+        Define.SubscriptionField (name, Define.Object<unit> ("Root", [ itemsField ]), StringType, fun _ () (value : string) -> Some value)
+    let subscription = Define.SubscriptionObject<unit> ("Subscription", [ subscriptionField "changed" ])
+    let schema = Schema (Define.Object<unit> ("Query", [ itemsField ]), subscription = subscription)
+    let addSubscription =
+        overwrite (fun _ -> upcast Define.SubscriptionObject<unit> ("Subscription", [ subscriptionField "changed"; subscriptionField "added" ]))
+    let executor = Executor (schema, [ addSubscription ])
+
+    let! result = executor |> execute "subscription { added }"
+
+    match result with
+    | Stream _ -> ()
+    | response -> fail $"Expected a stream of the subscription, but got %A{response}"
+}
+
+[<Fact>]
+let ``Description that a custom schema gives an enum value stays when a middleware deprecates the value`` () : Task = task {
+    let colorType (deprecationReason : string voption) =
+        let red =
+            match deprecationReason with
+            | ValueSome reason -> Define.EnumValue ("RED", "red", "A color", reason)
+            | ValueNone -> Define.EnumValue ("RED", "red", "A color")
+        Define.Enum<string> ("Color", [ red ])
+    let describe (introspection : IntrospectionSchema) =
+        let describeValue (value : IntrospectionEnumVal) = { value with Description = ValueSome "A color of the application" }
+        let describeType (introspected : IntrospectionType) =
+            { introspected with EnumValues = introspected.EnumValues |> ValueOption.map (Array.map describeValue) }
+        { introspection with Types = introspection.Types |> Array.map describeType }
+    let schema =
+        createSchemaWith [ Define.Field ("color", colorType ValueNone, fun _ () -> "red") ]
+        |> withIntrospection describe
+    let executor = Executor (schema, [ overwrite (fun _ -> upcast colorType (ValueSome "Too bright")) ])
+    let red =
+        NameValueLookup.ofList [
+            "name", upcast "RED"
+            "description", upcast "A color of the application"
+            "isDeprecated", upcast true
+            "deprecationReason", upcast "Too bright"
+        ]
+
+    do!
+        executor
+        |> ensurePublishes
+            [ "__type", upcast NameValueLookup.ofList [ "enumValues", upcast [ box red ] ] ]
+            """{
+              __type (name : "Color") {
+                enumValues (includeDeprecated : true) { name description isDeprecated deprecationReason }
+              }
+            }"""
+}
+
+[<Fact>]
+let ``Root types of the schema of an executor have the fields that a middleware adds`` () =
+    let mutation = Define.Object<unit> ("Mutation", [ Define.Field ("change", StringType, fun _ () -> "changed") ])
+    let schema = Schema (Define.Object<unit> ("Query", [ itemsField ]), mutation)
+    let fieldNames = ref struct ([||], [||])
+    let readRoots =
+        Define.ExecutorMiddleware (
+            postCompile =
+                fun schema next ->
+                    let namesOf (root : ObjectDef) = root.Fields.Keys |> Seq.toArray
+                    let mutationFields = schema.Mutation |> ValueOption.map namesOf |> ValueOption.defaultValue [||]
+                    fieldNames.Value <- struct (namesOf schema.Query, mutationFields)
+                    next schema
+        )
+
+    Executor (schema, [ addRootField "Query"; addRootField "Mutation"; readRoots ])
+    |> ignore
+
+    let struct (queryFields, mutationFields) = fieldNames.Value
+    Assert.Equal<string> ([| "added"; "items" |], queryFields)
+    Assert.Equal<string> ([| "added"; "change" |], mutationFields)
+
+#nowarn 40 // The type refers to itself
+/// Executes a query whose type has a field of the query type itself, and a list whose filter argument a middleware adds
+let private executeRecursive (middlewares : IExecutorMiddleware list) (query : string) =
+    let root = { Name = "root" }
+    let rec queryType : ObjectDef<Item> =
+        DefineRec.Object<Item> (
+            "Query",
+            fieldsFn =
+                fun () -> [
+                    Define.Field("size", IntType, fun _ (_ : Item) -> 1).WithQueryWeight 10.0
+                    Define.Field ("items", ListOf ItemType, fun _ (item : Item) -> Seq.singleton item)
+                    Define.Field ("query", queryType, fun _ (item : Item) -> item)
+                ]
+        )
+    let executor =
+        Executor (Schema queryType, [ yield Define.ObjectListFilterMiddleware<Item, Item> (); yield! middlewares ])
+    executor.AsyncExecute (query, getMockInputContext, data = root)
+#warnon 40
+
+[<Fact>]
+let ``Introspection is found below a field of the query type that a middleware has changed`` () : Task = task {
+    let! result = "{ query { __schema { queryType { name } } } }" |> executeRecursive []
+
+    let queryType = NameValueLookup.ofList [ "queryType", upcast NameValueLookup.ofList [ "name", upcast "Query" ] ]
+    ensureDirect result
+    <| fun data errors ->
+        empty errors
+        data
+        |> equals (upcast NameValueLookup.ofList [ "query", upcast NameValueLookup.ofList [ "__schema", upcast queryType ] ])
+}
+
+[<Theory>]
+[<InlineData("{ size }")>]
+[<InlineData("{ query { size } }")>]
+let ``Fields of the query type have no weight when a middleware has changed the type`` (query : string) : Task = task {
+    let! result = query |> executeRecursive [ Define.QueryWeightMiddleware 5.0 ]
+
+    ensureDirect result <| fun _ errors -> empty errors
+}
 /// Keeps the introspection that a middleware gets once the schema is compiled
 let private exportIntrospection (exported : IntrospectionSchema voption ref) =
     Define.ExecutorMiddleware (

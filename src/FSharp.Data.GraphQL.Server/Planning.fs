@@ -53,16 +53,22 @@ let TypeNameMetaFieldDef : FieldDef<obj> =
         resolve = fun ctx (_:obj) -> ctx.ParentType.Name)
 
 let private tryFindDef (schema: ISchema) (objdef: ObjectDef) (field: Field) : FieldDef voption =
+        // By the name, as a field can still refer to the query type that a middleware has overwritten
+        let inline isQueryType () = objdef.Name = schema.Query.Name
         match field.Name with
-        | "__schema" when Object.ReferenceEquals(schema.Query, objdef) -> ValueSome (upcast SchemaMetaFieldDef)
-        | "__type" when Object.ReferenceEquals(schema.Query, objdef) -> ValueSome (upcast TypeMetaFieldDef)
+        | "__schema" when isQueryType () -> ValueSome (upcast SchemaMetaFieldDef)
+        | "__type" when isQueryType () -> ValueSome (upcast TypeMetaFieldDef)
         | "__typename" -> ValueSome (upcast TypeNameMetaFieldDef)
         | fieldName ->
             // Other types can still refer to the definition that a middleware has overwritten, while the document was validated
             // against the one in the type map
             let currentDef =
                 match objdef with
-                | SubscriptionObject _ -> objdef
+                // Its fields can be executed only if the type that overwrites it is one of a subscription as well
+                | SubscriptionObject _ ->
+                    schema.TypeMap.TryFind<SubscriptionObjectDef> objdef.Name
+                    |> ValueOption.map (fun subscriptionDef -> subscriptionDef :> ObjectDef)
+                    |> ValueOption.defaultValue objdef
                 | _ -> schema.TypeMap.TryFind<ObjectDef> (objdef.Name, includeDefaultTypes = true) |> ValueOption.defaultValue objdef
             currentDef.Fields |> Map.vtryFind fieldName
 

@@ -1491,7 +1491,8 @@ and [<CustomEquality; NoComparison>] internal ObjectDefinition<'Val> = {
 
     override x.Equals y =
         match y with
-        | :? ObjectDefinition<'Val> as f -> f.Name = x.Name
+        // Any other implementation as well, such as a type whose fields a middleware has changed
+        | :? ObjectDef<'Val> as f -> f.Name = x.Name
         | _ -> false
 
     override x.GetHashCode () =

@@ -470,9 +470,17 @@ type Schema<'Root>
 
     member internal _.JsonOptions = schemaConfig.JsonOptions
 
-    /// The same schema with other types, whose introspection is made of them if it is not given
+    /// The same schema with other types, among them its root types, whose introspection is made of them if it is not given
     member internal _.WithTypes (types : TypeMap, introspection : IntrospectionSchema voption) =
-        Schema<'Root> (query, mutation, subscription, schemaConfig, ValueSome types, introspection)
+        let current (root : 'Def when 'Def :> NamedDef) = types.TryFind<'Def> root.Name |> ValueOption.defaultValue root
+        Schema<'Root> (
+            current query,
+            mutation |> ValueOption.map current,
+            subscription |> ValueOption.map current,
+            schemaConfig,
+            ValueSome types,
+            introspection
+        )
 
 /// <summary>
 /// Carries what the middlewares of an executor have changed in the types of a custom schema over to the introspection that the
@@ -523,6 +531,13 @@ module internal CustomIntrospection =
             DeprecationReason = merge own.DeprecationReason before.DeprecationReason after.DeprecationReason
     }
 
+    let private mergeEnumValue (own : IntrospectionEnumVal) (before : IntrospectionEnumVal) (after : IntrospectionEnumVal) = {
+        own with
+            Description = merge own.Description before.Description after.Description
+            IsDeprecated = merge own.IsDeprecated before.IsDeprecated after.IsDeprecated
+            DeprecationReason = merge own.DeprecationReason before.DeprecationReason after.DeprecationReason
+    }
+
     let private mergeType (own : IntrospectionType) (before : IntrospectionType) (after : IntrospectionType) =
         let mergeReferences = mergeOptionalArrays (fun (reference : IntrospectionTypeRef) -> reference.Name.Value) merge
         {
@@ -532,7 +547,7 @@ module internal CustomIntrospection =
                 Fields = mergeOptionalArrays _.Name mergeField own.Fields before.Fields after.Fields
                 Interfaces = mergeReferences own.Interfaces before.Interfaces after.Interfaces
                 PossibleTypes = mergeReferences own.PossibleTypes before.PossibleTypes after.PossibleTypes
-                EnumValues = mergeOptionalArrays _.Name merge own.EnumValues before.EnumValues after.EnumValues
+                EnumValues = mergeOptionalArrays _.Name mergeEnumValue own.EnumValues before.EnumValues after.EnumValues
                 InputFields = mergeOptionalArrays _.Name mergeInput own.InputFields before.InputFields after.InputFields
         }
 
