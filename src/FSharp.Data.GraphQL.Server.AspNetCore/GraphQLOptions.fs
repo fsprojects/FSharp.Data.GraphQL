@@ -152,6 +152,10 @@ type GraphQLTransportWSOptions = {
     /// frames of the WebSocket protocol do not.
     /// </para>
     /// <para>
+    /// The time starts once the server has handled the last message and the last operation has ended. So a message that takes long to handle, such as
+    /// one for <see cref="GraphQLTransportWSOptions.CustomPingHandler"/>, does not use up the time of its client.
+    /// </para>
+    /// <para>
     /// This is about clients that need no connection. <see cref="Microsoft.AspNetCore.Builder.WebSocketOptions.KeepAliveTimeout"/> is about those
     /// that are gone. Must be positive, which the middleware checks when the application starts.
     /// </para>

@@ -12,6 +12,7 @@ open Xunit
 open FSharp.Data.GraphQL.Server.AspNetCore
 open FSharp.Data.GraphQL.Shared.WebSockets
 open FSharp.Data.GraphQL.Tests.AspNetCore
+open FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketConnectionTests.AuthenticationExpirationTests
 open FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketConnectionTests.Common
 
 let private withMaxActiveOperations (limit : int) (options : GraphQLOptions<Root>) = {
@@ -109,6 +110,27 @@ let ``An id that is in use closes the connection with 4409 at the limit too`` ()
     do! waitForTask timeout "The connection did not end after the duplicate subscription id" session.Run
     do! session.Run
     Assert.Equal (ValueSome (enum<WebSocketCloseStatus> CustomWebSocketStatus.SubscriberAlreadyExists), session.Socket.ServerCloseStatus)
+}
+
+[<Fact>]
+let ``An operation over the limit ends the connection of a client whose authentication has expired`` () : Task = task {
+    // Open a connection for an hour that runs as many operations as it may
+    let clock = ObservedClock ()
+    let expires = clock.GetUtcNow().AddHours 1.0
+    let session = startConnectionWithClock clock TestSchema.executor (withMaxActiveOperations 1 >> acceptUntil expires)
+    use _ = session.Scope
+    do! initialize session
+    subscribe session "1" endlessSubscription
+    do! pingPong session
+
+    // The clock is set forward, so the timer of the authentication is late. The client starts another operation
+    clock.SetForwardBy <- TimeSpan.FromHours 1.0
+    subscribe session "2" endlessSubscription
+
+    // The client is told to authenticate again, and not that it runs too many operations
+    do! waitForTask timeout "The connection did not end with the authentication of its client" session.Run
+    do! assertExpired session
+    Assert.Equal (1 + 1, session.Socket.SentFrames)
 }
 
 // Subscriptions that the client has completed, but whose source has not stopped yet

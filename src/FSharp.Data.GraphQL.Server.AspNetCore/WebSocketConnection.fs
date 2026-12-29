@@ -122,6 +122,23 @@ module internal WebSocketConnectionLimits =
     /// </summary>
     let nextClockCheck (remaining : TimeSpan) = TimeSpan.FromMilliseconds (ceil (min remaining ClockCheckInterval).TotalMilliseconds)
 
+/// The latest of the timestamps that several threads record, in whatever order they do.
+type internal LatestTimestamp
+    /// <param name="initial">The timestamp to start with.</param>
+    (initial : int64) =
+
+    let mutable latest = initial
+
+    /// The latest timestamp recorded so far.
+    member _.Value = Volatile.Read &latest
+
+    /// Keeps the timestamp, unless a later one is recorded already.
+    member _.Record (timestamp : int64) =
+        let mutable current = Volatile.Read &latest
+        while timestamp > current do
+            let found = Interlocked.CompareExchange (&latest, timestamp, current)
+            current <- if found = current then timestamp else found
+
 /// What the control loop of a connection found in one of its queues.
 [<Struct>]
 type private NextConnectionEvent =
@@ -262,17 +279,9 @@ type internal GraphQLWebSocketConnection<'Root>
     let mutable nextGeneration = 0
     // When the client has last completed a subscription that ran, as a timestamp of the time provider
     let mutable lastCompletionAt = timeProvider.GetTimestamp ()
-    // When the last worker has ended, as a timestamp of the time provider. Written by the workers, read by the control loop
-    let mutable lastWorkerEndAt = timeProvider.GetTimestamp ()
-
-    /// Keeps the time at which a worker ends, unless another one has ended later: the workers may store their times in another order than they took
-    /// them in
-    let recordWorkerEnd () =
-        let endedAt = timeProvider.GetTimestamp ()
-        let mutable latest = Volatile.Read &lastWorkerEndAt
-        while endedAt > latest do
-            let found = Interlocked.CompareExchange (&lastWorkerEndAt, endedAt, latest)
-            latest <- if found = latest then endedAt else found
+    // When the last worker has ended, as a timestamp of the time provider. Written by the workers, which may record their times in another order than
+    // they took them in, and read by the control loop
+    let lastWorkerEnd = LatestTimestamp (timeProvider.GetTimestamp ())
 
     /// Waits until the client has made the room that the control loop waits for. The control loop takes no message from the inbox
     /// meanwhile, so the reader may have to wait too, and then nothing shows whether the client has left: one that takes nothing
@@ -375,7 +384,7 @@ type internal GraphQLWebSocketConnection<'Root>
             try
                 do! worker.RunAsync (stop.Token, resultToken)
             finally
-                recordWorkerEnd ()
+                lastWorkerEnd.Record (timeProvider.GetTimestamp ())
         }
         active[id] <- generation
         // Registered in the same synchronous stretch as the start, so a worker that ends synchronously only queues
@@ -467,6 +476,9 @@ type internal GraphQLWebSocketConnection<'Root>
         let limitReached () = $"The connection already runs %d{maxActiveOperations} operations, which is the most it may run at once"
         if active.ContainsKey id then
             closeOnUsedId id
+            return false
+        // Before the limit, as a client whose authentication has expired has to be told that instead
+        elif mayNotBeServed () then
             return false
         elif active.Count >= maxActiveOperations then
             return! rejectSubscribe id (GQLProblemDetails.Create (limitReached ()))
@@ -606,7 +618,7 @@ type internal GraphQLWebSocketConnection<'Root>
                     let! _ = Task.WhenAny [| available :> Task; yield! running |]
                     ()
                 else
-                    let idle = timeProvider.GetElapsedTime (max waitStarted (Volatile.Read &lastWorkerEndAt))
+                    let idle = timeProvider.GetElapsedTime (max waitStarted lastWorkerEnd.Value)
                     if idle >= idleTimeout then
                         isIdle <- true
                     else

@@ -200,28 +200,45 @@ let ``The time starts with the last end of several operations, even when an earl
     clock.OnTimestamp <-
         fun () ->
             firstEnded.SetResult ()
-            canRecord.Wait ()
-    subscriptions[0].OnCompleted ()
-    do! waitForTask timeout "The first subscription did not end" firstEnded.Task
-
-    // The second one ends half an hour later, and records that
-    clock.Advance (TimeSpan.FromMinutes 30.0)
-    let secondEnded = TaskCompletionSource TaskCreationOptions.RunContinuationsAsynchronously
-    clock.OnTimestamp <- secondEnded.SetResult
-    subscriptions[1].OnCompleted ()
-    do! waitForTask timeout "The second subscription did not end" secondEnded.Task
-    clock.OnTimestamp <- ignore
-
-    // A minute later the first one does too. The client still has the whole time from the end of the second one
+            canRecord.Wait longestStop |> ignore
     let passed = TimeSpan.FromMinutes 1.0
-    clock.Advance passed
-    do!
-        untilWaiting clock session (fun () ->
-            canRecord.Set ()
-            Task.CompletedTask
-        )
+    try
+        subscriptions[0].OnCompleted ()
+        do! waitForTask timeout "The first subscription did not end" firstEnded.Task
+
+        // The second one ends half an hour later, and records that
+        clock.Advance (TimeSpan.FromMinutes 30.0)
+        let secondEnded = TaskCompletionSource TaskCreationOptions.RunContinuationsAsynchronously
+        clock.OnTimestamp <- secondEnded.SetResult
+        subscriptions[1].OnCompleted ()
+        do! waitForTask timeout "The second subscription did not end" secondEnded.Task
+        clock.OnTimestamp <- ignore
+
+        // A minute later the first one does too
+        clock.Advance passed
+        do!
+            untilWaiting clock session (fun () ->
+                canRecord.Set ()
+                Task.CompletedTask
+            )
+    finally
+        // Also when a check has failed, as the first subscription would hold its thread otherwise
+        canRecord.Set ()
+
+    // The client still has the whole time from the end of the second one
     do! session |> assertClosedWhenIdleFor passed clock
 }
+
+/// The connection does not show when an operation has recorded its end, so the test before this one cannot tell for sure that they come in this order
+[<Fact>]
+let ``An earlier end that is recorded after a later one does not replace it`` () =
+    // Record the ends out of order
+    let lastEnd = LatestTimestamp 1L
+    lastEnd.Record 3L
+    lastEnd.Record 2L
+
+    // The later one stays
+    Assert.Equal (3L, lastEnd.Value)
 
 [<Fact>]
 let ``A message that comes at the moment when the connection would be closed keeps it open`` () : Task = task {
@@ -257,7 +274,11 @@ let ``An idle client whose authentication has expired is told to authenticate ag
     let session =
         startConnectionWithClock clock TestSchema.executor (withIdleTimeout >> acceptUntil (clock.GetUtcNow () + 2.0 * idleTimeout))
     use _ = session.Scope
-    do! untilWaiting clock session (fun () -> initialize session)
+    do! initialize session
+    // One timer is for the authentication, and the other one for the client
+    do!
+        (fun () -> clock.TimersFor WebSocketConnectionLimits.ClockCheckInterval = 2)
+        |> waitUntil (fun () -> "The connection does not wait for its client")
 
     // The clock is set forward right when the client has been idle for the whole time, so the timer of the authentication is late
     clock.OnTimestamp <- fun () -> clock.SetForwardBy <- 2.0 * idleTimeout
