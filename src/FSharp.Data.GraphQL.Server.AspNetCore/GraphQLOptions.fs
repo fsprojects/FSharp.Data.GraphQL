@@ -47,6 +47,11 @@ type ConnectionInitResult =
 /// The payload comes from a client that nobody has checked yet: there is none when the client sends <c>null</c> or leaves it out, and it may be any
 /// other JSON value instead of an object.
 /// </para>
+/// <para>
+/// The payload for <c>connection_ack</c> is written after the handler has returned, so its <see cref="JsonDocument"/> must not be disposed by then,
+/// for example by <see langword="use"/>. The server does not dispose it: the handler can return the same document for every client, or give a new one
+/// to <see cref="HttpResponse.RegisterForDispose"/>, which disposes it once the connection has ended.
+/// </para>
 /// </remarks>
 type ConnectionInitHandler = CancellationToken -> HttpContext -> JsonDocument voption -> Task<ConnectionInitResult>
 
