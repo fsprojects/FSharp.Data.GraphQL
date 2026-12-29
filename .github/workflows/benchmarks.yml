@@ -67,11 +67,23 @@ jobs:
 
     - name: Run benchmarks
       # In bash, because PowerShell on Linux expands a `*` that comes from a variable into file names, and only
-      # a quoted literal stops that. `set -f` turns the expansion off, so the patterns reach BenchmarkDotNet as they are
-      # and the spaces between them still split them into separate arguments.
+      # a quoted literal stops that. `read` splits the filter at the spaces and expands nothing, so the patterns reach
+      # BenchmarkDotNet as they are.
+      # BenchmarkDotNet would take a pattern that starts with `-` for an option, print an error of its parser
+      # and exit with 0, so such a pattern is rejected here.
       run: |
-        set -f
-        dotnet run --project tests/FSharp.Data.GraphQL.Benchmarks --configuration Release --no-launch-profile -- --filter $BENCHMARK_FILTER --job "$BENCHMARK_JOB" --artifacts benchmark-results
+        read -r -a filters <<< "$BENCHMARK_FILTER"
+        if [ "${#filters[@]}" -eq 0 ]; then
+          echo "::error::The filter is empty. Use * to run every benchmark."
+          exit 1
+        fi
+        for filter in "${filters[@]}"; do
+          if [[ "$filter" == -* ]]; then
+            echo "::error::The filter takes only glob patterns separated by spaces, but one of them starts with '-'."
+            exit 1
+          fi
+        done
+        dotnet run --project tests/FSharp.Data.GraphQL.Benchmarks --configuration Release --no-launch-profile -- --filter "${filters[@]}" --job "$BENCHMARK_JOB" --artifacts benchmark-results
       shell: bash
 
     - name: Add the results to the summary of the run

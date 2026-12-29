@@ -21,7 +21,7 @@ dotnet run -c Release --project tests/FSharp.Data.GraphQL.Benchmarks -- --list f
 
 ## Running them on GitHub
 
-The `Benchmarks` workflow never starts by itself. Open **Actions → Benchmarks → Run workflow**, choose the branch, the filter and the job. The tables appear in the summary of the run, and the full reports are in its `benchmark-results` artifact.
+The `Benchmarks` workflow does not start for a push or an ordinary pull request. The only automatic run is one `Dry` pass for a pull request that changes `.github/workflows/benchmarks.yml`. To measure, open **Actions → Benchmarks → Run workflow**, choose the branch, the filter and the job. The tables appear in the summary of the run, and the full reports are in its `benchmark-results` artifact.
 
 The runners of GitHub are shared virtual machines of different models, so times from two runs differ by tens of percent for the same code. Compare times within one run only. The allocated bytes do not depend on the machine.
 
