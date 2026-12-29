@@ -122,7 +122,7 @@ function Heroes() {
       </select>
       {deliveries.map((option) => (
         <label key={option.title}>
-          <input type="radio" checked={option === delivery} onChange={() => setDelivery(option)} />
+          <input type="radio" name="delivery" checked={option === delivery} onChange={() => setDelivery(option)} />
           {option.title}
         </label>
       ))}
@@ -134,7 +134,8 @@ function Heroes() {
 const deathStar = { id: '3' }
 
 function Moon() {
-  const planet = useQuery(PLANET, { variables: deathStar })
+  // The planet may have changed while the page was closed, and the subscription tells only what happens from now on
+  const planet = useQuery(PLANET, { variables: deathStar, fetchPolicy: 'cache-and-network' })
   // The page shows the error below. Without a handler the browser would report it as an unhandled one too.
   const [setMoon, mutation] = useMutation(SET_MOON, { onError() {} })
   // Apollo Client puts every update into its cache, so the check box follows the changes made in other windows

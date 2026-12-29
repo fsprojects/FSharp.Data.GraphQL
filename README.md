@@ -66,7 +66,7 @@ Open `FSharp.Data.GraphQL.slnx`, make `star-wars-api` the startup project and pr
 dotnet run --project samples/star-wars-api
 ```
 
-The API starts the client and redirects the browser to it. The client needs [Node.js](https://nodejs.org) 22.13 or later, and its first start takes longer, because it installs the npm packages.
+The API starts the client and redirects the browser to it. The client needs [Node.js](https://nodejs.org) 22.13 or a later release of 22, 24, or 26 or later, and its first start takes longer, because it installs the npm packages.
 
 | Launch profile | What it starts |
 | --- | --- |
@@ -81,7 +81,9 @@ To start only the API from the command line, name the profile:
 dotnet run --project samples/star-wars-api --launch-profile "API only"
 ```
 
-The scripts in [`samples/client-provider`](samples/client-provider) need only the API. In development the API also has the IDEs `/nitro`, `/graphiql` and `/altair` and the schema viewer `/voyager`.
+Of the scripts in [`samples/client-provider`](samples/client-provider), `field_aliases.fsx`, `http_headers_introspection.fsx`, `mutations.fsx`, `parameters.fsx`, `short_hand_query.fsx`, `standard_features.fsx` and `using_query_file.fsx` need only the API. `github_access.fsx` and `graphql_client.fsx` call the API of GitHub and need a token, and the ones in [`file-upload`](samples/client-provider/file-upload/README.md) need their own server.
+
+In development the API also has the IDEs `/nitro`, `/graphiql` and `/altair` and the schema viewer `/voyager`.
 
 ## Stream features
 

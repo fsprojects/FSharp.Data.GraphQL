@@ -7,7 +7,7 @@ A React client of the [Star Wars API](../star-wars-api), built with Vite. It has
 
 ## Start
 
-The client needs [Node.js](https://nodejs.org) 22.13 or later.
+The client needs [Node.js](https://nodejs.org) 22.13 or a later release of 22, 24, or 26 or later.
 
 Start the API with the launch profile `http` or `https`: press F5 in Visual Studio, or run the following command and open <http://localhost:8086/index.html>.
 
