@@ -509,10 +509,14 @@ module internal CustomIntrospection =
                     item
         |]
 
-    let private mergeOptionalArrays nameOf mergeItem own before after =
+    let private mergeOptional (mergeValue : 'T -> 'T -> 'T -> 'T) (own : 'T voption) (before : 'T voption) (after : 'T voption) =
         match own, before, after with
-        | ValueSome own, ValueSome before, ValueSome after -> ValueSome (mergeArrays nameOf mergeItem own before after)
+        | ValueSome own, ValueSome before, ValueSome after -> ValueSome (mergeValue own before after)
+        // The schema hides what its types have
+        | ValueNone, ValueSome _, _ -> ValueNone
         | _ -> merge own before after
+
+    let private mergeOptionalArrays nameOf mergeItem = mergeOptional (mergeArrays nameOf mergeItem)
 
     let rec private namedReferenceOf (reference : IntrospectionTypeRef) =
         match reference.OfType with
@@ -585,11 +589,6 @@ module internal CustomIntrospection =
             Args = mergeArrays _.Name mergeInput own.Args before.Args after.Args
     }
 
-    let private mergeOptionalRoot own before after =
-        match own, before, after with
-        | ValueSome own, ValueSome before, ValueSome after -> ValueSome (mergeReference own before after)
-        | _ -> merge own before after
-
     /// <summary>
     /// Updates the introspection of a custom schema.
     /// </summary>
@@ -598,8 +597,8 @@ module internal CustomIntrospection =
     /// <param name="after">The introspection made of the types that the middlewares have left.</param>
     let update (own : IntrospectionSchema) (before : IntrospectionSchema) (after : IntrospectionSchema) = {
         QueryType = mergeReference own.QueryType before.QueryType after.QueryType
-        MutationType = mergeOptionalRoot own.MutationType before.MutationType after.MutationType
-        SubscriptionType = mergeOptionalRoot own.SubscriptionType before.SubscriptionType after.SubscriptionType
+        MutationType = mergeOptional mergeReference own.MutationType before.MutationType after.MutationType
+        SubscriptionType = mergeOptional mergeReference own.SubscriptionType before.SubscriptionType after.SubscriptionType
         Types = mergeArrays _.Name mergeType own.Types before.Types after.Types
         Directives = mergeArrays _.Name mergeDirective own.Directives before.Directives after.Directives
     }

@@ -2132,7 +2132,8 @@ and [<CustomEquality; NoComparison>] SubscriptionObjectDefinition<'Val> = {
         member x.Fields = x.Fields
     override x.Equals y =
         match y with
-        | :? SubscriptionObjectDefinition<'Val> as f -> f.Name = x.Name
+        // The same rule as that of the other object types, for the equality to hold in both directions
+        | :? ObjectDef<'Val> as f -> f.Name = x.Name
         | _ -> false
 
     override x.GetHashCode () =

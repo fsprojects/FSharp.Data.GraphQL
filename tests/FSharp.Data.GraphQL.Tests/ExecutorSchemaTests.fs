@@ -542,6 +542,7 @@ let ``Fields of the query type have no weight when a middleware has changed the 
 
     ensureDirect result <| fun _ errors -> empty errors
 }
+
 /// Keeps the introspection that a middleware gets once the schema is compiled
 let private exportIntrospection (exported : IntrospectionSchema voption ref) =
     Define.ExecutorMiddleware (
@@ -605,7 +606,9 @@ let private createPetSchema () =
 let ``Object type that a middleware adds to a union is executed`` (hasResolveType : bool) : Task = task {
     let catType = animalType<Cat> "Cat"
     let dogType = animalType<Dog> "Dog"
+    let isResolvedByUnion = ref false
     let resolveType (animal : Animal) : ObjectDef =
+        isResolvedByUnion.Value <- true
         match animal with
         | :? Cat -> upcast catType
         | _ -> upcast dogType
@@ -622,6 +625,9 @@ let ``Object type that a middleware adds to a union is executed`` (hasResolveTyp
               pet { __typename ... on Dog { sound } }
               pets { __typename ... on Dog { sound } }
             }"""
+
+    // The types have checks of their own, so the values would be resolved without the function of the union as well
+    Assert.Equal (hasResolveType, isResolvedByUnion.Value)
 }
 
 [<Fact>]
@@ -773,6 +779,83 @@ let ``Custom schema publishes the description of the type of a directive argumen
     let skip = introspection.Directives |> Array.find (fun directive -> directive.Name = "skip")
     let condition = skip.Args |> Array.exactlyOne
     Assert.Equal (ValueSome (ValueSome "Another boolean"), condition.Type.OfType |> ValueOption.map _.Description)
+
+[<Theory>]
+[<InlineData("Mutation")>]
+[<InlineData("Subscription")>]
+let ``Root type that a custom schema hides stays hidden when a middleware changes it`` (changedType : string) : Task = task {
+    let mutationType (description : string) =
+        Define.Object<unit> ("Mutation", [ Define.Field ("change", StringType, fun _ () -> "changed") ], description)
+    let subscriptionType (description : string) =
+        let changed =
+            Define.SubscriptionField (
+                "changed",
+                Define.Object<unit> ("Root", [ itemsField ]),
+                StringType,
+                fun _ () (value : string) -> Some value
+            )
+        Define.SubscriptionObject<unit> ("Subscription", [ changed ], description)
+    let hideRoots (introspection : IntrospectionSchema) =
+        { introspection with MutationType = ValueNone; SubscriptionType = ValueNone }
+    let schema =
+        Schema (Define.Object<unit> ("Query", [ itemsField ]), mutationType "Before", subscriptionType "Before") :> ISchema<unit>
+        |> withIntrospection hideRoots
+    let changeRoot =
+        overwrite (fun _ ->
+            match changedType with
+            | "Mutation" -> upcast mutationType "After"
+            | _ -> upcast subscriptionType "After"
+        )
+    let executor = Executor (schema, [ changeRoot ])
+
+    do!
+        executor
+        |> ensurePublishes
+            [ "__schema", upcast NameValueLookup.ofList [ "mutationType", null; "subscriptionType", null ] ]
+            "{ __schema { mutationType { name } subscriptionType { name } } }"
+}
+
+[<Fact>]
+let ``Possible types that a custom schema hides stay hidden when a middleware adds a type`` () : Task = task {
+    let hidePossibleTypes (introspection : IntrospectionSchema) =
+        let hide (introspected : IntrospectionType) = { introspected with PossibleTypes = ValueNone }
+        { introspection with Types = introspection.Types |> Array.map hide }
+    let schema = createAnimalSchema () |> withIntrospection hidePossibleTypes
+    let executor = Executor (schema, [ addDog ])
+
+    do!
+        executor
+        |> ensurePublishes
+            [ "__type", upcast NameValueLookup.ofList [ "possibleTypes", null ] ]
+            """{ __type (name : "Animal") { possibleTypes { name } } }"""
+}
+
+[<Fact>]
+let ``Definitions of one object type are equal in both directions`` () =
+    let field = Define.Field ("changed", StringType, fun _ () -> "changed")
+    let subscriptionField =
+        Define.SubscriptionField ("changed", Define.Object<unit> ("Root", [ field ]), StringType, fun _ () (value : string) -> Some value)
+    let object = Define.Object<unit> ("Subscription", [ field ])
+    let subscription = Define.SubscriptionObject<unit> ("Subscription", [ subscriptionField ]) :> ObjectDef<unit>
+    let definitions : obj[] = [|
+        object
+        object.WithFields [ field ]
+        subscription
+        subscription.WithFields [ field ]
+    |]
+    let others : obj[] = [|
+        Define.Object<unit> ("Other", [ field ])
+        Define.Object<Item> ("Subscription", [ Define.Field ("name", StringType, fun _ (item : Item) -> item.Name) ])
+    |]
+
+    for definition in definitions do
+        for same in definitions do
+            Assert.Equal<obj> (definition, same)
+            Assert.Equal (definition.GetHashCode (), same.GetHashCode ())
+        for other in others do
+            Assert.NotEqual<obj> (definition, other)
+            Assert.NotEqual<obj> (other, definition)
+
 [<Fact>]
 let ``Custom schema that changes is seen by an earlier executor as it was`` () : Task = task {
     let current = ref (createSchema ())
