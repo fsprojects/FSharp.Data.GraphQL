@@ -102,7 +102,8 @@ type GraphQLTransportWSOptions = {
     /// </para>
     /// <para>
     /// The connection is closed with <see cref="FSharp.Data.GraphQL.Shared.WebSockets.CustomWebSocketStatus.Forbidden"/> (4403). Its subscriptions
-    /// end at once and no further operation starts, but an operation in progress still gets its result.
+    /// end at once and no further operation starts, but an operation in progress still gets its result, without the deferred parts that are not
+    /// ready yet.
     /// </para>
     /// <para>
     /// A <see cref="ConnectionInitHandler"/> that sets <see cref="HttpContext.User"/> replaces the authentication of the handshake, so it has to give

@@ -8,7 +8,9 @@ open System.Threading.Tasks
 open Microsoft.Extensions.Time.Testing
 open Xunit
 
+open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Server.AspNetCore
+open FSharp.Data.GraphQL.Types
 open FSharp.Data.GraphQL.Shared.WebSockets
 open FSharp.Data.GraphQL.Tests.AspNetCore
 open FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketConnectionTests.Common
@@ -49,6 +51,36 @@ type private HeldSource (released : ManualResetEventSlim) =
         member _.Subscribe subscriber =
             observer <- ValueSome subscriber
             Disposable.Create (fun () -> released.Wait ())
+
+/// An executor with an object whose field waits for the task, and with a text that takes as much room as a large pong
+let private createExecutorWaitingFor (slow : Task<string>) =
+    // The resolver of a deferred field itself runs before the initial result, so the slow field is one of the object
+    let slowType =
+        Define.Object<Root> ("Slow", [ Define.AsyncField ("value", StringType, fun _ (_ : Root) -> Async.AwaitTask slow) ])
+    let query =
+        Define.Object<Root> (
+            "Query",
+            [
+                Define.Field ("text", StringType, fun _ (_ : Root) -> String ('x', largePongSize))
+                Define.Field ("slow", Nullable slowType, fun _ (root : Root) -> Some root)
+            ]
+        )
+    Executor (Schema<Root> query)
+
+/// Checks that the message is the initial result of an operation of that executor, whose deferred part is still to come
+let private assertInitial (message : ReceivedMessage) =
+    Assert.Equal (MessageTypes.Next, message.Type)
+    let payload = wantValueSome message.Payload
+    Assert.Equal (largePongSize, payload.GetProperty("data").GetProperty("text").GetString().Length)
+    Assert.True (payload.GetProperty("hasNext").GetBoolean (), "The initial result does not tell that there is a deferred part")
+
+let private waitUntilExpirationIsLogged (logger : RecordingLogger) =
+    (fun () ->
+        logger.Entries
+        |> Seq.exists (fun struct (_, entry) -> entry.StartsWith ("Closing the connection, since the authentication", StringComparison.Ordinal))
+    )
+    |> waitUntil (fun () -> "The authentication of the client did not expire")
+
 /// Checks that the connection was closed because of the authentication, and not for another reason
 let private assertExpired (session : Session) : Task = task {
     do! session.Run
@@ -188,6 +220,107 @@ let ``An operation with a deferred part that is running when the authentication 
     let! complete = receive session
     Assert.Equal (MessageTypes.Complete, complete.Type)
     Assert.Equal (1 + 2, session.Socket.SentFrames)
+}
+
+/// As above, when the authentication expires while the deferred part is still awaited
+[<Fact>]
+let ``An operation whose deferred part is still running when the authentication expires is completed`` () : Task = task {
+    // Open a connection for an hour
+    let clock = FakeTimeProvider ()
+    let slow = TaskCompletionSource<string> TaskCreationOptions.RunContinuationsAsynchronously
+    let session =
+        startConnectionWithClockAnd clock (createExecutorWaitingFor slow.Task) (acceptUntil (clock.GetUtcNow().AddHours 1.0))
+    use _ = session.Scope
+    do! initialize session
+
+    // Run an operation whose deferred part does not end
+    subscribe session "1" "{ text slow @defer { value } }"
+    let! initial = receive session
+    assertInitial initial
+
+    // It is complete before the connection is closed
+    do! session.Run |> advanceUntilEnd clock "The connection did not end with the authentication of its client"
+    do! assertExpired session
+    let! complete = receive session
+    Assert.Equal (MessageTypes.Complete, complete.Type)
+    Assert.Equal (ValueSome "1", complete.Id)
+    Assert.Equal (0, session.Socket.Sent.Count)
+    slow.SetResult "too late"
+}
+
+/// As above, when the client is slow to read
+[<Fact>]
+let ``The initial result of an operation with a deferred part is sent when the authentication expires while it waits for room`` () : Task = task {
+    // Open a connection for an hour
+    let clock = FakeTimeProvider ()
+    let logger = RecordingLogger ()
+    let slow = TaskCompletionSource<string> TaskCreationOptions.RunContinuationsAsynchronously
+    let session =
+        startConnectionLoggingWithClock logger clock (createExecutorWaitingFor slow.Task) (acceptUntil (clock.GetUtcNow().AddHours 1.0))
+    use _ = session.Scope
+    do! initialize session
+
+    // The client stops reading, so that the result of its operation has to wait for room
+    session.Socket.BlockSends ()
+    let pongs = handledWithoutReading - 1
+    for number in 1..pongs do
+        session.Socket.EnqueueText (numberedPing number largePongSize)
+    subscribe session "1" "{ text slow @defer { value } }"
+    do!
+        (fun () ->
+            logger.Entries
+            |> Seq.exists (fun struct (_, entry) -> entry.StartsWith ("<- Response: Next", StringComparison.Ordinal))
+        )
+        |> waitUntil (fun () -> "The server did not prepare the initial result")
+
+    // The authentication expires before the client reads again
+    clock.Advance (TimeSpan.FromHours 1.0)
+    do! waitUntilExpirationIsLogged logger
+    session.Socket.ResumeSends ()
+    do! waitForTask timeout "The connection did not end with the authentication of its client" session.Run
+    do! assertExpired session
+
+    // The client gets the result, and learns that the operation is over
+    for _ in 1..pongs do
+        let! pong = receive session
+        Assert.Equal (MessageTypes.Pong, pong.Type)
+    let! initial = receive session
+    assertInitial initial
+    let! complete = receive session
+    Assert.Equal (MessageTypes.Complete, complete.Type)
+    slow.SetResult "too late"
+}
+
+[<Fact>]
+let ``A connection is closed with 4403 even when the clock is set back after the authentication has expired`` () : Task = task {
+    // Open a connection for an hour, whose ping handler waits for the test
+    let clock = FakeTimeProvider ()
+    let logger = RecordingLogger ()
+    let struct (gate, handler) = gatedPingHandler ()
+    let handling = TaskCompletionSource TaskCreationOptions.RunContinuationsAsynchronously
+    let signallingHandler : PingHandler = fun services payload ->
+        handling.SetResult ()
+        handler services payload
+    let session =
+        startConnectionLoggingWithClock
+            logger
+            clock
+            TestSchema.executor
+            (acceptUntil (clock.GetUtcNow().AddHours 1.0) >> withPingHandler signallingHandler)
+    use _ = session.Scope
+    do! initialize session
+
+    // The authentication expires while a ping is handled, and the clock is set back before the connection ends
+    session.Socket.EnqueueText """{"type":"ping"}"""
+    do! waitForTask timeout "The server did not handle the ping" handling.Task
+    clock.Advance (TimeSpan.FromHours 1.0)
+    do! waitUntilExpirationIsLogged logger
+    clock.AdjustTime (clock.GetUtcNow().AddHours -1.0)
+    gate.SetResult ()
+
+    // The client is told all the same
+    do! waitForTask timeout "The connection did not end with the authentication of its client" session.Run
+    do! assertExpired session
 }
 
 [<Fact>]

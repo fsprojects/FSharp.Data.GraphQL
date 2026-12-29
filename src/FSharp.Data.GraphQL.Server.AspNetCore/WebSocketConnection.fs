@@ -194,12 +194,19 @@ type internal GraphQLWebSocketConnection<'Root>
     // When the authentication of the client expires, and the wait that ends the lifetime then. Both are set when the client is accepted
     let mutable authenticationExpires : DateTimeOffset voption = ValueNone
     let mutable expiration = Task.CompletedTask
+    // Whether that time has come. It stays so when the clock is set back, as the connection may be ending because of it already
+    [<VolatileField>]
+    let mutable hasExpired = false
 
     /// Whether the authentication of the client has expired. The clock may tell it before the wait for that time has ended: a wait does not notice
     /// at once that the clock was set or that the computer was asleep
     let isExpired () =
-        authenticationExpires
-        |> ValueOption.exists (fun expires -> expires <= timeProvider.GetUtcNow ())
+        if
+            authenticationExpires
+            |> ValueOption.exists (fun expires -> expires <= timeProvider.GetUtcNow ())
+        then
+            hasExpired <- true
+        hasExpired
 
     /// Whether the connection has to end, so that nothing more may be started for the client
     let mayNotBeServed () = lifetimeToken.IsCancellationRequested || isExpired ()
@@ -298,11 +305,19 @@ type internal GraphQLWebSocketConnection<'Root>
             queueMessage ()
     }
 
-    /// Starts a worker for a subscription whose id is free, registering it under a fresh generation.
-    let startWorker (id : SubscriptionId) (source : IObservable<'T>) (payloads : ISubscriptionPayloads<'T>) (maxWaitingEvents : int voption) =
+    /// Starts a worker for a subscription whose id is free, registering it under a fresh generation. When the connection ends, an operation that has
+    /// a result still gets its client that result, and its end.
+    let startWorker
+        (hasResult : bool)
+        (id : SubscriptionId)
+        (source : IObservable<'T>)
+        (payloads : ISubscriptionPayloads<'T>)
+        (maxWaitingEvents : int voption)
+        =
         let generation = nextGeneration
         nextGeneration <- nextGeneration + 1
-        let cancellation = CancellationTokenSource.CreateLinkedTokenSource lifetimeToken
+        // Cancelled when the client completes the subscription, or once the connection no longer waits for the results
+        let cancellation = new CancellationTokenSource ()
         let worker =
             SubscriptionWorker<'T>(
                 id,
@@ -315,6 +330,11 @@ type internal GraphQLWebSocketConnection<'Root>
                 options.MaskUnexpectedErrors,
                 logger
             )
+        let run : Task = task {
+            use stop = CancellationTokenSource.CreateLinkedTokenSource (cancellation.Token, lifetimeToken)
+            let resultToken = if hasResult then cancellation.Token else stop.Token
+            do! worker.RunAsync (stop.Token, resultToken)
+        }
         active[id] <- generation
         // Registered in the same synchronous stretch as the start, so a worker that ends synchronously only queues
         // its end: the control loop processes it after this registration
@@ -322,7 +342,8 @@ type internal GraphQLWebSocketConnection<'Root>
             Id = id
             Generation = generation
             Cancellation = cancellation
-            Worker = worker.RunAsync cancellation.Token
+            Worker = run
+            Result = if hasResult then worker.ResultQueued else Task.CompletedTask
         }
 
     /// Closes the connection of a client that starts an operation with the id of one that still runs
@@ -405,11 +426,11 @@ type internal GraphQLWebSocketConnection<'Root>
                             // Clients run the operations that are not complete again once they have connected again, a mutation included
                             do! send (Complete id)
                         else
-                            startWorker id events payloads ValueNone
+                            startWorker true id events payloads ValueNone
                     | Stream events ->
                         if not (mayNotBeServed ()) then
                             let events = events |> Observable.map (maskSubscriptionEvent options.MaskUnexpectedErrors logger)
-                            startWorker id events (StreamPayloads logger) (ValueSome WebSocketConnectionLimits.SubscriptionEventQueueCapacity)
+                            startWorker false id events (StreamPayloads logger) (ValueSome WebSocketConnectionLimits.SubscriptionEventQueueCapacity)
                 with ex ->
                     logger.LogError (ex, "Unexpected error during subscription with id '{id}'", id)
                     do! send (ServerError (id, problemDetailsOfObservableError options.MaskUnexpectedErrors ex))
@@ -573,6 +594,7 @@ type internal GraphQLWebSocketConnection<'Root>
                 // Rounded up to the milliseconds that the wait counts in, as a shorter one would end at once
                 do! Task.Delay (TimeSpan.FromMilliseconds (ceil wait.TotalMilliseconds), timeProvider, lifetimeToken)
                 remaining <- expires - timeProvider.GetUtcNow ()
+            hasExpired <- true
             logger.LogInformation "Closing the connection, since the authentication of its client has expired"
             lifetime.Cancel ()
         with :? OperationCanceledException ->
@@ -704,10 +726,12 @@ type internal GraphQLWebSocketConnection<'Root>
         lifetime.Cancel ()
         do! expiration
         // Not once the workers have stopped, since a source that is slow to stop would keep the client from learning that it has to authenticate
-        // again. A cancelled worker queues nothing more, so the client only has a limited time to read what waits for it from here on
+        // again. A cancelled worker queues nothing more than the result of its operation, so the client only has a limited time to read what waits
+        // for it from here on
         if isExpired () then
-            closeExpired ()
             limitSends ()
+            do! Task.WhenAll (workers.Values |> Seq.map _.Result)
+            closeExpired ()
         // Workers are stopped before the sender queue is completed. One that has just reported its end may still find it
         // completed, but its last message would only follow the close, after which nothing is sent
         do! shutdownWorkers ()

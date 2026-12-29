@@ -22,6 +22,8 @@ type internal SubscriptionHandle = {
     Cancellation : CancellationTokenSource
     /// The worker's run.
     Worker : Task
+    /// Completed once everything the client has to get from the subscription, even if the connection ends, is queued for it.
+    Result : Task
 }
 
 /// What the worker of a subscription found in the channel of its events.
@@ -51,7 +53,8 @@ type private NextEvent<'T> =
 /// unsubscribed on another thread than the one that produced the event, which may deliver to other subscribers next.
 /// </para>
 /// <para>
-/// Cancellation ends the worker silently: nothing further is sent, the source is unsubscribed, and the end is reported.
+/// Cancellation ends the worker silently: nothing further is sent, the source is unsubscribed, and the end is reported. Only a worker whose client has
+/// to get the result all the same still sends the initial payload, unless it has gone out already, and the end of the operation.
 /// </para>
 /// </remarks>
 type internal SubscriptionWorker<'T>
@@ -79,8 +82,20 @@ type internal SubscriptionWorker<'T>
         logger : ILogger
     ) =
 
-    /// Runs the subscription until its source completes or fails, or the token is cancelled.
-    member _.RunAsync (cancellationToken : CancellationToken) : Task = backgroundTask {
+    // Asynchronous continuations, so that the connection, which waits for it, does not go on in the middle of the worker
+    let resultQueued = TaskCompletionSource TaskCreationOptions.RunContinuationsAsynchronously
+
+    /// Completed once the worker queues nothing more for the client. The source of a cancelled worker may not have stopped by then.
+    member _.ResultQueued : Task = resultQueued.Task
+
+    /// <summary>Runs the subscription until its source completes or fails, or the token is cancelled.</summary>
+    /// <param name="cancellationToken">Cancelled when the client completes the subscription, or when the connection ends.</param>
+    /// <param name="resultToken">
+    /// Cancelled when the client is not to get the initial payload and the last message any more, which are sent until then even if the other
+    /// token is cancelled; that token by default.
+    /// </param>
+    member _.RunAsync (cancellationToken : CancellationToken, [<Struct>] ?resultToken : CancellationToken) : Task = backgroundTask {
+        let resultToken = resultToken |> ValueOption.defaultValue cancellationToken
         // Completed when the source completes, with its failure when it fails
         let events =
             match maxWaitingEvents with
@@ -124,10 +139,10 @@ type internal SubscriptionWorker<'T>
                 onError = (fun ex -> events.Writer.TryComplete ex |> ignore),
                 onCompleted = (fun () -> events.Writer.TryComplete () |> ignore)
             )
-        let sendPayload (payload : SubscriptionExecutionResult voption) : Task = task {
+        let sendPayload (token : CancellationToken) (payload : SubscriptionExecutionResult voption) : Task = task {
             match payload with
             | ValueSome payload ->
-                let! queueMessage = prepareMessage cancellationToken (Next (id, payload))
+                let! queueMessage = prepareMessage token (Next (id, payload))
                 queueMessage ()
             | ValueNone -> ()
         }
@@ -135,7 +150,7 @@ type internal SubscriptionWorker<'T>
         let sendInitialOnce () : Task = task {
             if not initialSent then
                 initialSent <- true
-                do! payloads.Initial () |> sendPayload
+                do! payloads.Initial () |> sendPayload resultToken
         }
         // A function and not an active pattern, which may run more than once in a match: every call takes an event out of the channel
         let readNext () =
@@ -158,13 +173,13 @@ type internal SubscriptionWorker<'T>
                     | Absorbed -> ()
                     | ToSend event ->
                         do! sendInitialOnce ()
-                        do! payloads.Translate event |> sendPayload
+                        do! payloads.Translate event |> sendPayload cancellationToken
                     | NothingWaiting ->
                         do! sendInitialOnce ()
                         // Throws the failure of the source, once every event before it was sent
                         let! available = events.Reader.WaitToReadAsync cancellationToken
                         more <- available
-                do! payloads.Final () |> sendPayload
+                do! payloads.Final () |> sendPayload cancellationToken
                 return Complete id
             with ex when not cancellationToken.IsCancellationRequested ->
                 // The source failed, subscribing to it threw, or a translation did: reported as the subscription's terminal error
@@ -177,6 +192,19 @@ type internal SubscriptionWorker<'T>
             if overflow.Task.IsCompleted then
                 do! unsubscribeOnOverflow
         }
+        // Ends the operation of a cancelled worker for a client that has to get its result all the same
+        let endCancelled () : Task = task {
+            try
+                if not resultToken.IsCancellationRequested then
+                    do! sendInitialOnce ()
+                    // Clients run the operations that are not complete again once they have connected again, a mutation included
+                    let! queueMessage = prepareMessage resultToken (Complete id)
+                    queueMessage ()
+            with :? OperationCanceledException when resultToken.IsCancellationRequested ->
+                ()
+            // Not once the source has stopped, for which the client is not kept waiting
+            resultQueued.TrySetResult () |> ignore
+        }
         let mutable queueLastMessage = ignore
         try
             try
@@ -184,10 +212,10 @@ type internal SubscriptionWorker<'T>
                 // Nothing reads the events of the source any more, and the last message may wait long for room. The source of
                 // a subscription that a translation has failed for would go on producing them all that time
                 do! stopSource ()
-                let! queueMessage = prepareMessage cancellationToken lastMessage
+                let! queueMessage = prepareMessage resultToken lastMessage
                 queueLastMessage <- queueMessage
             with
-            | :? OperationCanceledException when cancellationToken.IsCancellationRequested -> ()
+            | :? OperationCanceledException when cancellationToken.IsCancellationRequested -> do! endCancelled ()
             | ex -> logger.LogError (ex, "Ending subscription with Id = '{id}' failed", id)
             // Before the end is reported, so the id is freed only once the source has stopped. A cancelled worker has not stopped it yet
             do! stopSource ()
@@ -196,4 +224,5 @@ type internal SubscriptionWorker<'T>
             inbox.TryWrite (SubscriptionEnded (id, generation))
             |> ignore
             queueLastMessage ()
+            resultQueued.TrySetResult () |> ignore
     }
