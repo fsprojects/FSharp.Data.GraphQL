@@ -498,6 +498,9 @@ type internal GraphQLWebSocketConnection<'Root>
                 while isInTime && workers.Count > active.Count do
                     let! hasStopped = waitForStoppingWorker ()
                     isInTime <- hasStopped
+                // The events of other subscriptions may have taken the room meanwhile. Waited for without a permit, which a client that does not
+                // read would keep from others
+                do! waitForClient (outbound.WaitForRoomAsync lifetimeToken)
                 return Ok (tryTakePermit ())
             | permit -> return Ok permit
         with ex when not lifetimeToken.IsCancellationRequested ->

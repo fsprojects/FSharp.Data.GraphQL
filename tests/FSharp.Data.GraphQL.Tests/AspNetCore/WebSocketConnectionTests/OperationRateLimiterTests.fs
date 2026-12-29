@@ -29,11 +29,13 @@ let private limitPerHour (operations : int) =
         )
     )
 
-/// Lets all clients together run one operation at once, with room for others to wait
-let private limitToOneAtOnce () =
+/// Lets all clients together run as many operations at once, with room for others to wait
+let private limitAtOnce (operations : int) =
     PartitionedRateLimiter.Create<HttpContext, string> (fun _ ->
-        RateLimitPartition.GetConcurrencyLimiter ("all", fun _ -> ConcurrencyLimiterOptions (PermitLimit = 1, QueueLimit = 10))
+        RateLimitPartition.GetConcurrencyLimiter ("all", fun _ -> ConcurrencyLimiterOptions (PermitLimit = operations, QueueLimit = 10))
     )
+
+let private limitToOneAtOnce () = limitAtOnce 1
 
 /// Runs a query, and checks that it gets a result
 let private assertRuns (session : Session) (id : string) : Task = task {
@@ -254,6 +256,12 @@ let ``An operation is refused when a completed subscription does not give its pe
     // Close the connection
     stopGate.Set ()
     do! closeFromClient session
+}
+
+[<Fact>]
+let ``An operation that has waited for the permit of a completed subscription does not start before the client reads what waits for it`` () : Task = task {
+    use limiter = limitAtOnce 2
+    do! assertWaitsForReadingClient (withRateLimiter limiter)
 }
 
 /// Where limiters are chained, every refusal may count in those that come before the one that refuses
