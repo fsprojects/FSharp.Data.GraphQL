@@ -176,7 +176,7 @@ let ``An operation with a deferred part that is running when the authentication 
 
     // Run it
     subscribe session "1" """{ hero(id: "1000") { name homePlanet @defer } }"""
-    do! session.Run |> advanceUntilEnd clock "The connection did not end with the authentication of its client"
+    do! waitForTask timeout "The connection did not end with the authentication of its client" session.Run
     do! assertExpired session
 
     // The client gets what is not deferred, and learns that there would have been more
@@ -242,6 +242,45 @@ let ``A running subscription sends no event once the authentication has expired,
 }
 
 [<Fact>]
+let ``An event that finds room only once the authentication has expired is not sent, even when the timer for it is late`` () : Task = task {
+    // Open a connection for an hour, whose client stops reading
+    let clock = LateClock ()
+    let logger = RecordingLogger ()
+    use released = new ManualResetEventSlim (true)
+    let source = HeldSource released
+    let session =
+        startConnectionLoggingWithClock logger clock (TestSchema.createExecutorWithSource source) (acceptUntil (clock.Now.AddHours 1.0))
+    use _ = session.Scope
+    do! initialize session
+    session.Socket.BlockSends ()
+
+    // Start a subscription whose last event waits for room
+    subscribe session "1" "subscription { events }"
+    do!
+        (fun () -> source.Observer.IsSome)
+        |> waitUntil (fun () -> "The subscription did not start")
+    let observer = wantValueSome source.Observer
+    for _ in 1..handledWithoutReading do
+        observer.OnNext (String ('x', largePongSize))
+    let preparedEvents () =
+        logger.Entries
+        |> Seq.where (fun struct (_, entry) -> entry.StartsWith ("<- Response: Next", StringComparison.Ordinal))
+        |> Seq.length
+    do!
+        (fun () -> preparedEvents () = handledWithoutReading)
+        |> waitUntil (fun () -> $"The server prepared {preparedEvents ()} of {handledWithoutReading} events")
+
+    // The client reads again after the computer has slept for longer than the authentication lasts
+    clock.Now <- clock.Now.AddHours 2.0
+    session.Socket.ResumeSends ()
+    do! waitForTask timeout "The connection did not end with the authentication of its client" session.Run
+    do! assertExpired session
+
+    // It gets the events that had room before that, and not the one that waited
+    Assert.Equal (handledWithoutReading - 1, session.Socket.Sent.Count)
+}
+
+[<Fact>]
 let ``A subscription that is slow to stop does not delay the close that tells the client to authenticate again`` () : Task = task {
     // Open a connection for an hour
     use released = new ManualResetEventSlim ()
@@ -257,17 +296,20 @@ let ``A subscription that is slow to stop does not delay the close that tells th
     let! pong = receive session
     Assert.Equal (MessageTypes.Pong, pong.Type)
 
-    // The client is told while the source still runs
-    do!
-        (fun () ->
-            clock.Advance (TimeSpan.FromMinutes 10.0)
-            session.Socket.ServerCloseStatus.IsSome
-        )
-        |> waitUntil (fun () -> "The connection was not closed while the source of its subscription was stopping")
-    Assert.False (session.Run.IsCompleted, "The connection has ended before the source of its subscription")
+    try
+        // The client is told while the source still runs
+        do!
+            (fun () ->
+                clock.Advance (TimeSpan.FromMinutes 10.0)
+                session.Socket.ServerCloseStatus.IsSome
+            )
+            |> waitUntil (fun () -> "The connection was not closed while the source of its subscription was stopping")
+        Assert.False (session.Run.IsCompleted, "The connection has ended before the source of its subscription")
+    finally
+        // Also when a check has failed, as the source would hold its thread for ever otherwise
+        released.Set ()
 
     // The connection ends with the source
-    released.Set ()
     do! waitForTask timeout "The connection did not end after the source of its subscription had stopped" session.Run
     do! assertExpired session
 }
@@ -291,17 +333,20 @@ let ``A client that reads nothing does not hold an expired connection whose subs
         (fun () -> session.Socket.HasWaitingSend)
         |> waitUntil (fun () -> "The server did not answer the ping")
 
-    // The socket is aborted while the source still runs, as the close cannot reach the client
-    do!
-        (fun () ->
-            clock.Advance (TimeSpan.FromMinutes 10.0)
-            session.Socket.State = WebSocketState.Aborted
-        )
-        |> waitUntil (fun () -> "The socket was not aborted while the source of its subscription was stopping")
-    Assert.False (session.Run.IsCompleted, "The connection has ended before the source of its subscription")
+    try
+        // The socket is aborted while the source still runs, as the close cannot reach the client
+        do!
+            (fun () ->
+                clock.Advance (TimeSpan.FromMinutes 10.0)
+                session.Socket.State = WebSocketState.Aborted
+            )
+            |> waitUntil (fun () -> "The socket was not aborted while the source of its subscription was stopping")
+        Assert.False (session.Run.IsCompleted, "The connection has ended before the source of its subscription")
+    finally
+        // Also when a check has failed, as the source would hold its thread for ever otherwise
+        released.Set ()
 
     // The connection ends with the source
-    released.Set ()
     do! waitForTask timeout "The connection did not end after the source of its subscription had stopped" session.Run
 }
 

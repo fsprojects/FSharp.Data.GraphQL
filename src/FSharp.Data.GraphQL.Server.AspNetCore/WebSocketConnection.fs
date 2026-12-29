@@ -286,10 +286,17 @@ type internal GraphQLWebSocketConnection<'Root>
 
     /// Prepares a message of a worker as the sender queue does. When the clock tells before the timer does that the authentication has expired, the
     /// connection ends here, and the worker with it, so that the client gets no more events
-    let prepareWorkerMessage (cancellationToken : CancellationToken) (message : ServerMessage) : Task<unit -> unit> =
-        if isExpired () then
-            lifetime.Cancel ()
-        outbound.PrepareAsync cancellationToken message
+    let prepareWorkerMessage (cancellationToken : CancellationToken) (message : ServerMessage) : Task<unit -> unit> = task {
+        let endWhenExpired () =
+            if isExpired () then
+                lifetime.Cancel ()
+        endWhenExpired ()
+        let! queueMessage = outbound.PrepareAsync cancellationToken message
+        return fun () ->
+            // The message may have waited for room until then. A cancelled worker queues nothing
+            endWhenExpired ()
+            queueMessage ()
+    }
 
     /// Starts a worker for a subscription whose id is free, registering it under a fresh generation.
     let startWorker (id : SubscriptionId) (source : IObservable<'T>) (payloads : ISubscriptionPayloads<'T>) (maxWaitingEvents : int voption) =
