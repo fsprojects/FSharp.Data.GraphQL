@@ -521,7 +521,7 @@ let rec private direct
 
     | Interface iDef ->
         let possibleTypesFn = ctx.Schema.GetPossibleTypes
-        let resolver = resolveInterfaceType possibleTypesFn iDef
+        let resolver = resolveInterfaceType possibleTypesFn (ctx.Schema.TypeMap.CurrentOf iDef)
         let resolvedDef = resolver value
         let typeMap =
             match ctx.ExecutionInfo.Kind with
@@ -535,6 +535,7 @@ let rec private direct
             |> AsyncVal.wrap
 
     | Union uDef ->
+        let uDef = ctx.Schema.TypeMap.CurrentOf uDef
         let possibleTypesFn = ctx.Schema.GetPossibleTypes
         let resolver = resolveUnionType possibleTypesFn uDef
         let resolvedDef = resolver value

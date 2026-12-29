@@ -69,7 +69,7 @@ let private tryFindDef (schema: ISchema) (objdef: ObjectDef) (field: Field) : Fi
                     schema.TypeMap.TryFind<SubscriptionObjectDef> objdef.Name
                     |> ValueOption.map (fun subscriptionDef -> subscriptionDef :> ObjectDef)
                     |> ValueOption.defaultValue objdef
-                | _ -> schema.TypeMap.TryFind<ObjectDef> (objdef.Name, includeDefaultTypes = true) |> ValueOption.defaultValue objdef
+                | _ -> schema.TypeMap.CurrentOf objdef
             currentDef.Fields |> Map.vtryFind fieldName
 
 /// The plan of a field before its selection set is planned. The type is unwrapped here when it is nullable, as that of most

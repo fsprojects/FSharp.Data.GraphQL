@@ -2367,6 +2367,12 @@ and TypeMap () =
             | _ -> ValueNone
         | _ -> ValueNone
 
+    /// The definition that the map has under the name of the given one, as other types can still refer to a definition that a
+    /// middleware has overwritten. It is the given one if the map has no such type
+    member internal this.CurrentOf<'Type when 'Type :> NamedDef> (def : 'Type) =
+        this.TryFind<'Type> (def.Name, includeDefaultTypes = true)
+        |> ValueOption.defaultValue def
+
     /// <summary>
     /// Gets all NamedDef's inside the map that are, or implements the specified type.
     /// </summary>

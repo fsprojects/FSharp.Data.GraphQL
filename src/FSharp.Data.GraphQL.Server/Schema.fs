@@ -256,7 +256,7 @@ type Schema<'Root>
 
     let getPossibleTypes abstractDef =
         match abstractDef with
-        | Union u -> u.Options
+        | Union u -> (typeMap.CurrentOf u).Options
         | Interface i -> implementations.Force() |> Map.vtryFind i.Name |> ValueOption.defaultValue [||]
         | _ -> [||]
 
@@ -472,11 +472,10 @@ type Schema<'Root>
 
     /// The same schema with other types, among them its root types, whose introspection is made of them if it is not given
     member internal _.WithTypes (types : TypeMap, introspection : IntrospectionSchema voption) =
-        let current (root : 'Def when 'Def :> NamedDef) = types.TryFind<'Def> root.Name |> ValueOption.defaultValue root
         Schema<'Root> (
-            current query,
-            mutation |> ValueOption.map current,
-            subscription |> ValueOption.map current,
+            types.CurrentOf query,
+            mutation |> ValueOption.map types.CurrentOf,
+            subscription |> ValueOption.map types.CurrentOf,
             schemaConfig,
             ValueSome types,
             introspection
@@ -515,10 +514,39 @@ module internal CustomIntrospection =
         | ValueSome own, ValueSome before, ValueSome after -> ValueSome (mergeArrays nameOf mergeItem own before after)
         | _ -> merge own before after
 
+    let rec private namedReferenceOf (reference : IntrospectionTypeRef) =
+        match reference.OfType with
+        | ValueSome inner -> namedReferenceOf inner
+        | ValueNone -> reference
+
+    /// Puts the reference to a named type inside the lists and the non-null types of the other reference
+    let rec private wrapAs (wrapped : IntrospectionTypeRef) (named : IntrospectionTypeRef) =
+        match wrapped.OfType with
+        | ValueSome inner -> { wrapped with OfType = ValueSome (wrapAs inner named) }
+        | ValueNone -> named
+
+    /// The named type and what wraps it are merged apart, as a middleware can change one of them, while the schema has its own
+    /// version of the other
+    let private mergeReference (own : IntrospectionTypeRef) (before : IntrospectionTypeRef) (after : IntrospectionTypeRef) =
+        let namedOwn = namedReferenceOf own
+        let namedBefore = namedReferenceOf before
+        let namedAfter = namedReferenceOf after
+        let named =
+            if namedBefore.Name = namedAfter.Name then
+                {
+                    namedOwn with
+                        Kind = merge namedOwn.Kind namedBefore.Kind namedAfter.Kind
+                        Description = merge namedOwn.Description namedBefore.Description namedAfter.Description
+                }
+            else
+                namedAfter
+        let wrapped = merge own before (namedBefore |> wrapAs after)
+        named |> wrapAs wrapped
+
     let private mergeInput (own : IntrospectionInputVal) (before : IntrospectionInputVal) (after : IntrospectionInputVal) = {
         own with
             Description = merge own.Description before.Description after.Description
-            Type = merge own.Type before.Type after.Type
+            Type = mergeReference own.Type before.Type after.Type
             DefaultValue = merge own.DefaultValue before.DefaultValue after.DefaultValue
     }
 
@@ -526,7 +554,7 @@ module internal CustomIntrospection =
         own with
             Description = merge own.Description before.Description after.Description
             Args = mergeArrays _.Name mergeInput own.Args before.Args after.Args
-            Type = merge own.Type before.Type after.Type
+            Type = mergeReference own.Type before.Type after.Type
             IsDeprecated = merge own.IsDeprecated before.IsDeprecated after.IsDeprecated
             DeprecationReason = merge own.DeprecationReason before.DeprecationReason after.DeprecationReason
     }
@@ -539,7 +567,7 @@ module internal CustomIntrospection =
     }
 
     let private mergeType (own : IntrospectionType) (before : IntrospectionType) (after : IntrospectionType) =
-        let mergeReferences = mergeOptionalArrays (fun (reference : IntrospectionTypeRef) -> reference.Name.Value) merge
+        let mergeReferences = mergeOptionalArrays (fun (reference : IntrospectionTypeRef) -> reference.Name.Value) mergeReference
         {
             own with
                 Kind = merge own.Kind before.Kind after.Kind
@@ -551,14 +579,30 @@ module internal CustomIntrospection =
                 InputFields = mergeOptionalArrays _.Name mergeInput own.InputFields before.InputFields after.InputFields
         }
 
+    /// The middlewares cannot change a directive, only the types of its arguments
+    let private mergeDirective (own : IntrospectionDirective) (before : IntrospectionDirective) (after : IntrospectionDirective) = {
+        own with
+            Args = mergeArrays _.Name mergeInput own.Args before.Args after.Args
+    }
+
+    let private mergeOptionalRoot own before after =
+        match own, before, after with
+        | ValueSome own, ValueSome before, ValueSome after -> ValueSome (mergeReference own before after)
+        | _ -> merge own before after
+
     /// <summary>
     /// Updates the introspection of a custom schema.
     /// </summary>
     /// <param name="own">The introspection that the schema returns.</param>
     /// <param name="before">The introspection made of the types of the schema.</param>
     /// <param name="after">The introspection made of the types that the middlewares have left.</param>
-    let update (own : IntrospectionSchema) (before : IntrospectionSchema) (after : IntrospectionSchema) =
-        { own with Types = mergeArrays _.Name mergeType own.Types before.Types after.Types }
+    let update (own : IntrospectionSchema) (before : IntrospectionSchema) (after : IntrospectionSchema) = {
+        QueryType = mergeReference own.QueryType before.QueryType after.QueryType
+        MutationType = mergeOptionalRoot own.MutationType before.MutationType after.MutationType
+        SubscriptionType = mergeOptionalRoot own.SubscriptionType before.SubscriptionType after.SubscriptionType
+        Types = mergeArrays _.Name mergeType own.Types before.Types after.Types
+        Directives = mergeArrays _.Name mergeDirective own.Directives before.Directives after.Directives
+    }
 
 /// <summary>
 /// What an executor sees of its schema: the validation, the planning, the execution and the introspection of an executor all use

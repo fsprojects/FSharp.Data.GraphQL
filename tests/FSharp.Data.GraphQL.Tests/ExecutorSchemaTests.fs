@@ -586,6 +586,193 @@ let ``Middleware that runs after the compilation gets the introspection that the
     Assert.Equal<IntrospectionSchema voption> (published.Value, exported.Value)
 }
 
+let private petType (resolveType : (Animal -> ObjectDef) voption) (options : ObjectDef list) : UnionDef<Animal> =
+    match resolveType with
+    | ValueSome resolveType -> Define.Union ("Pet", options, id<Animal>, resolveType)
+    | ValueNone -> Define.Union ("Pet", options, id<Animal>)
+
+/// A schema whose union has only a cat, while its fields return a dog as well
+let private createPetSchema () =
+    let petType = petType ValueNone [ animalType<Cat> "Cat" ]
+    createSchemaWith [
+        Define.Field ("pet", petType, fun _ () -> Dog () :> Animal)
+        Define.Field ("pets", ListOf petType, fun _ () -> seq<Animal> [ Cat (); Dog () ])
+    ]
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``Object type that a middleware adds to a union is executed`` (hasResolveType : bool) : Task = task {
+    let catType = animalType<Cat> "Cat"
+    let dogType = animalType<Dog> "Dog"
+    let resolveType (animal : Animal) : ObjectDef =
+        match animal with
+        | :? Cat -> upcast catType
+        | _ -> upcast dogType
+    let changedType = petType (if hasResolveType then ValueSome resolveType else ValueNone) [ catType; dogType ]
+    let executor = Executor (createPetSchema (), [ overwrite (fun _ -> upcast changedType) ])
+    let cat = NameValueLookup.ofList [ "__typename", upcast "Cat" ]
+    let dog = NameValueLookup.ofList [ "__typename", upcast "Dog"; "sound", upcast "woof" ]
+
+    do!
+        executor
+        |> ensurePublishes
+            [ "pet", upcast dog; "pets", upcast [ box cat; box dog ] ]
+            """{
+              pet { __typename ... on Dog { sound } }
+              pets { __typename ... on Dog { sound } }
+            }"""
+}
+
+[<Fact>]
+let ``Interface that a middleware overwrites resolves the types of the values`` () : Task = task {
+    // Without a check of its own, the type is found only by the interface
+    let dogType =
+        Define.Object<Dog> (
+            "Dog",
+            [ Define.Field ("sound", StringType, fun _ (dog : Dog) -> (dog :> Animal).Sound) ],
+            interfaces = [ AnimalType ]
+        )
+    let changedType =
+        Define.Interface<Animal> ("Animal", [ Define.Field ("sound", StringType) ], resolveType = (fun _ -> upcast dogType))
+    let executor =
+        Executor (createAnimalSchema (), [ overwrite (fun _ -> upcast dogType); overwrite (fun _ -> upcast changedType) ])
+
+    do!
+        executor
+        |> ensurePublishes [ "animal", upcast NameValueLookup.ofList [ "sound", upcast "woof" ] ] "{ animal { sound } }"
+}
+
+[<Fact>]
+let ``Resolver learns which types of a union are selected when a middleware adds a type to it`` () : Task = task {
+    let selected = ref ValueNone
+    let petsField =
+        Define.Field (
+            "pets",
+            ListOf (petType ValueNone [ animalType<Cat> "Cat" ]),
+            fun ctx () ->
+                match ctx.ExecutionInfo.Kind with
+                | ResolveCollection element -> selected.Value <- element.ResolveAbstractionFilter ctx.Schema.TypeMap
+                | kind -> fail $"Expected the plan of a list, but got %A{kind}"
+                Seq.empty<Animal>
+        )
+    let changedType = petType ValueNone [ animalType<Cat> "Cat"; animalType<Dog> "Dog" ]
+    let executor = Executor (createSchemaWith [ petsField ], [ overwrite (fun _ -> upcast changedType) ])
+
+    do!
+        executor
+        |> ensurePublishes [ "pets", upcast List.empty<obj> ] "{ pets { ... on Cat { sound } } }"
+
+    match selected.Value with
+    | ValueSome (OfTypes types) -> Assert.Equal<System.Type> ([| typeof<Cat> |], types)
+    | other -> fail $"Expected a filter by the type of the cats, but got %A{other}"
+}
+
+let private textType (description : string) =
+    Define.Scalar<string> (
+        name = "Text",
+        coerceInput = (fun _ -> Ok "" : Result<string, string>),
+        coerceOutput = (unbox<string> >> Some),
+        description = description
+    )
+
+/// The introspection with another description of the type in the types of the fields and arguments
+let private describeReferences (typeName : string) (introspection : IntrospectionSchema) =
+    let rec describe (reference : IntrospectionTypeRef) =
+        if reference.Name = ValueSome typeName then
+            { reference with Description = ValueSome "Described by the application" }
+        else
+            { reference with OfType = reference.OfType |> ValueOption.map describe }
+    let describeArgument (argument : IntrospectionInputVal) = { argument with Type = describe argument.Type }
+    let describeField (field : IntrospectionField) =
+        ValueSome { field with Type = describe field.Type; Args = field.Args |> Array.map describeArgument }
+    introspection |> withFields describeField
+
+[<Fact>]
+let ``Description that a custom schema gives the type of a field stays when a middleware makes the field nullable`` () : Task = task {
+    let text = textType "A text"
+    let titleField (typeDef : #OutputDef<'Value>) (argument : InputFieldDef) (value : 'Value) =
+        Define.Field ("title", typeDef, "The title", [ argument ], fun _ () -> value)
+    let fieldBefore = titleField text (Define.Input ("format", text)) "title"
+    let fieldAfter = titleField (Nullable text) (Define.Input ("format", Nullable text)) (Some "title")
+    let schema = createSchemaWith [ fieldBefore ] |> withIntrospection (describeReferences "Text")
+    let executor =
+        Executor (schema, [ overwrite (fun _ -> upcast Define.Object<unit> ("Query", [ fieldAfter ])) ])
+
+    let described : string * obj =
+        "type", upcast NameValueLookup.ofList [ "name", upcast "Text"; "description", upcast "Described by the application" ]
+    let title = NameValueLookup.ofList [ described; "args", upcast [ box (NameValueLookup.ofList [ described ]) ] ]
+
+    do!
+        executor
+        |> ensurePublishes
+            [ "__type", upcast NameValueLookup.ofList [ "fields", upcast [ box title ] ] ]
+            """{ __type (name : "Query") { fields { type { name description } args { type { name description } } } } }"""
+}
+
+[<Fact>]
+let ``Type of a field that a custom schema makes nullable stays so when a middleware changes only its description`` () : Task = task {
+    let makeNullable (field : IntrospectionField) =
+        ValueSome { field with Type = field.Type.OfType |> ValueOption.defaultValue field.Type }
+    let schema =
+        createSchemaWith [ Define.Field ("title", textType "A text", fun _ () -> "title") ]
+        |> withIntrospection (withFields makeNullable)
+    let executor = Executor (schema, [ overwrite (fun _ -> upcast textType "Another text") ])
+    let typeOf (typeName : obj) (description : obj) =
+        box (NameValueLookup.ofList [ "type", upcast NameValueLookup.ofList [ "name", typeName; "description", description ] ])
+
+    do!
+        executor
+        |> ensurePublishes
+            [ "__type", upcast NameValueLookup.ofList [ "fields", upcast [ typeOf null null; typeOf "Text" "Another text" ] ] ]
+            """{ __type (name : "Query") { fields { type { name description } } } }"""
+}
+
+[<Fact>]
+let ``Custom schema publishes the description of a root type that a middleware changes`` () : Task = task {
+    let queryType (description : string) = Define.Object<unit> ("Query", [ itemsField ], description)
+    let mutationType (description : string) =
+        Define.Object<unit> ("Mutation", [ Define.Field ("change", StringType, fun _ () -> "changed") ], description)
+    let describeMutation (introspection : IntrospectionSchema) =
+        let describe (reference : IntrospectionTypeRef) = { reference with Description = ValueSome "Described by the application" }
+        { introspection with MutationType = introspection.MutationType |> ValueOption.map describe }
+    let schema =
+        Schema (queryType "Before", mutationType "Before") :> ISchema<unit>
+        |> withIntrospection describeMutation
+    let executor = Executor (schema, [ overwrite (fun _ -> upcast queryType "After") ])
+    let described (description : string) : obj = upcast NameValueLookup.ofList [ "description", upcast description ]
+    let roots =
+        NameValueLookup.ofList [ "queryType", described "After"; "mutationType", described "Described by the application" ]
+
+    do!
+        executor
+        |> ensurePublishes
+            [ "__schema", upcast roots; "__type", described "After" ]
+            """{
+              __schema { queryType { description } mutationType { description } }
+              __type (name : "Query") { description }
+            }"""
+}
+
+[<Fact>]
+let ``Custom schema publishes the description of the type of a directive argument that a middleware changes`` () =
+    let booleanType =
+        Define.Scalar<bool> (
+            name = "Boolean",
+            coerceInput = (fun _ -> Ok true : Result<bool, string>),
+            coerceOutput = (unbox<bool> >> Some),
+            description = "Another boolean"
+        )
+    let schema = createSchema () |> withIntrospection id
+    let exported = ref ValueNone
+
+    Executor (schema, [ overwrite (fun _ -> upcast booleanType); exportIntrospection exported ])
+    |> ignore
+
+    let introspection : IntrospectionSchema = exported.Value |> ValueOption.defaultWith (fun () -> failwith "Expected an introspection")
+    let skip = introspection.Directives |> Array.find (fun directive -> directive.Name = "skip")
+    let condition = skip.Args |> Array.exactlyOne
+    Assert.Equal (ValueSome (ValueSome "Another boolean"), condition.Type.OfType |> ValueOption.map _.Description)
 [<Fact>]
 let ``Custom schema that changes is seen by an earlier executor as it was`` () : Task = task {
     let current = ref (createSchema ())
