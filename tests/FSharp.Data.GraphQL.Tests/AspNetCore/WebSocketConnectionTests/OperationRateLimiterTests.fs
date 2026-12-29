@@ -37,6 +37,19 @@ let private limitAtOnce (operations : int) =
 
 let private limitToOneAtOnce () = limitAtOnce 1
 
+/// Fails whenever it is asked for a permit
+let private failingLimiter () =
+    PartitionedRateLimiter.Create<HttpContext, string> (fun _ -> raise (InvalidOperationException "The user service at 10.0.0.1 is down"))
+
+/// Calls the function whenever a connection asks the limiter for a permit, before the limiter answers
+let private whenAsked (action : unit -> unit) (limiter : PartitionedRateLimiter<HttpContext>) =
+    let observer =
+        PartitionedRateLimiter.Create<HttpContext, string> (fun _ ->
+            action ()
+            RateLimitPartition.GetNoLimiter "all"
+        )
+    PartitionedRateLimiter.CreateChained (observer, limiter)
+
 /// Runs a query, and checks that it gets a result
 let private assertRuns (session : Session) (id : string) : Task = task {
     subscribe session id """{ hero(id: "1000") { name } }"""
@@ -137,19 +150,19 @@ let ``An operation gives its permit back when it ends`` () : Task = task {
 
 [<Fact>]
 let ``An operation that does not run because the authentication has expired gives its permit back`` () : Task = task {
-    // Open a connection for an hour, and another one, that may run one operation at once together
+    // Open a connection whose authentication expires while it asks for a permit, and another one, that may run one operation at once together
     use limiter = limitToOneAtOnce ()
     let clock = LateClock ()
+    use expiringLimiter = limiter |> whenAsked (fun () -> clock.Now <- clock.Now.AddHours 2.0)
     let expiring =
-        startConnectionWithClock clock TestSchema.executor (withRateLimiter limiter >> acceptUntil (clock.Now.AddHours 1.0))
+        startConnectionWithClock clock TestSchema.executor (withRateLimiter expiringLimiter >> acceptUntil (clock.Now.AddHours 1.0))
     use _ = expiring.Scope
     let other = startConnection (withRateLimiter limiter)
     use _ = other.Scope
     do! initialize expiring
     do! initialize other
 
-    // The first one ends with an operation that comes too late
-    clock.Now <- clock.Now.AddHours 2.0
+    // The first one ends with an operation that gets the permit too late
     subscribe expiring "1" """{ hero(id: "1000") { name } }"""
     do! waitForTask timeout "The connection did not end with the authentication of its client" expiring.Run
 
@@ -158,26 +171,37 @@ let ``An operation that does not run because the authentication has expired give
     do! closeFromClient other
 }
 
-[<Fact>]
-let ``An operation that gets no permit does not keep the connection open once the authentication has expired`` () : Task = task {
-    // Open a connection for an hour to a user that may start one operation, and use it up
-    use limiter = limitPerHour 1
+/// Checks that the client is told only to authenticate again when that expires while an operation asks the limiter for a permit that it does not get
+let private assertExpiresWithoutPermit (limiter : PartitionedRateLimiter<HttpContext>) : Task = task {
+    // Open a connection whose authentication expires while it asks for a permit, and whose timer for that has not fired
     let clock = LateClock ()
+    use expiringLimiter = limiter |> whenAsked (fun () -> clock.Now <- clock.Now.AddHours 2.0)
     let session =
-        startConnectionWithClock clock TestSchema.executor (withRateLimiter limiter >> acceptUntil (clock.Now.AddHours 1.0))
+        startConnectionWithClock clock TestSchema.executor (withRateLimiter expiringLimiter >> acceptUntil (clock.Now.AddHours 1.0))
     use _ = session.Scope
     do! initialize session
-    do! assertRuns session "1"
     let sentBefore = session.Socket.SentFrames
 
-    // The next operation comes too late, while the timer for that has not fired
-    clock.Now <- clock.Now.AddHours 2.0
-    subscribe session "2" """{ hero(id: "1000") { name } }"""
-
-    // The client is told to authenticate again instead of trying again later
+    // The connection ends with the operation, which gets no error of its own
+    subscribe session "1" """{ hero(id: "1000") { name } }"""
     do! waitForTask timeout "The connection did not end with the authentication of its client" session.Run
     do! assertExpired session
     Assert.Equal (sentBefore, session.Socket.SentFrames)
+}
+
+[<Fact>]
+let ``An operation that gets no permit does not keep the connection open once the authentication has expired`` () : Task = task {
+    // Take the only permit
+    use limiter = limitToOneAtOnce ()
+    use lease = limiter.AttemptAcquire (DefaultHttpContext ())
+    Assert.True (lease.IsAcquired, "The only permit is taken already")
+    do! assertExpiresWithoutPermit limiter
+}
+
+[<Fact>]
+let ``An operation whose limiter fails does not keep the connection open once the authentication has expired`` () : Task = task {
+    use limiter = failingLimiter ()
+    do! assertExpiresWithoutPermit limiter
 }
 
 [<Fact>]
@@ -305,8 +329,7 @@ let ``An operation asks the limiter only once more, however many completed subsc
 [<Fact>]
 let ``An operation is not executed when the limiter fails`` () : Task = task {
     // Open a connection whose limiter cannot tell the partition of a client
-    use limiter =
-        PartitionedRateLimiter.Create<HttpContext, string> (fun _ -> raise (InvalidOperationException "The user service at 10.0.0.1 is down"))
+    use limiter = failingLimiter ()
     let struct (operations, countOperations) = countingOperations ()
     let session = startConnection (withRateLimiter limiter >> countOperations)
     use _ = session.Scope
