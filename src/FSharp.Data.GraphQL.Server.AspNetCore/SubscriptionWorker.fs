@@ -161,6 +161,10 @@ type internal SubscriptionWorker<'T>
                 else
                     ToSend event
             | false, _ -> NothingWaiting
+        // The source failed, subscribing to it threw, or a translation did: reported as the subscription's terminal error
+        let terminalErrorOf (ex : exn) =
+            logger.LogError (ex, "Error on subscription with Id = '{id}'", id)
+            ServerError (id, problemDetailsOfObservableError maskUnexpectedErrors ex)
         // Sends every message of the subscription but the last one, which it returns
         let deliver () : Task<ServerMessage> = task {
             try
@@ -182,9 +186,7 @@ type internal SubscriptionWorker<'T>
                 do! payloads.Final () |> sendPayload cancellationToken
                 return Complete id
             with ex when not cancellationToken.IsCancellationRequested ->
-                // The source failed, subscribing to it threw, or a translation did: reported as the subscription's terminal error
-                logger.LogError (ex, "Error on subscription with Id = '{id}'", id)
-                return ServerError (id, problemDetailsOfObservableError maskUnexpectedErrors ex)
+                return terminalErrorOf ex
         }
         // Returns once the source has stopped, also when another thread has begun to unsubscribe it after an overflow
         let stopSource () : Task = task {
@@ -193,12 +195,16 @@ type internal SubscriptionWorker<'T>
                 do! unsubscribeOnOverflow
         }
         // Ends the operation of a cancelled worker for a client that has to get its result all the same
-        let endCancelled () : Task = task {
+        let endCancelled (lastMessage : ServerMessage) : Task = task {
             try
                 if not resultToken.IsCancellationRequested then
-                    do! sendInitialOnce ()
-                    // Clients run the operations that are not complete again once they have connected again, a mutation included
-                    let! queueMessage = prepareMessage resultToken (Complete id)
+                    let mutable lastMessage = lastMessage
+                    try
+                        do! sendInitialOnce ()
+                    with ex when not resultToken.IsCancellationRequested ->
+                        lastMessage <- terminalErrorOf ex
+                    // Clients run the operations that have not ended again once they have connected again, a mutation included
+                    let! queueMessage = prepareMessage resultToken lastMessage
                     queueMessage ()
             with :? OperationCanceledException when resultToken.IsCancellationRequested ->
                 ()
@@ -215,8 +221,10 @@ type internal SubscriptionWorker<'T>
                 let! queueMessage = prepareMessage resultToken lastMessage
                 queueLastMessage <- queueMessage
             with
-            | :? OperationCanceledException when cancellationToken.IsCancellationRequested -> do! endCancelled ()
-            | ex -> logger.LogError (ex, "Ending subscription with Id = '{id}' failed", id)
+            | ex when not cancellationToken.IsCancellationRequested -> logger.LogError (ex, "Ending subscription with Id = '{id}' failed", id)
+            | :? OperationCanceledException -> do! endCancelled (Complete id)
+            // Something failed just as the worker was cancelled
+            | ex -> do! endCancelled (terminalErrorOf ex)
             // Before the end is reported, so the id is freed only once the source has stopped. A cancelled worker has not stopped it yet
             do! stopSource ()
         finally

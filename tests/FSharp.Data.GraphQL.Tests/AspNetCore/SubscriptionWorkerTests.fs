@@ -507,3 +507,59 @@ let ``A cancelled worker that has to send its result does so without waiting for
     Assert.Equal (0, harness.SentMessages().Length)
     Assert.Equal<ConnectionEvent> ([| SubscriptionEnded (subscriptionId, generation) |], harness.InboxEvents ())
 }
+
+/// A source during whose subscription something happens
+let private whenSubscribed (action : unit -> unit) =
+    { new IObservable<GQLDeferredResponseContent> with
+        member _.Subscribe _ =
+            action ()
+            Disposable.Empty
+    }
+
+/// Runs the worker, which has to send its result even when it is cancelled, to its end
+let private runForResultToEnd (harness : Harness<'T>) : Task = task {
+    let run = harness.RunForResult ()
+    do! waitForTask timeout "The worker did not end in time" run
+    Assert.Equal<ConnectionEvent> ([| SubscriptionEnded (subscriptionId, generation) |], harness.InboxEvents ())
+}
+
+let private assertUnexpectedError (message : ServerMessage) =
+    match message with
+    | ServerError (id, errors) ->
+        id |> equals subscriptionId
+        (errors |> single).Message |> equals UnexpectedObservableErrorMessage
+    | message -> fail $"Unexpected message %A{message}"
+
+[<Fact>]
+let ``A cancelled worker that has to send its result ends with an error when its source fails at the same time`` () : Task = task {
+    let cancel = ref ignore
+    let source =
+        whenSubscribed (fun () ->
+            cancel.Value ()
+            raise (InvalidOperationException "sensitive backend failure")
+        )
+    let harness = Harness (source, deferredPayloads ())
+    cancel.Value <- harness.Cancel
+    do! runForResultToEnd harness
+
+    let messages = harness.SentMessages ()
+    Assert.Equal<string> ([| MessageTypes.Next; MessageTypes.Error |], messages |> Seq.map kindOf)
+    assertUnexpectedError messages[1]
+}
+
+[<Fact>]
+let ``A cancelled worker that has to send its result ends with an error when there is no result to send`` () : Task = task {
+    let payloads =
+        { new ISubscriptionPayloads<GQLDeferredResponseContent> with
+            member _.Initial () = raise (InvalidOperationException "sensitive backend failure")
+            member _.TryAbsorbBeforeInitial _ = false
+            member _.Translate _ = ValueNone
+            member _.Final () = ValueNone
+        }
+    let cancel = ref ignore
+    let harness = Harness (whenSubscribed (fun () -> cancel.Value ()), payloads)
+    cancel.Value <- harness.Cancel
+    do! runForResultToEnd harness
+
+    Assert.Single (harness.SentMessages ()) |> assertUnexpectedError
+}
