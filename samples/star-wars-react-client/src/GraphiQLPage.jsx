@@ -22,7 +22,7 @@ function sendOverSocket({ query, operationName, variables }) {
           ok: !body.errors,
           body,
           timing: { totalMs: performance.now() - started },
-          size: { response: JSON.stringify(body).length },
+          size: { response: new TextEncoder().encode(JSON.stringify(body)).length },
         },
       }
     },
