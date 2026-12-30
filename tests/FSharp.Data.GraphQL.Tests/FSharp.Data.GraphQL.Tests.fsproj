@@ -79,7 +79,12 @@
     <Compile Include="CollectFieldsTests\DeferAndStreamTests.fs" />
     <Compile Include="CollectFieldsTests\SubscriptionTests.fs" />
     <Compile Include="ExecutorMiddlewareTests.fs" />
-    <Compile Include="ExecutorSchemaTests.fs" />
+    <Compile Include="ExecutorSchemaTests\Common.fs" />
+    <Compile Include="ExecutorSchemaTests\IsolationTests.fs" />
+    <Compile Include="ExecutorSchemaTests\AddedFieldTests.fs" />
+    <Compile Include="ExecutorSchemaTests\AbstractTypeTests.fs" />
+    <Compile Include="ExecutorSchemaTests\CustomIntrospectionTests.fs" />
+    <Compile Include="ExecutorSchemaTests\TypeReferenceTests.fs" />
     <Compile Include="MutationTests.fs" />
     <Compile Include="ResolveTests.fs" />
     <Compile Include="Variables and Inputs\CoercionTests.fs" />
