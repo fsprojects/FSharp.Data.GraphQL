@@ -19,6 +19,7 @@ open FsToolkit.ErrorHandling
 
 open FSharp.Data.GraphQL.Shared
 open FSharp.Data.GraphQL.Shared.WebSockets
+open FSharp.Data.GraphQL.Server.AspNetCore.ErrorMasking
 open FSharp.Data.GraphQL.Server.AspNetCore.ServerMessageSerialization
 
 /// The socket states relevant to a connection's loops.
@@ -162,13 +163,19 @@ type internal WebSocketMessageReader
 /// A message over the limit takes all the room there is: it waits until no other message does, and the ones after it wait until it is sent. The queue
 /// therefore never holds more than the limit or one such message. Besides that, every producer holds the one message it waits with.
 /// </para>
+/// <para>
+/// Being the only way of a message to the client, it is where the errors caused by unexpected exceptions are masked and their exceptions logged, so
+/// that no message can bypass that. The errors of a deferred result and of the events of an operation are masked before they get here, since the
+/// operation may end before they are sent, and nothing is logged for them a second time.
+/// </para>
 /// </remarks>
 [<Sealed>]
 type internal SenderQueue
     /// <param name="serializerOptions">The options server messages are serialized with.</param>
     /// <param name="byteLimit">How many bytes of messages may wait for the client, at least 1024.</param>
+    /// <param name="maskUnexpectedErrors">Whether the messages of errors caused by unexpected exceptions are masked before they are sent.</param>
     /// <param name="logger">The logger of the connection.</param>
-    (serializerOptions : JsonSerializerOptions, byteLimit : int, logger : ILogger) =
+    (serializerOptions : JsonSerializerOptions, byteLimit : int, maskUnexpectedErrors : bool, logger : ILogger) =
 
     static let bytesPerPermit = 1024
 
@@ -199,6 +206,7 @@ type internal SenderQueue
     /// Waits until there is room for the message, and returns the function that queues it. That function queues nothing and gives the room back when
     /// the token has been cancelled since: the room may have been granted before the cancellation, and the producer continues only later.
     member _.PrepareAsync (cancellationToken : CancellationToken) (message : ServerMessage) : Task<unit -> unit> = task {
+        let message = maskServerMessage maskUnexpectedErrors logger message
         if logger.IsEnabled LogLevel.Trace then
             logger.LogTrace ("<- Response: {response}", message)
         let json = serializeServerMessage serializerOptions message

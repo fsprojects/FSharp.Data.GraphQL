@@ -65,6 +65,7 @@ type internal SubscriptionWorker<'T>
     /// once the token it was given is cancelled.
     /// </param>
     /// <param name="inbox">The connection's control loop queue, where the end of the subscription is reported.</param>
+    /// <param name="maskUnexpectedErrors">Whether a failure of the source that is not GraphQL-facing is reported with a generic message.</param>
     /// <param name="logger">The logger of the connection.</param>
     (
         id : SubscriptionId,
@@ -74,6 +75,7 @@ type internal SubscriptionWorker<'T>
         maxWaitingEvents : int voption,
         prepareMessage : CancellationToken -> ServerMessage -> Task<unit -> unit>,
         inbox : ChannelWriter<ConnectionEvent>,
+        maskUnexpectedErrors : bool,
         logger : ILogger
     ) =
 
@@ -167,7 +169,7 @@ type internal SubscriptionWorker<'T>
             with ex when not cancellationToken.IsCancellationRequested ->
                 // The source failed, subscribing to it threw, or a translation did: reported as the subscription's terminal error
                 logger.LogError (ex, "Error on subscription with Id = '{id}'", id)
-                return ServerError (id, problemDetailsOfObservableError ex)
+                return ServerError (id, problemDetailsOfObservableError maskUnexpectedErrors ex)
         }
         // Returns once the source has stopped, also when another thread has begun to unsubscribe it after an overflow
         let stopSource () : Task = task {

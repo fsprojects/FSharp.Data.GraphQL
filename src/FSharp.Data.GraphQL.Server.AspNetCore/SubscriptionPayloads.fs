@@ -30,7 +30,7 @@ type internal ISubscriptionPayloads<'T> =
     /// </summary>
     abstract Final : unit -> SubscriptionExecutionResult voption
 
-module private ErrorFormatting =
+module internal ErrorFormatting =
 
     /// One line per error, as a bulleted list for the log
     let formatErrors (errors : GQLProblemDetails list) =
@@ -79,7 +79,10 @@ type internal DeferredPayloads
         /// <inheritdoc />
         member _.Translate event =
             match event with
-            | DeferredErrors (_, errors, _) -> logger.LogWarning ("Deferred response errors: {deferredErrors}", ErrorFormatting.formatErrors errors)
+            // At the debug level: the exceptions of the errors were logged when the event was masked
+            | DeferredErrors (_, errors, _)
+            | DeferredFragmentResult (_, errors, _, _) when not errors.IsEmpty && logger.IsEnabled LogLevel.Debug ->
+                logger.LogDebug ("Deferred response errors:\n{deferredErrors}", ErrorFormatting.formatErrors errors)
             | _ -> ()
 
             delivery.Apply event
@@ -107,7 +110,9 @@ type internal StreamPayloads
             match event with
             | SubscriptionResult output -> ValueSome (SubscriptionExecutionResult.Create (ValueSome output, []))
             | SubscriptionErrors (output, errors) ->
-                logger.LogWarning ("Subscription errors: {subscriptionErrors}", ErrorFormatting.formatErrors errors)
+                // At the debug level: the exceptions of the errors were logged when the event was masked
+                if logger.IsEnabled LogLevel.Debug then
+                    logger.LogDebug ("Subscription errors:\n{subscriptionErrors}", ErrorFormatting.formatErrors errors)
                 // The executor may still have resolved partial data alongside the field errors; it is forwarded as-is
                 match output with
                 | ValueNone -> ValueSome (SubscriptionExecutionResult.CreateErrors errors)

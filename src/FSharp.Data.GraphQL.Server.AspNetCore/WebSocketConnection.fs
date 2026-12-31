@@ -18,6 +18,7 @@ open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Execution
 open FSharp.Data.GraphQL.Shared
 open FSharp.Data.GraphQL.Shared.WebSockets
+open FSharp.Data.GraphQL.Server.AspNetCore.ErrorMasking
 open FSharp.Data.GraphQL.Server.AspNetCore.ObservableErrorHandling
 open FSharp.Data.GraphQL.Server.AspNetCore.ClientMessagePatterns
 
@@ -173,7 +174,8 @@ type internal GraphQLWebSocketConnection<'Root>
     // waits for room any longer
     let sendCancellation = new CancellationTokenSource ()
     let limitSends () = sendCancellation.CancelAfter gracefulCloseTimeout
-    let outbound = SenderQueue (options.SerializerOptions, WebSocketConnectionLimits.OutgoingQueueByteLimit, logger)
+    let outbound =
+        SenderQueue (options.SerializerOptions, WebSocketConnectionLimits.OutgoingQueueByteLimit, options.MaskUnexpectedErrors, logger)
     let reader =
         WebSocketMessageReader (
             socket,
@@ -258,7 +260,17 @@ type internal GraphQLWebSocketConnection<'Root>
         nextGeneration <- nextGeneration + 1
         let cancellation = CancellationTokenSource.CreateLinkedTokenSource connectionToken
         let worker =
-            SubscriptionWorker<'T>(id, generation, source, payloads, maxWaitingEvents, outbound.PrepareAsync, workerEnds.Writer, logger)
+            SubscriptionWorker<'T>(
+                id,
+                generation,
+                source,
+                payloads,
+                maxWaitingEvents,
+                outbound.PrepareAsync,
+                workerEnds.Writer,
+                options.MaskUnexpectedErrors,
+                logger
+            )
         active[id] <- generation
         // Registered in the same synchronous stretch as the start, so a worker that ends synchronously only queues
         // its end: the control loop processes it after this registration
@@ -286,6 +298,15 @@ type internal GraphQLWebSocketConnection<'Root>
             return true
     }
 
+    /// Logs the messages of the errors of an operation at the debug level, with a template that has the id, the number of the errors and
+    /// their list. Their exceptions are left out: those of unexpected errors are logged where the errors are masked, and logging them here
+    /// too would repeat each of them with its stack trace
+    let logErrors (template : string) (id : SubscriptionId) (errors : GQLProblemDetails list) =
+        if not errors.IsEmpty && logger.IsEnabled LogLevel.Debug then
+            logger.LogDebug (template, id, errors.Length, ErrorFormatting.formatErrors errors)
+
+    let logExecutionErrors = logErrors "The operation with id '{id}' produced {count} execution error(s):\n{errors}"
+
     let subscribe (id : SubscriptionId) (query : GQLRequestContent) : Task<bool> = task {
         logger.LogTrace ($"{nameof Subscribe}. Id = '{{messageId}}'", id)
         if active.ContainsKey id then
@@ -310,23 +331,29 @@ type internal GraphQLWebSocketConnection<'Root>
                 | Direct (data, errors) ->
                     // An execution result, whose data is null when a non-null root field failed during execution;
                     // still a result, so it is sent as Next + Complete like any other, not as the terminal Error
-                    if not errors.IsEmpty then
-                        logger.LogWarning ("Execution errors:\n{errors}", errors)
+                    logExecutionErrors id errors
                     do! send (Next (id, SubscriptionExecutionResult.Create (data, errors)))
                     // The graphql-transport-ws protocol requires Complete after the single Next of a query or mutation
                     do! send (Complete id)
                 | RequestError problemDetails ->
-                    logger.LogWarning ("Request errors:\n{errors}", problemDetails)
+                    logErrors "The operation with id '{id}' was rejected with {count} request error(s):\n{errors}" id problemDetails
                     // The request was rejected before execution, so it is not a result: the protocol requires it to be
                     // sent as the terminal Error message instead of a Next followed by Complete, or a client would
-                    // read it as a successful result with null data
-                    do! send (ServerError (id, problemDetails |> List.map sanitizeRequestError))
-                | Deferred (data, errors, events) -> startWorker id events (DeferredPayloads (logger, data, errors)) ValueNone
-                | Stream stream ->
-                    startWorker id stream (StreamPayloads logger) (ValueSome WebSocketConnectionLimits.SubscriptionEventQueueCapacity)
+                    // read it as a successful result with null data. The sender queue masks the errors that unexpected
+                    // exceptions caused, as it does those of every other message
+                    do! send (ServerError (id, problemDetails))
+                | Deferred (data, errors, events) ->
+                    logExecutionErrors id errors
+                    // The operation may end before the errors are sent, so they are masked, and their exceptions logged, right away
+                    let errors = maskErrors options.MaskUnexpectedErrors logger errors
+                    let events = events |> Observable.map (maskDeferredEvent options.MaskUnexpectedErrors logger)
+                    startWorker id events (DeferredPayloads (logger, data, errors)) ValueNone
+                | Stream events ->
+                    let events = events |> Observable.map (maskSubscriptionEvent options.MaskUnexpectedErrors logger)
+                    startWorker id events (StreamPayloads logger) (ValueSome WebSocketConnectionLimits.SubscriptionEventQueueCapacity)
             with ex ->
                 logger.LogError (ex, "Unexpected error during subscription with id '{id}'", id)
-                do! send (ServerError (id, [ GQLProblemDetails.Create UnexpectedObservableErrorMessage ]))
+                do! send (ServerError (id, problemDetailsOfObservableError options.MaskUnexpectedErrors ex))
             return true
     }
 

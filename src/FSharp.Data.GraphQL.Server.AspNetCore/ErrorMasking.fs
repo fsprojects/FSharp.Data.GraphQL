@@ -1,6 +1,6 @@
 /// <summary>
 /// Masks the errors that unexpected exceptions caused before they reach a client, so that backend exception messages
-/// never leak over HTTP, while the errors a schema reports on purpose keep their messages.
+/// never leak over HTTP or WebSocket, while the errors a schema reports on purpose keep their messages.
 /// </summary>
 /// <remarks>
 /// <para>See <see cref="GraphQLOptions{Root}.MaskUnexpectedErrors"/> for which errors count as unexpected.</para>
@@ -17,6 +17,7 @@ open System.Text.Json.Serialization
 open Microsoft.Extensions.Logging
 
 open FSharp.Data.GraphQL
+open FSharp.Data.GraphQL.Shared.WebSockets
 
 /// The message a masked error is reported with.
 [<Literal>]
@@ -25,6 +26,9 @@ let UnexpectedErrorMessage = "Unexpected error"
 /// The most paths of masked errors that the log entry of a response or message lists
 [<Literal>]
 let private MaxLoggedPaths = 10
+
+/// Whether the exception reports a GraphQL error on purpose, so that a message is meant for the client.
+let isGraphQLFacingException (ex : exn) = (clientMessageOf ex).IsSome
 
 /// <summary>
 /// Whether the error is reported by the message of its exception while the client is to get another one, which is what the
@@ -57,7 +61,7 @@ let private maskExtensions (extensions : IReadOnlyDictionary<string, obj> Skippa
     | Skip -> Skip
 
 /// <summary>
-/// The unexpected exceptions found in one response or message, logged together once it is processed, whether the errors
+/// The unexpected exceptions found in one response, message or event, logged together once it is processed, whether the errors
 /// that they caused are masked or not.
 /// </summary>
 /// <remarks>
@@ -152,6 +156,24 @@ let maskProblemDetails (maskUnexpected : bool) (logger : ILogger) (problem : GQL
     unexpected.Log ()
     problem
 
+let private maskErrorsInto (unexpected : UnexpectedExceptions) (errors : GQLProblemDetails list) =
+    // Nothing to mask in the common case: the list is kept instead of copied
+    if errors |> List.exists needsMasking then
+        errors |> List.map (maskProblemDetailsInto unexpected)
+    else
+        errors
+
+let private maskSkippableErrorsInto (unexpected : UnexpectedExceptions) (errors : GQLProblemDetails list Skippable) =
+    errors |> Skippable.map (maskErrorsInto unexpected)
+
+/// Whether an item of the list meets the condition; a skipped list has no items
+let private existsIn (predicate : 'Item -> bool) (items : 'Item list Skippable) =
+    match items with
+    | Include items -> items |> List.exists predicate
+    | Skip -> false
+
+let private hasErrorsToMask (errors : GQLProblemDetails list Skippable) = errors |> existsIn needsMasking
+
 /// <summary>
 /// The errors as a client may see them, the unexpected exceptions in them logged together; see
 /// <see cref="maskProblemDetailsInto"/>. The messages of the errors that unexpected exceptions caused are replaced only when
@@ -165,3 +187,76 @@ let maskErrors (maskUnexpected : bool) (logger : ILogger) (errors : GQLProblemDe
         errors
     else
         errors
+
+/// <summary>
+/// The event of a deferred result as a client may see it, its errors masked; see <see cref="maskErrors"/>.
+/// </summary>
+/// <remarks>
+/// An event is masked as soon as it occurs, and not only with the message that carries its errors, since there may be none: a
+/// streamed item waits for those before it and is dropped when the operation ends first, and its exception has to be logged anyway.
+/// The message logs nothing more then, as a masked error has no exception.
+/// </remarks>
+let maskDeferredEvent (maskUnexpected : bool) (logger : ILogger) (event : GQLDeferredResponseContent) =
+    match event with
+    | DeferredErrors (data, errors, path) -> DeferredErrors (data, maskErrors maskUnexpected logger errors, path)
+    | DeferredFragmentResult (data, errors, path, fragmentId) ->
+        DeferredFragmentResult (data, maskErrors maskUnexpected logger errors, path, fragmentId)
+    | DeferredPending _
+    | DeferredResult _
+    | DeferredCompleted _
+    | DeferredFragmentPending _
+    | DeferredFragmentCompleted _ -> event
+
+/// <summary>
+/// The event of a subscription as a client may see it, its errors masked as soon as it occurs, for the reason that
+/// <see cref="maskDeferredEvent"/> has: the events that wait to be sent are dropped when the subscription ends.
+/// </summary>
+let maskSubscriptionEvent (maskUnexpected : bool) (logger : ILogger) (event : GQLSubscriptionResponseContent) =
+    match event with
+    | SubscriptionErrors (data, errors) -> SubscriptionErrors (data, maskErrors maskUnexpected logger errors)
+    | SubscriptionResult _ -> event
+
+/// <summary>
+/// The <c>next</c> payload as a client may see it: its own errors and those of its incremental and completed entries
+/// masked, the unexpected exceptions in them logged together; see <see cref="maskErrors"/>.
+/// </summary>
+let maskExecutionResult (maskUnexpected : bool) (logger : ILogger) (payload : SubscriptionExecutionResult) =
+    // Nothing to mask in the common case: the payload is kept instead of copied
+    if
+        hasErrorsToMask payload.Errors
+        || payload.Incremental |> existsIn (fun entry -> hasErrorsToMask entry.Errors)
+        || payload.Completed |> existsIn (fun entry -> hasErrorsToMask entry.Errors)
+    then
+        let unexpected = UnexpectedExceptions (maskUnexpected, logger)
+        let payload = {
+            payload with
+                Errors = payload.Errors |> maskSkippableErrorsInto unexpected
+                Incremental =
+                    payload.Incremental
+                    |> Skippable.map (List.map (fun entry -> { entry with Errors = entry.Errors |> maskSkippableErrorsInto unexpected }))
+                Completed =
+                    payload.Completed
+                    |> Skippable.map (List.map (fun entry -> { entry with Errors = entry.Errors |> maskSkippableErrorsInto unexpected }))
+        }
+        unexpected.Log ()
+        payload
+    else
+        payload
+
+/// <summary>
+/// The <c>graphql-transport-ws</c> message as a client may see it: the errors of a <c>next</c> or <c>error</c> message masked;
+/// see <see cref="maskErrors"/>.
+/// </summary>
+let maskServerMessage (maskUnexpected : bool) (logger : ILogger) (message : ServerMessage) =
+    // Nothing to mask in the common case: the message is kept instead of copied
+    match message with
+    | Next (id, payload) ->
+        let masked = maskExecutionResult maskUnexpected logger payload
+        if obj.ReferenceEquals (masked, payload) then message else Next (id, masked)
+    | ServerError (id, errors) ->
+        let masked = maskErrors maskUnexpected logger errors
+        if obj.ReferenceEquals (masked, errors) then message else ServerError (id, masked)
+    | ConnectionAck
+    | ServerPing
+    | ServerPong _
+    | Complete _ -> message
