@@ -14,6 +14,10 @@ env:
 jobs:
   publish:
     runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      # Lets the job request the OIDC token that nuget.org exchanges for an API key
+      id-token: write
 
     steps:
     - name: Checkout
@@ -57,16 +61,25 @@ jobs:
     - name: Run integration tests
       run: dotnet run --project build/Build.fsproj
 
+    # The trusted publishing policy on nuget.org names this workflow file: renaming it needs the same change in the policy.
+    # The API key is valid for one hour, so the build and the tests come before this step
+    - name: Get a temporary NuGet API key
+      id: nuget-login
+      uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+      with:
+        # The nuget.org user who created the trusted publishing policy
+        user: xperiandri
+
     - name: Pack FSharp.Data.GraphQL.Shared project
       run: |
         cd src/FSharp.Data.GraphQL.Shared
         dotnet pack --no-build --configuration Release /p:IsNuGet=true -o ../../nuget
     - name: Publish FSharp.Data.GraphQL.Shared package to NuGet
       run: |
-        dotnet nuget push nuget/FSharp.Data.GraphQL.Shared.${{env.VERSION}}.nupkg -s "nuget.org" -k ${{secrets.NUGET_SECRET}} --skip-duplicate
+        dotnet nuget push nuget/FSharp.Data.GraphQL.Shared.${{env.VERSION}}.nupkg -s "nuget.org" -k ${{steps.nuget-login.outputs.NUGET_API_KEY}} --skip-duplicate
         # wait for the package to be available
         sleep ${{env.SLEEP_DURATION}}
-        dotnet nuget push nuget/FSharp.Data.GraphQL.Shared.${{env.VERSION}}.snupkg -s "nuget.org" -k ${{secrets.NUGET_SECRET}} --skip-duplicate
+        dotnet nuget push nuget/FSharp.Data.GraphQL.Shared.${{env.VERSION}}.snupkg -s "nuget.org" -k ${{steps.nuget-login.outputs.NUGET_API_KEY}} --skip-duplicate
 
     - name: Pack FSharp.Data.GraphQL.Client project
       run: |
@@ -74,8 +87,8 @@ jobs:
         dotnet pack --configuration Release /p:IsNuGet=true -o ../../nuget
     - name: Publish FSharp.Data.GraphQL.Client package to NuGet
       run: |
-        dotnet nuget push nuget/FSharp.Data.GraphQL.Client.${{env.VERSION}}.nupkg -s "nuget.org" -k ${{secrets.NUGET_SECRET}} --skip-duplicate
-        dotnet nuget push nuget/FSharp.Data.GraphQL.Client.${{env.VERSION}}.snupkg -s "nuget.org" -k ${{secrets.NUGET_SECRET}} --skip-duplicate
+        dotnet nuget push nuget/FSharp.Data.GraphQL.Client.${{env.VERSION}}.nupkg -s "nuget.org" -k ${{steps.nuget-login.outputs.NUGET_API_KEY}} --skip-duplicate
+        dotnet nuget push nuget/FSharp.Data.GraphQL.Client.${{env.VERSION}}.snupkg -s "nuget.org" -k ${{steps.nuget-login.outputs.NUGET_API_KEY}} --skip-duplicate
 
     - name: Pack FSharp.Data.GraphQL.Server project
       run: |
@@ -83,8 +96,8 @@ jobs:
         dotnet pack --no-build --configuration Release /p:IsNuGet=true -o ../../nuget
     - name: Publish FSharp.Data.GraphQL.Server package to NuGet
       run: |
-        dotnet nuget push nuget/FSharp.Data.GraphQL.Server.${{env.VERSION}}.nupkg -s "nuget.org" -k ${{secrets.NUGET_SECRET}} --skip-duplicate
-        dotnet nuget push nuget/FSharp.Data.GraphQL.Server.${{env.VERSION}}.snupkg -s "nuget.org" -k ${{secrets.NUGET_SECRET}} --skip-duplicate
+        dotnet nuget push nuget/FSharp.Data.GraphQL.Server.${{env.VERSION}}.nupkg -s "nuget.org" -k ${{steps.nuget-login.outputs.NUGET_API_KEY}} --skip-duplicate
+        dotnet nuget push nuget/FSharp.Data.GraphQL.Server.${{env.VERSION}}.snupkg -s "nuget.org" -k ${{steps.nuget-login.outputs.NUGET_API_KEY}} --skip-duplicate
 
     - name: Pack FSharp.Data.GraphQL.Server.AspNetCore project
       run: |
@@ -92,8 +105,8 @@ jobs:
         dotnet pack --no-build --configuration Release /p:IsNuget=true -o ../../nuget
     - name: Publish FSharp.Data.GraphQL.Server.AspNetCore package to NuGet
       run: |
-        dotnet nuget push nuget/FSharp.Data.GraphQL.Server.AspNetCore.${{env.VERSION}}.nupkg -s "nuget.org" -k ${{secrets.NUGET_SECRET}} --skip-duplicate
-        dotnet nuget push nuget/FSharp.Data.GraphQL.Server.AspNetCore.${{env.VERSION}}.snupkg -s "nuget.org" -k ${{secrets.NUGET_SECRET}} --skip-duplicate
+        dotnet nuget push nuget/FSharp.Data.GraphQL.Server.AspNetCore.${{env.VERSION}}.nupkg -s "nuget.org" -k ${{steps.nuget-login.outputs.NUGET_API_KEY}} --skip-duplicate
+        dotnet nuget push nuget/FSharp.Data.GraphQL.Server.AspNetCore.${{env.VERSION}}.snupkg -s "nuget.org" -k ${{steps.nuget-login.outputs.NUGET_API_KEY}} --skip-duplicate
 
     - name: Pack FSharp.Data.GraphQL.Server.Giraffe project
       run: |
@@ -101,8 +114,8 @@ jobs:
         dotnet pack --no-build --configuration Release /p:IsNuget=true -o ../../nuget
     - name: Publish FSharp.Data.GraphQL.Server.Giraffe package to NuGet
       run: |
-        dotnet nuget push nuget/FSharp.Data.GraphQL.Server.Giraffe.${{env.VERSION}}.nupkg -s "nuget.org" -k ${{secrets.NUGET_SECRET}} --skip-duplicate
-        dotnet nuget push nuget/FSharp.Data.GraphQL.Server.Giraffe.${{env.VERSION}}.snupkg -s "nuget.org" -k ${{secrets.NUGET_SECRET}} --skip-duplicate
+        dotnet nuget push nuget/FSharp.Data.GraphQL.Server.Giraffe.${{env.VERSION}}.nupkg -s "nuget.org" -k ${{steps.nuget-login.outputs.NUGET_API_KEY}} --skip-duplicate
+        dotnet nuget push nuget/FSharp.Data.GraphQL.Server.Giraffe.${{env.VERSION}}.snupkg -s "nuget.org" -k ${{steps.nuget-login.outputs.NUGET_API_KEY}} --skip-duplicate
 
     - name: Pack FSharp.Data.GraphQL.Server.Oxpecker project
       run: |
@@ -110,8 +123,8 @@ jobs:
         dotnet pack --no-build --configuration Release /p:IsNuget=true -o ../../nuget
     - name: Publish FSharp.Data.GraphQL.Server.Oxpecker package to NuGet
       run: |
-        dotnet nuget push nuget/FSharp.Data.GraphQL.Server.Oxpecker.${{env.VERSION}}.nupkg -s "nuget.org" -k ${{secrets.NUGET_SECRET}} --skip-duplicate
-        dotnet nuget push nuget/FSharp.Data.GraphQL.Server.Oxpecker.${{env.VERSION}}.snupkg -s "nuget.org" -k ${{secrets.NUGET_SECRET}} --skip-duplicate
+        dotnet nuget push nuget/FSharp.Data.GraphQL.Server.Oxpecker.${{env.VERSION}}.nupkg -s "nuget.org" -k ${{steps.nuget-login.outputs.NUGET_API_KEY}} --skip-duplicate
+        dotnet nuget push nuget/FSharp.Data.GraphQL.Server.Oxpecker.${{env.VERSION}}.snupkg -s "nuget.org" -k ${{steps.nuget-login.outputs.NUGET_API_KEY}} --skip-duplicate
 
     - name: Pack FSharp.Data.GraphQL.Server.Relay project
       run: |
@@ -119,8 +132,8 @@ jobs:
         dotnet pack --no-build --configuration Release /p:IsNuGet=true -o ../../nuget
     - name: Publish FSharp.Data.GraphQL.Server.Relay package to NuGet
       run: |
-        dotnet nuget push nuget/FSharp.Data.GraphQL.Server.Relay.${{env.VERSION}}.nupkg -s "nuget.org" -k ${{secrets.NUGET_SECRET}} --skip-duplicate
-        dotnet nuget push nuget/FSharp.Data.GraphQL.Server.Relay.${{env.VERSION}}.snupkg -s "nuget.org" -k ${{secrets.NUGET_SECRET}} --skip-duplicate
+        dotnet nuget push nuget/FSharp.Data.GraphQL.Server.Relay.${{env.VERSION}}.nupkg -s "nuget.org" -k ${{steps.nuget-login.outputs.NUGET_API_KEY}} --skip-duplicate
+        dotnet nuget push nuget/FSharp.Data.GraphQL.Server.Relay.${{env.VERSION}}.snupkg -s "nuget.org" -k ${{steps.nuget-login.outputs.NUGET_API_KEY}} --skip-duplicate
 
     - name: Pack FSharp.Data.GraphQL.Server.Middleware project
       run: |
@@ -128,8 +141,8 @@ jobs:
         dotnet pack --no-build --configuration Release /p:IsNuGet=true -o ../../nuget
     - name: Publish FSharp.Data.GraphQL.Server.Middleware package to NuGet
       run: |
-        dotnet nuget push nuget/FSharp.Data.GraphQL.Server.Middleware.${{env.VERSION}}.nupkg -s "nuget.org" -k ${{secrets.NUGET_SECRET}} --skip-duplicate
-        dotnet nuget push nuget/FSharp.Data.GraphQL.Server.Middleware.${{env.VERSION}}.snupkg -s "nuget.org" -k ${{secrets.NUGET_SECRET}} --skip-duplicate
+        dotnet nuget push nuget/FSharp.Data.GraphQL.Server.Middleware.${{env.VERSION}}.nupkg -s "nuget.org" -k ${{steps.nuget-login.outputs.NUGET_API_KEY}} --skip-duplicate
+        dotnet nuget push nuget/FSharp.Data.GraphQL.Server.Middleware.${{env.VERSION}}.snupkg -s "nuget.org" -k ${{steps.nuget-login.outputs.NUGET_API_KEY}} --skip-duplicate
 
     - name: Prepare the sample project to be packed as a project template
       run: |
@@ -143,5 +156,5 @@ jobs:
     - name: Publish FSharp.Data.GraphQL.ProjectTemplates package to NuGet
       run: |
         $path = "nuget/FSharp.Data.GraphQL.ProjectTemplates.${{env.VERSION}}.nupkg"
-        dotnet nuget push $path -s "nuget.org" -k ${{secrets.NUGET_SECRET}} --skip-duplicate
+        dotnet nuget push $path -s "nuget.org" -k ${{steps.nuget-login.outputs.NUGET_API_KEY}} --skip-duplicate
       shell: pwsh
