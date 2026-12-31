@@ -78,6 +78,7 @@ Agents discover servers from #file:'.mcp.json'; these are only hints on when to 
 * Always use the latest F# 10 features over old syntax.
 * If you are running outside of an IDE, or the IDE does not provide F# semantic tools, use FsLangMCP as the primary tool for F# code navigation, symbol discovery, diagnostics, usage search and refactoring preview. Prefer its semantic tools over plain text search.
 * The compiler generates `IsCaseName` instance properties (for example `IsOk`, `IsNone`) for each DU case – use them when a single-case check is needed.
+* Write the directives `#if`, `#else` and `#endif` at the very start of the line, however deeply the code around them is indented. The code between them keeps its own indentation.
 * Code is formatted with Fantomas using the settings in #file:'.editorconfig'. After making code changes, run `dotnet fantomas <changed files>` (or #file:'format-changed-files.ps1') before committing.
 
 ### Asynchrony and Cancellation
@@ -151,13 +152,16 @@ Agents discover servers from #file:'.mcp.json'; these are only hints on when to 
   ```
 
 * Every public API must have XML documentation.
-* The primary constructor of an F# class is the parenthesized parameter list that follows the type name, and it is documented as a member of its own: the type's `<summary>` stays above `type`, and the constructor's `<param>` lines go on their own lines between the type name and the opening parenthesis, indented like the parameter list. Never put the constructor's `<param>` lines into the type's comment:
+* The primary constructor of an F# class is the parenthesized parameter list that follows the type name, and it is documented as a member of its own: the type's `<summary>` stays above `type`, and the constructor's own `<summary>` and `<param>` lines go between the type name and the opening parenthesis, indented like the parameter list. Never put the constructor's `<param>` lines into the type's comment. Write the constructor's `<summary>` on several lines, with the tags on lines of their own, even when its text is a single short sentence – on one line it is hard to read between the type name and the parameters:
 
   ```fsharp
   /// <summary>
   /// Translates the events of one subscription into payloads.
   /// </summary>
   type internal SubscriptionPayloads
+      /// <summary>
+      /// Creates a translator for the events of one subscription.
+      /// </summary>
       /// <param name="logger">The logger of the connection.</param>
       /// <param name="options">The options of the middleware.</param>
       (logger : ILogger, options : Options) =
