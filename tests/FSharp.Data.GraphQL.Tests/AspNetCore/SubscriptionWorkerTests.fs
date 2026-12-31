@@ -74,6 +74,10 @@ type private Harness<'T>
 
     /// Starts the worker; the task ends with it
     member _.Run () = worker.RunAsync cancellation.Token
+    /// Starts the worker, which has to send its result even when it is cancelled; the task ends with it
+    member _.RunForResult () = worker.RunAsync (cancellation.Token, CancellationToken.None)
+    /// Completed once the worker sends nothing more
+    member _.ResultQueued = worker.ResultQueued
     /// Cancels the worker, as the client completing the subscription does
     member _.Cancel () = cancellation.Cancel ()
     /// Whether the worker has a message the sender has no room for
@@ -472,4 +476,90 @@ let ``The end of a subscription is reported before its last message is queued`` 
 
     // The client can use the id again as soon as it receives the complete, so the control loop must find the end reported by then
     Assert.Equal<struct (string * int)> ([| struct (MessageTypes.Next, 0); struct (MessageTypes.Complete, 1) |], queued)
+}
+
+[<Fact>]
+let ``A cancelled worker that has to send its result does so without waiting for its source to stop`` () : Task = task {
+    // Start a worker whose source has no event yet, and does not stop before the test lets it
+    use released = new ManualResetEventSlim ()
+    let source =
+        Observable.Create<GQLDeferredResponseContent> (fun (_ : IObserver<GQLDeferredResponseContent>) ->
+            Disposable.Create (fun () -> released.Wait ())
+        )
+    let harness = Harness (source, deferredPayloads ())
+    let run = harness.RunForResult ()
+    do! harness.WaitForMessage ()
+
+    try
+        // Cancel it
+        harness.Cancel ()
+        do! waitForTask timeout "The worker did not send its result while its source was stopping" harness.ResultQueued
+        Assert.False (run.IsCompleted, "The worker has ended before its source")
+
+        // The initial payload is not sent twice
+        Assert.Equal<string> ([| MessageTypes.Next; MessageTypes.Complete |], harness.SentMessages () |> Seq.map kindOf)
+    finally
+        // Also when a check has failed, as the source would hold its thread for ever otherwise
+        released.Set ()
+
+    // It ends with the source
+    do! waitForTask timeout "The worker did not end after its source had stopped" run
+    Assert.Equal (0, harness.SentMessages().Length)
+    Assert.Equal<ConnectionEvent> ([| SubscriptionEnded (subscriptionId, generation) |], harness.InboxEvents ())
+}
+
+/// A source during whose subscription something happens
+let private whenSubscribed (action : unit -> unit) =
+    { new IObservable<GQLDeferredResponseContent> with
+        member _.Subscribe _ =
+            action ()
+            Disposable.Empty
+    }
+
+/// Runs the worker, which has to send its result even when it is cancelled, to its end
+let private runForResultToEnd (harness : Harness<'T>) : Task = task {
+    let run = harness.RunForResult ()
+    do! waitForTask timeout "The worker did not end in time" run
+    Assert.Equal<ConnectionEvent> ([| SubscriptionEnded (subscriptionId, generation) |], harness.InboxEvents ())
+}
+
+let private assertUnexpectedError (message : ServerMessage) =
+    match message with
+    | ServerError (id, errors) ->
+        id |> equals subscriptionId
+        (errors |> single).Message |> equals UnexpectedObservableErrorMessage
+    | message -> fail $"Unexpected message %A{message}"
+
+[<Fact>]
+let ``A cancelled worker that has to send its result ends with an error when its source fails at the same time`` () : Task = task {
+    let cancel = ref ignore
+    let source =
+        whenSubscribed (fun () ->
+            cancel.Value ()
+            raise (InvalidOperationException "sensitive backend failure")
+        )
+    let harness = Harness (source, deferredPayloads ())
+    cancel.Value <- harness.Cancel
+    do! runForResultToEnd harness
+
+    let messages = harness.SentMessages ()
+    Assert.Equal<string> ([| MessageTypes.Next; MessageTypes.Error |], messages |> Seq.map kindOf)
+    assertUnexpectedError messages[1]
+}
+
+[<Fact>]
+let ``A cancelled worker that has to send its result ends with an error when there is no result to send`` () : Task = task {
+    let payloads =
+        { new ISubscriptionPayloads<GQLDeferredResponseContent> with
+            member _.Initial () = raise (InvalidOperationException "sensitive backend failure")
+            member _.TryAbsorbBeforeInitial _ = false
+            member _.Translate _ = ValueNone
+            member _.Final () = ValueNone
+        }
+    let cancel = ref ignore
+    let harness = Harness (whenSubscribed (fun () -> cancel.Value ()), payloads)
+    cancel.Value <- harness.Cancel
+    do! runForResultToEnd harness
+
+    Assert.Single (harness.SentMessages ()) |> assertUnexpectedError
 }

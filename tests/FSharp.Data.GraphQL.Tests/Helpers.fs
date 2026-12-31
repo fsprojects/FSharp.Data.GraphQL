@@ -280,11 +280,13 @@ type SuspendingAsyncEnumerable<'T> (produceItem : CancellationToken -> int -> Ta
                     ValueTask.CompletedTask
             }
 
-/// Awaits the task without blocking the test thread and fails the test with the message when the task does not complete in time
+/// Awaits the task without blocking the test thread and fails the test with the message when the task does not complete in time, or with the
+/// exception of the task when it fails
 let waitForTask (timeout : TimeSpan) (message : string) (awaited : Task) : Task = task {
     let! completed = Task.WhenAny (awaited, Task.Delay timeout)
     if not (obj.ReferenceEquals (completed, awaited)) then
         fail message
+    do! awaited
 }
 
 /// <summary>

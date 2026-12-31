@@ -15,6 +15,7 @@ open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Logging
 open Microsoft.Extensions.Logging.Abstractions
 open Microsoft.Extensions.Options
+open Microsoft.Extensions.Time.Testing
 
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Server.AspNetCore
@@ -216,6 +217,7 @@ let buildServices (executor : Executor<Root>) =
 
 let private startConnectionWithTimeouts
     (logger : ILogger)
+    (timeProvider : TimeProvider)
     (connectionToken : CancellationToken)
     (gracefulCloseTimeout : TimeSpan)
     (stalledClientTimeout : TimeSpan)
@@ -235,6 +237,7 @@ let private startConnectionWithTimeouts
             options,
             serviceProvider,
             logger,
+            timeProvider,
             gracefulCloseTimeout,
             stalledClientTimeout,
             connectionToken
@@ -249,6 +252,7 @@ let startEndingConnectionWith
     =
     startConnectionWithTimeouts
         NullLogger.Instance
+        TimeProvider.System
         connectionToken
         gracefulCloseTimeout
         WebSocketConnectionLimits.StalledClientTimeout
@@ -259,6 +263,7 @@ let startEndingConnectionWith
 let startConnectionForStalledClient (stalledClientTimeout : TimeSpan) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
     startConnectionWithTimeouts
         NullLogger.Instance
+        TimeProvider.System
         CancellationToken.None
         WebSocketConnectionLimits.GracefulCloseTimeout
         stalledClientTimeout
@@ -269,15 +274,40 @@ let startConnectionForStalledClient (stalledClientTimeout : TimeSpan) (configure
 let startConnectionLoggingWith (logger : ILogger) (executor : Executor<Root>) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
     startConnectionWithTimeouts
         logger
+        TimeProvider.System
         CancellationToken.None
         WebSocketConnectionLimits.GracefulCloseTimeout
         WebSocketConnectionLimits.StalledClientTimeout
         executor
         configure
 
+/// Starts a connection that tells the time by the clock, which the test sets, executes operations with the executor and writes its log to the logger
+let startConnectionLoggingWithClock
+    (logger : ILogger)
+    (clock : TimeProvider)
+    (executor : Executor<Root>)
+    (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>)
+    =
+    startConnectionWithTimeouts
+        logger
+        clock
+        CancellationToken.None
+        WebSocketConnectionLimits.GracefulCloseTimeout
+        WebSocketConnectionLimits.StalledClientTimeout
+        executor
+        configure
+
+/// Starts a connection that tells the time by the clock, which the test sets, and executes operations with the executor
+let startConnectionWithClockAnd (clock : TimeProvider) (executor : Executor<Root>) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
+    startConnectionLoggingWithClock NullLogger.Instance clock executor configure
+
 /// Starts a connection that writes its log to the logger
 let startConnectionLogging (logger : ILogger) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
     startConnectionLoggingWith logger TestSchema.executor configure
+
+/// Starts a connection that tells the time by the clock, which the test sets
+let startConnectionWithClock (clock : TimeProvider) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
+    startConnectionWithClockAnd clock TestSchema.executor configure
 
 let startConnectionWith (executor : Executor<Root>) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
     startEndingConnectionWith CancellationToken.None WebSocketConnectionLimits.GracefulCloseTimeout executor configure
@@ -285,6 +315,22 @@ let startConnectionWith (executor : Executor<Root>) (configure : GraphQLOptions<
 let startConnection (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) = startConnectionWith TestSchema.executor configure
 
 let start () = startConnection id
+
+/// Starts a connection that tells the time by the clock, which the test sets, and gives its client no more than the time to read what is left for it
+let startConnectionWithCloseTimeout
+    (gracefulCloseTimeout : TimeSpan)
+    (clock : TimeProvider)
+    (executor : Executor<Root>)
+    (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>)
+    =
+    startConnectionWithTimeouts
+        NullLogger.Instance
+        clock
+        CancellationToken.None
+        gracefulCloseTimeout
+        WebSocketConnectionLimits.StalledClientTimeout
+        executor
+        configure
 
 /// The options of the client. Those of the server do not fit, since they require every field of a record, and a message has no id or no
 /// payload when it does not need one
@@ -358,6 +404,21 @@ let waitUntil (message : unit -> string) (condition : unit -> bool) : Task = tas
         if started.Elapsed > timeout then
             fail (message ())
         do! Task.Delay 10
+}
+
+/// Moves the clock on by ten minutes at a time until the task ends, failing with the message once the timeout has passed. One move would not
+/// do: a timer that is only set after it would wait for the next one
+let advanceUntilEnd (clock : FakeTimeProvider) (message : string) (task : Task) : Task =
+    (fun () ->
+        clock.Advance (TimeSpan.FromMinutes 10.0)
+        task.IsCompleted
+    )
+    |> waitUntil (fun () -> message)
+
+/// Has the handler of connection_init decide about the client
+let withConnectionInitHandler (handler : ConnectionInitHandler) (options : GraphQLOptions<Root>) = {
+    options with
+        WebsocketOptions = { options.WebsocketOptions with ConnectionInitHandler = ValueSome handler }
 }
 
 /// A ping handler that answers no ping until the returned gate is opened, keeping the control loop busy

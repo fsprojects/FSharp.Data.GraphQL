@@ -9,6 +9,7 @@ open System.Text.Json.Serialization
 open System.Threading
 open System.Threading.Channels
 open System.Threading.Tasks
+open Microsoft.AspNetCore.Authentication
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Logging
@@ -97,6 +98,14 @@ module internal WebSocketConnectionLimits =
     /// </remarks>
     let StalledClientTimeout = TimeSpan.FromMinutes 2.0
 
+    /// <summary>
+    /// How long a connection waits before it looks at the clock again, until its authentication expires.
+    /// </summary>
+    /// <remarks>
+    /// A timer cannot wait for the 50 days that a cookie may be valid for, and does not notice when the clock is set or the computer was asleep.
+    /// </remarks>
+    let ExpirationCheckInterval = TimeSpan.FromMinutes 1.0
+
 /// What the control loop of a connection found in one of its queues.
 [<Struct>]
 type private NextConnectionEvent =
@@ -120,6 +129,7 @@ type private NextConnectionEvent =
 /// <see cref="WebSocketConnectionLimits.OutgoingQueueByteLimit"/> bytes of them do, the control loop and the subscription workers wait for room for the
 /// next one.</description></item>
 /// </list>
+/// A connection whose authentication expires ends as one whose application stops does, apart from its close code.
 /// The loops only share channels, so no lock is needed anywhere. No wait for room outlives the connection: the queue the reader waits on is completed
 /// once the control loop stops, the workers wait with a token of the connection, and once the client left, or the connection is ending, the sends are
 /// cancelled when the client does not read in time what is left for it, on which the sender aborts the socket and drops whatever waits for it. So are
@@ -131,6 +141,7 @@ type internal GraphQLWebSocketConnection<'Root>
     /// <param name="options">The GraphQL options of the application.</param>
     /// <param name="serviceProvider">The services of the application, for the custom ping handler.</param>
     /// <param name="logger">The logger of the middleware.</param>
+    /// <param name="timeProvider">The clock that tells when the authentication of the client expires.</param>
     /// <param name="gracefulCloseTimeout">
     /// How long the client may take to read what still waits for it once the connection ends, and then to answer the close.
     /// </param>
@@ -144,6 +155,7 @@ type internal GraphQLWebSocketConnection<'Root>
         options : GraphQLOptions<'Root>,
         serviceProvider : IServiceProvider,
         logger : ILogger,
+        timeProvider : TimeProvider,
         gracefulCloseTimeout : TimeSpan,
         stalledClientTimeout : TimeSpan,
         connectionToken : CancellationToken
@@ -175,6 +187,30 @@ type internal GraphQLWebSocketConnection<'Root>
     // waits for room any longer
     let sendCancellation = new CancellationTokenSource ()
     let limitSends () = sendCancellation.CancelAfter gracefulCloseTimeout
+
+    // Cancelled when the connection has to end: with the request, the application or the authentication of the client
+    let lifetime = CancellationTokenSource.CreateLinkedTokenSource connectionToken
+    let lifetimeToken = lifetime.Token
+    // When the authentication of the client expires, and the wait that ends the lifetime then. Both are set when the client is accepted
+    let mutable authenticationExpires : DateTimeOffset voption = ValueNone
+    let mutable expiration = Task.CompletedTask
+    // Whether that time has come. It stays so when the clock is set back, as the connection may be ending because of it already
+    [<VolatileField>]
+    let mutable hasExpired = false
+
+    /// Whether the authentication of the client has expired. The clock may tell it before the wait for that time has ended: a wait does not notice
+    /// at once that the clock was set or that the computer was asleep
+    let isExpired () =
+        if
+            authenticationExpires
+            |> ValueOption.exists (fun expires -> expires <= timeProvider.GetUtcNow ())
+        then
+            hasExpired <- true
+        hasExpired
+
+    /// Whether the connection has to end, so that nothing more may be started for the client
+    let mayNotBeServed () = lifetimeToken.IsCancellationRequested || isExpired ()
+
     let outbound =
         SenderQueue (options.SerializerOptions, WebSocketConnectionLimits.OutgoingQueueByteLimit, options.MaskUnexpectedErrors, logger)
     let reader =
@@ -231,7 +267,7 @@ type internal GraphQLWebSocketConnection<'Root>
         let preparation = outbound.PrepareAsync CancellationToken.None message
         // Most messages find room at once, and then there is no wait to limit
         if not preparation.IsCompleted then
-            use _ = connectionToken.Register limitSends
+            use _ = lifetimeToken.Register limitSends
             do! waitForClient preparation
         let! queueMessage = preparation
         queueMessage ()
@@ -255,11 +291,33 @@ type internal GraphQLWebSocketConnection<'Root>
 
     let getInputContext () = httpContext.RequestServices.GetRequiredService<IInputExecutionContext>()
 
-    /// Starts a worker for a subscription whose id is free, registering it under a fresh generation.
-    let startWorker (id : SubscriptionId) (source : IObservable<'T>) (payloads : ISubscriptionPayloads<'T>) (maxWaitingEvents : int voption) =
+    /// Prepares a message of a worker as the sender queue does. When the clock tells before the timer does that the authentication has expired, the
+    /// connection ends here, and the worker with it, so that the client gets no more events
+    let prepareWorkerMessage (cancellationToken : CancellationToken) (message : ServerMessage) : Task<unit -> unit> = task {
+        let endWhenExpired () =
+            if isExpired () then
+                lifetime.Cancel ()
+        endWhenExpired ()
+        let! queueMessage = outbound.PrepareAsync cancellationToken message
+        return fun () ->
+            // The message may have waited for room until then. A cancelled worker queues nothing
+            endWhenExpired ()
+            queueMessage ()
+    }
+
+    /// Starts a worker for a subscription whose id is free, registering it under a fresh generation. When the connection ends, an operation that has
+    /// a result still gets its client that result, and its end.
+    let startWorker
+        (hasResult : bool)
+        (id : SubscriptionId)
+        (source : IObservable<'T>)
+        (payloads : ISubscriptionPayloads<'T>)
+        (maxWaitingEvents : int voption)
+        =
         let generation = nextGeneration
         nextGeneration <- nextGeneration + 1
-        let cancellation = CancellationTokenSource.CreateLinkedTokenSource connectionToken
+        // Cancelled when the client completes the subscription, or once the connection no longer waits for the results
+        let cancellation = new CancellationTokenSource ()
         let worker =
             SubscriptionWorker<'T>(
                 id,
@@ -267,11 +325,16 @@ type internal GraphQLWebSocketConnection<'Root>
                 source,
                 payloads,
                 maxWaitingEvents,
-                outbound.PrepareAsync,
+                prepareWorkerMessage,
                 workerEnds.Writer,
                 options.MaskUnexpectedErrors,
                 logger
             )
+        let run : Task = task {
+            use stop = CancellationTokenSource.CreateLinkedTokenSource (cancellation.Token, lifetimeToken)
+            let resultToken = if hasResult then cancellation.Token else stop.Token
+            do! worker.RunAsync (stop.Token, resultToken)
+        }
         active[id] <- generation
         // Registered in the same synchronous stretch as the start, so a worker that ends synchronously only queues
         // its end: the control loop processes it after this registration
@@ -279,7 +342,8 @@ type internal GraphQLWebSocketConnection<'Root>
             Id = id
             Generation = generation
             Cancellation = cancellation
-            Worker = worker.RunAsync cancellation.Token
+            Worker = run
+            Result = if hasResult then worker.ResultQueued else Task.CompletedTask
         }
 
     /// Closes the connection of a client that starts an operation with the id of one that still runs
@@ -315,47 +379,62 @@ type internal GraphQLWebSocketConnection<'Root>
             return false
         else
             // No operation is started for a client that does not read what waits for it
-            do! waitForClient (outbound.WaitForRoomAsync connectionToken)
-            try
-                let operationName = query.OperationName |> Skippable.toValueOption
-                let variables = query.Variables |> Skippable.toValueOption
-                let root = options.RootFactory httpContext
-                let! executionResult =
-                    options.SchemaExecutor.AsyncExecute (
-                        query.Query,
-                        getInputContext,
-                        root,
-                        ?variables = variables,
-                        ?operationName = operationName
-                    )
-                match executionResult.Content with
-                | Direct (data, errors) ->
-                    // An execution result, whose data is null when a non-null root field failed during execution;
-                    // still a result, so it is sent as Next + Complete like any other, not as the terminal Error
-                    logExecutionErrors id errors
-                    do! send (Next (id, SubscriptionExecutionResult.Create (data, errors)))
-                    // The graphql-transport-ws protocol requires Complete after the single Next of a query or mutation
-                    do! send (Complete id)
-                | RequestError problemDetails ->
-                    logErrors "The operation with id '{id}' was rejected with {count} request error(s):\n{errors}" id problemDetails
-                    // The request was rejected before execution, so it is not a result: the protocol requires it to be
-                    // sent as the terminal Error message instead of a Next followed by Complete, or a client would
-                    // read it as a successful result with null data. The sender queue masks the errors that unexpected
-                    // exceptions caused, as it does those of every other message
-                    do! send (ServerError (id, problemDetails))
-                | Deferred (data, errors, events) ->
-                    logExecutionErrors id errors
-                    // The operation may end before the errors are sent, so they are masked, and their exceptions logged, right away
-                    let errors = maskErrors options.MaskUnexpectedErrors logger errors
-                    let events = events |> Observable.map (maskDeferredEvent options.MaskUnexpectedErrors logger)
-                    startWorker id events (DeferredPayloads (logger, data, errors)) ValueNone
-                | Stream events ->
-                    let events = events |> Observable.map (maskSubscriptionEvent options.MaskUnexpectedErrors logger)
-                    startWorker id events (StreamPayloads logger) (ValueSome WebSocketConnectionLimits.SubscriptionEventQueueCapacity)
-            with ex ->
-                logger.LogError (ex, "Unexpected error during subscription with id '{id}'", id)
-                do! send (ServerError (id, problemDetailsOfObservableError options.MaskUnexpectedErrors ex))
-            return true
+            do! waitForClient (outbound.WaitForRoomAsync lifetimeToken)
+            // An operation that has waited behind another one, or for room, must not run once the client may not be served any more
+            if mayNotBeServed () then
+                return false
+            else
+                try
+                    let operationName = query.OperationName |> Skippable.toValueOption
+                    let variables = query.Variables |> Skippable.toValueOption
+                    let root = options.RootFactory httpContext
+                    let! executionResult =
+                        options.SchemaExecutor.AsyncExecute (
+                            query.Query,
+                            getInputContext,
+                            root,
+                            ?variables = variables,
+                            ?operationName = operationName
+                        )
+                    match executionResult.Content with
+                    | Direct (data, errors) ->
+                        // An execution result, whose data is null when a non-null root field failed during execution;
+                        // still a result, so it is sent as Next + Complete like any other, not as the terminal Error
+                        logExecutionErrors id errors
+                        do! send (Next (id, SubscriptionExecutionResult.Create (data, errors)))
+                        // The graphql-transport-ws protocol requires Complete after the single Next of a query or mutation
+                        do! send (Complete id)
+                    | RequestError problemDetails ->
+                        logErrors "The operation with id '{id}' was rejected with {count} request error(s):\n{errors}" id problemDetails
+                        // The request was rejected before execution, so it is not a result: the protocol requires it to be
+                        // sent as the terminal Error message instead of a Next followed by Complete, or a client would
+                        // read it as a successful result with null data. The sender queue masks the errors that unexpected
+                        // exceptions caused, as it does those of every other message
+                        do! send (ServerError (id, problemDetails))
+                    | Deferred (data, errors, events) ->
+                        logExecutionErrors id errors
+                        // The operation may end before the errors are sent, so they are masked, and their exceptions logged, right away
+                        let errors = maskErrors options.MaskUnexpectedErrors logger errors
+                        let events = events |> Observable.map (maskDeferredEvent options.MaskUnexpectedErrors logger)
+                        let payloads = DeferredPayloads (logger, data, errors) :> ISubscriptionPayloads<_>
+                        // The connection ends, so what is deferred is not delivered. The client still gets the result of what has run, as it does
+                        // without a deferred part: it would not know otherwise that its mutation has had an effect
+                        if mayNotBeServed () then
+                            match payloads.Initial () with
+                            | ValueSome initial -> do! send (Next (id, initial))
+                            | ValueNone -> ()
+                            // Clients run the operations that are not complete again once they have connected again, a mutation included
+                            do! send (Complete id)
+                        else
+                            startWorker true id events payloads ValueNone
+                    | Stream events ->
+                        if not (mayNotBeServed ()) then
+                            let events = events |> Observable.map (maskSubscriptionEvent options.MaskUnexpectedErrors logger)
+                            startWorker false id events (StreamPayloads logger) (ValueSome WebSocketConnectionLimits.SubscriptionEventQueueCapacity)
+                with ex ->
+                    logger.LogError (ex, "Unexpected error during subscription with id '{id}'", id)
+                    do! send (ServerError (id, problemDetailsOfObservableError options.MaskUnexpectedErrors ex))
+                return not (mayNotBeServed ())
     }
 
     /// Handles one client message; returns whether the connection keeps running.
@@ -431,7 +510,7 @@ type internal GraphQLWebSocketConnection<'Root>
             | false, _ -> NoEventWaiting
         let mutable running = true
         while running do
-            let! available = inbox.Reader.WaitToReadAsync connectionToken
+            let! available = inbox.Reader.WaitToReadAsync lifetimeToken
             if not available then
                 running <- false
             else
@@ -495,9 +574,54 @@ type internal GraphQLWebSocketConnection<'Root>
             logger.LogDebug (ex, "Receiving ended after the connection was closed")
     }
 
+    /// Reads when the authentication of the handshake expires, if the connection has to end then
+    let readHandshakeExpiration () : DateTimeOffset voption =
+        if options.WebsocketOptions.CloseOnAuthenticationExpiration then
+            httpContext.Features.Get<IAuthenticateResultFeature> ()
+            |> ValueOption.ofObj
+            |> ValueOption.bind (fun feature -> ValueOption.ofObj feature.AuthenticateResult)
+            |> ValueOption.bind (fun result -> ValueOption.ofObj result.Properties)
+            |> ValueOption.bind (fun properties -> ValueOption.ofNullable properties.ExpiresUtc)
+        else
+            ValueNone
+
+    /// Ends the lifetime of the connection at the given time, unless the connection has ended before
+    let endLifetimeAt (expires : DateTimeOffset) : Task = task {
+        try
+            let mutable remaining = expires - timeProvider.GetUtcNow ()
+            while remaining > TimeSpan.Zero do
+                let wait = min remaining WebSocketConnectionLimits.ExpirationCheckInterval
+                // Rounded up to the milliseconds that the wait counts in, as a shorter one would end at once
+                do! Task.Delay (TimeSpan.FromMilliseconds (ceil wait.TotalMilliseconds), timeProvider, lifetimeToken)
+                remaining <- expires - timeProvider.GetUtcNow ()
+            hasExpired <- true
+            logger.LogInformation "Closing the connection, since the authentication of its client has expired"
+            lifetime.Cancel ()
+        with :? OperationCanceledException ->
+            ()
+    }
+
+    /// Queues the close that tells the client that its authentication has expired
+    let closeExpired () = closeWith CustomWebSocketStatus.Forbidden "Authentication expired"
+
     /// Lets the application decide about the client that has sent ConnectionInit, and tells the client the decision; returns whether the
     /// client may go on
     let acceptClient (payload : JsonDocument voption) : Task<bool> = task {
+        /// Acknowledges the client, unless its authentication has expired already
+        let acknowledge (expires : DateTimeOffset voption) (payload : JsonDocument voption) : Task<bool> = task {
+            authenticationExpires <- expires
+            if isExpired () then
+                closeExpired ()
+                return false
+            else
+                expires |> ValueOption.iter (fun expires -> expiration <- endLifetimeAt expires)
+                logger.LogDebug ($"Valid {nameof ConnectionInit} received! Responding with ACK!")
+                do! send (ConnectionAck payload)
+                return true
+        }
+
+        // Before the handler runs: ASP.NET Core drops the result of the authentication as soon as the handler sets the user of the context
+        let handshakeExpires = readHandshakeExpiration ()
         let! decision = task {
             match options.WebsocketOptions.ConnectionInitHandler with
             | ValueNone -> return ValueSome (ConnectionInitResult.Accepted ValueNone)
@@ -507,17 +631,21 @@ type internal GraphQLWebSocketConnection<'Root>
                 try
                     // Awaited to its end even when the connection ends meanwhile: the server may reuse the HTTP context for another
                     // request after this one, whose user a handler left behind would replace
-                    let! decision = handler connectionToken httpContext payload
+                    let! decision = handler lifetimeToken httpContext payload
                     return ValueSome decision
-                with ex when not connectionToken.IsCancellationRequested ->
+                with ex when not lifetimeToken.IsCancellationRequested ->
                     logger.LogError (ex, $"The handler of {nameof ConnectionInit} failed")
                     return ValueNone
         }
         match decision with
-        | ValueSome (ConnectionInitResult.Accepted payload) ->
-            logger.LogDebug ($"Valid {nameof ConnectionInit} received! Responding with ACK!")
-            do! send (ConnectionAck payload)
-            return true
+        | ValueSome (ConnectionInitResult.Accepted payload) -> return! acknowledge handshakeExpires payload
+        | ValueSome (ConnectionInitResult.AcceptedUntil (expires, payload)) ->
+            // The client may be authenticated by the handshake as well, and stays only as long as both hold
+            let expires =
+                match handshakeExpires with
+                | ValueSome handshakeExpires -> min expires handshakeExpires
+                | ValueNone -> expires
+            return! acknowledge (ValueSome expires) payload
         | ValueSome (ConnectionInitResult.Rejected reason) ->
             logger.LogInformation ("The client is rejected: {reason}", reason)
             closeWith CustomWebSocketStatus.Forbidden reason
@@ -532,11 +660,11 @@ type internal GraphQLWebSocketConnection<'Root>
     let initialize () : Task<bool> = task {
         logger.LogDebug ($"Waiting for {nameof ConnectionInit}...")
         let receiveTask = reader.ReceiveMessageAsync ()
-        use delayCancellation = CancellationTokenSource.CreateLinkedTokenSource connectionToken
+        use delayCancellation = CancellationTokenSource.CreateLinkedTokenSource lifetimeToken
         let timeout = Task.Delay (options.WebsocketOptions.ConnectionInitTimeout, delayCancellation.Token)
         let! completed = Task.WhenAny (receiveTask, timeout)
         if obj.ReferenceEquals (completed, timeout) then
-            if connectionToken.IsCancellationRequested then
+            if lifetimeToken.IsCancellationRequested then
                 closeNormally ()
             else
                 closeWith CustomWebSocketStatus.ConnectionTimeout "Connection initialization timeout"
@@ -585,7 +713,7 @@ type internal GraphQLWebSocketConnection<'Root>
                 do! controlLoop ()
                 logger.LogTrace "Leaving the 'graphql-ws' connection loop..."
         with
-        | :? OperationCanceledException when connectionToken.IsCancellationRequested ->
+        | :? OperationCanceledException when lifetimeToken.IsCancellationRequested ->
             logger.LogTrace "Leaving the 'graphql-ws' connection loop, since the connection was cancelled..."
         | ex ->
             // At this point, only something really weird must have happened. In order to avoid faulty state
@@ -594,10 +722,20 @@ type internal GraphQLWebSocketConnection<'Root>
         // Nothing reads the inbox any more: completing it fails a write the reader is waiting on for room, which would
         // otherwise never end, and makes the reader stop
         inbox.Writer.TryComplete () |> ignore
+        // Cancels the workers, and ends the wait for the expiration, unless that is what has ended the connection
+        lifetime.Cancel ()
+        do! expiration
+        // Not once the workers have stopped, since a source that is slow to stop would keep the client from learning that it has to authenticate
+        // again. A cancelled worker queues nothing more than the result of its operation, so the client only has a limited time to read what waits
+        // for it from here on
+        if isExpired () then
+            limitSends ()
+            do! Task.WhenAll (workers.Values |> Seq.map _.Result)
+            closeExpired ()
         // Workers are stopped before the sender queue is completed. One that has just reported its end may still find it
         // completed, but its last message would only follow the close, after which nothing is sent
         do! shutdownWorkers ()
-        // Ignored by the sender when a protocol close already went out
+        // Ignored by the sender when another close already went out
         closeNormally ()
         outbound.Complete ()
         // A client that reads still gets what waits for it, and then the close. Not cancelled at once when the connection is, since
@@ -607,5 +745,6 @@ type internal GraphQLWebSocketConnection<'Root>
         // Cannot hang: the sender closed or aborted the socket, which ends the pending receive, and the inbox is
         // completed, which ends a pending write
         do! readerTask
+        lifetime.Dispose ()
         sendCancellation.Dispose ()
     }
