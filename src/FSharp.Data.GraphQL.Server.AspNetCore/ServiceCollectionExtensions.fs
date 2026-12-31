@@ -1,12 +1,14 @@
 namespace FSharp.Data.GraphQL.Server.AspNetCore
 
 open System
+open System.Diagnostics.CodeAnalysis
 open System.Runtime.InteropServices
 open System.Runtime.CompilerServices
 open System.Text.Json
 open System.Text.Json.Serialization
 open Microsoft.AspNetCore.Builder
 open Microsoft.AspNetCore.Http
+open Microsoft.AspNetCore.Routing
 open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Options
 open FSharp.Data.GraphQL
@@ -376,22 +378,49 @@ module ServiceCollectionExtensions =
 
 
 [<AutoOpen; Extension>]
-module ApplicationBuilderExtensions =
+module EndpointRouteBuilderExtensions =
 
-    type IApplicationBuilder with
+    type IEndpointRouteBuilder with
 
         /// <summary>
-        /// Registers the GraphQL WebSocket middleware to handle WebSocket connections at the configured endpoint.
-        /// The middleware will only be applied to requests matching the endpoint path configured in <see cref="GraphQLOptions" />.
+        /// Maps the endpoint that serves GraphQL over WebSocket with the <c>graphql-transport-ws</c> protocol.
         /// </summary>
-        [<Extension; CompiledName "UseWebSocketsForGraphQL">]
-        member builder.UseWebSocketsForGraphQL<'Root> () =
+        /// <remarks>
+        /// <para>
+        /// The endpoint runs queries and mutations as well as subscriptions, so it needs the protection of the HTTP endpoint. Requirements such as
+        /// <see cref="AuthorizationEndpointConventionBuilderExtensions.RequireAuthorization"/> are added to the returned builder. They apply to the
+        /// handshake, before any operation can be sent.
+        /// </para>
+        /// <para>
+        /// Browsers do not apply CORS to WebSockets, so a CORS policy does not keep the pages of other sites from connecting:
+        /// <see cref="WebSocketOptions.AllowedOrigins"/> does. The endpoint takes the <see cref="WebSocketOptions"/> of the services of the
+        /// application, unless the application calls <c>UseWebSockets</c> with others.
+        /// </para>
+        /// </remarks>
+        /// <param name="pattern">
+        /// The route pattern of the endpoint, <see cref="GraphQLTransportWSOptions.EndpointUrl"/> when it is left out.
+        /// </param>
+        /// <returns>The builder that takes the authorization, rate limiting and other metadata of the endpoint.</returns>
+        [<Extension; CompiledName "MapGraphQLWebSockets">]
+        member endpoints.MapGraphQLWebSockets<'Root>
+            ([<Optional; StringSyntax "Route">] pattern : string | null)
+            : IEndpointConventionBuilder =
 
-            let options = builder.ApplicationServices.GetRequiredService<IOptions<GraphQLOptions<'Root>>>()
-            let endpointPath = PathString options.Value.WebsocketOptions.EndpointUrl
+            let pattern =
+                match pattern with
+                | null ->
+                    endpoints.ServiceProvider.GetRequiredService<IOptions<GraphQLOptions<'Root>>>().Value.WebsocketOptions.EndpointUrl
+                | pattern -> pattern
 
-            builder.UseWhen(
-                (fun ctx -> ctx.Request.Path = endpointPath),
-                fun appBuilder ->
-                    appBuilder.UseMiddleware<GraphQLWebSocketMiddleware<'Root>>() |> ignore
-            )
+            let pipeline =
+                endpoints
+                    .CreateApplicationBuilder()
+                    // Does nothing when the application has called it before the endpoint, with options of its own or not
+                    .UseWebSockets()
+                    .UseMiddleware<GraphQLWebSocketMiddleware<'Root>>()
+
+            // For any method, as a WebSocket over HTTP/2 comes as CONNECT and not as GET
+            endpoints
+                .Map(pattern, pipeline.Build ())
+                // Cookie authentication would redirect an anonymous handshake to the login page, where no client can follow
+                .DisableCookieRedirect ()
