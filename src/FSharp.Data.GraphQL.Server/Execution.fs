@@ -1327,7 +1327,7 @@ let internal executeOperation (appliedFields : ExecutionInfo list) (ctx : Execut
         if obj.ReferenceEquals (ctx.ExecutionPlan.Fields, appliedFields) then
             Ok appliedFields
         else
-            Planning.applyVariables DocumentLimitsDefaults.MaxPlannedFields ctx.Variables ctx.ExecutionPlan.Fields
+            Planning.applyVariables ctx.ExecutionPlan.MaxPlannedFields ctx.Variables ctx.ExecutionPlan.Fields
     match selected with
     | Error errs -> asyncVal { return GQLExecutionResult.Error (documentId, errs, ctx.Metadata) }
     | Ok fields ->

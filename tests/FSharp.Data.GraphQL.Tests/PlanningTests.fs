@@ -253,7 +253,7 @@ let private skipVariables (skipFirst : bool) (skipSecond : bool) =
 /// The fields that a request with the variables executes at the root of the operation, which are the fields of its plan with
 /// the variables applied: the selections that a condition excludes are gone and those of a field are merged
 let private executedFields (plan : ExecutionPlan) (variables : ImmutableDictionary<string, obj>) =
-    match applyVariables DocumentLimitsDefaults.MaxPlannedFields variables plan.Fields with
+    match applyVariables plan.MaxPlannedFields variables plan.Fields with
     | Ok fields -> fields
     | Error errors -> failwith $"Expected to apply the variables to the plan, but got the errors %A{errors}"
 

@@ -81,11 +81,17 @@ type Executor<'Root>
     /// and reports the first ones followed by an error saying that it was aborted. It must be positive.
     /// If not supplied, it is <see cref="DocumentLimitsDefaults.MaxValidationErrors"/>.
     /// </param>
+    /// <param name="maxPlannedFields">
+    /// The number of fields that planning an operation may put into selection sets, which is also the number that applying the
+    /// variables of a request to the plan may put into them again when the operation is executed.
+    /// It must be positive. If not supplied, it is <see cref="DocumentLimitsDefaults.MaxPlannedFields"/>.
+    /// </param>
     (
         schema : ISchema<'Root>,
         middlewares : IExecutorMiddleware seq,
         [<Optional>] validationCache : IValidationResultCache voption,
-        [<Optional>] maxValidationErrors : int voption
+        [<Optional>] maxValidationErrors : int voption,
+        [<Optional>] maxPlannedFields : int voption
     ) =
     let maxValidationErrors = maxValidationErrors |> ValueOption.defaultValue DocumentLimitsDefaults.MaxValidationErrors
 
@@ -100,6 +106,21 @@ type Executor<'Root>
                     "The number of errors that the validation of a document reports must be positive."
                 )
             )
+
+    // Planning with the limit of this executor: the plan keeps it, so that applying the variables of a request to the plan at
+    // execution is allowed as many fields as planning was
+    let planWithinLimit =
+        match maxPlannedFields with
+        | ValueSome maxFields when maxFields <= 0 ->
+            raise (
+                ArgumentOutOfRangeException (
+                    nameof maxPlannedFields,
+                    maxFields,
+                    "The number of fields that planning an operation may put into selection sets must be positive."
+                )
+            )
+        | ValueSome maxFields -> planOperationWithin maxFields
+        | ValueNone -> planOperation
 
     // Created once the limit is accepted: the default cache starts a timer, which an executor that is rejected would leave running
     let validationCache = validationCache |> ValueOption.defaultWith (fun () -> upcast MemoryValidationResultCache())
@@ -161,7 +182,7 @@ type Executor<'Root>
                 let root = data |> ValueOption.map box |> ValueOption.toObj
                 let applied = result {
                     let! variables = coerceVariables executionPlan.Variables getInputContext variables
-                    let! fields = applyVariables DocumentLimitsDefaults.MaxPlannedFields variables executionPlan.Fields
+                    let! fields = applyVariables executionPlan.MaxPlannedFields variables executionPlan.Fields
                     return struct (variables, fields)
                 }
                 match applied with
@@ -237,7 +258,7 @@ type Executor<'Root>
                       Operation = operation
                       DocumentId = documentId }
                 try
-                    return runMiddlewares _.PlanOperation planningCtx planOperation
+                    return runMiddlewares _.PlanOperation planningCtx planWithinLimit
                 with :? PlanRejectedException as ex ->
                     return! Error <| [ GQLProblemDetails.OfError ex ]
             | ValueNone ->
@@ -270,6 +291,29 @@ type Executor<'Root>
     /// <param name="validationCache">The validation cache to use, if there is one already; otherwise one is created.</param>
     new (schema : ISchema<'Root>, middlewares : IExecutorMiddleware seq, validationCache : IValidationResultCache voption) =
         Executor<'Root> (schema, middlewares, validationCache, ValueNone)
+
+    /// <summary>
+    /// Creates an executor whose planning puts no more than <see cref="DocumentLimitsDefaults.MaxPlannedFields"/> fields into
+    /// selection sets.
+    /// </summary>
+    /// <remarks>
+    /// Code that was compiled before the number of planned fields could be chosen calls this constructor, so it stays.
+    /// </remarks>
+    /// <param name="schema">The schema to compile, and to plan and execute operations on.</param>
+    /// <param name="middlewares">
+    /// The middlewares that customize the compilation of the schema, and the planning and the execution of operations.
+    /// </param>
+    /// <param name="validationCache">The validation cache to use, if there is one already; otherwise one is created.</param>
+    /// <param name="maxValidationErrors">
+    /// The number of errors that the validation of a document reports, which must be positive if it is supplied.
+    /// </param>
+    new (
+        schema : ISchema<'Root>,
+        middlewares : IExecutorMiddleware seq,
+        validationCache : IValidationResultCache voption,
+        maxValidationErrors : int voption
+    ) =
+        Executor<'Root> (schema, middlewares, validationCache, maxValidationErrors, ValueNone)
 
     new(schema) =
         Executor(schema, middlewares = Seq.empty)

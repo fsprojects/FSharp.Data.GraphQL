@@ -37,6 +37,9 @@ let private planIsTooLargeFor (maxPlannedFields : int) = (Planning.PlanTooLargeE
 
 let private planIsTooLarge = planIsTooLargeFor DocumentLimitsDefaults.MaxPlannedFields
 
+/// An executor of the test schema that allows a plan the given number of fields
+let private executorWithin (maxPlannedFields : int) = Executor (nodeSchema (), Seq.empty, maxPlannedFields = ValueSome maxPlannedFields)
+
 /// Plans a valid document whose plan holds too many fields, which takes far less than the timeout
 let private rejectedPlanErrors (executor : Executor<obj>) (query : string) =
     match runOnSmallStack timeout (fun () -> executor.CreateExecutionPlan query) with
@@ -57,6 +60,28 @@ let private deferredFragments (depth : int) =
 
 /// The variables that disable the deferred fragments
 let private fragmentsDisabled = noVariables.Add ("f", JsonDocument.Parse("false").RootElement)
+
+/// Plans the operation with the deferred fragments of the depth and executes it with the fragments disabled
+let private executeWithFragmentsDisabled (executor : Executor<obj>) (depth : int) =
+    let plan = planIsolated executor $"query Q($f: Boolean!) {{ node {{ %s{deferredFragments depth} }} }}"
+    executeIsolated executor plan fragmentsDisabled
+
+/// Expects the operation to be rejected before anything is executed, because applying the variables to its plan is too
+/// complex, which is the only error
+let private ensureOperationRejected (message : string) (result : GQLExecutionResult) =
+    ensureRequestError result
+    <| fun errors ->
+        let error = Assert.Single errors
+        Assert.Equal (message, error.Message)
+
+/// Expects the disabled fragments to be merged without errors: the node selects its chain as far as the data of the test
+/// schema goes, which is the node, its child, the child of the child and the missing child of that
+let private ensureFragmentsMerged (result : GQLExecutionResult) =
+    let child (value : obj) : obj = upcast NameValueLookup.ofList [ "child", value ]
+    ensureDirect result
+    <| fun data errors ->
+        empty errors
+        data |> equals (upcast NameValueLookup.ofList [ "node", child (child (child null)) ])
 
 [<Fact>]
 let ``Planning a field selected under type conditions at many levels is rejected`` () =
@@ -155,3 +180,98 @@ let ``Planning fragments that select nothing is rejected when there are too many
         Assert.Throws<AggregateException>(fun () -> planWithoutValidation (nodeSchema ()) query |> ignore)
     let planningError = Assert.IsType<Planning.PlanTooLargeException>(error.GetBaseException ())
     Assert.Equal (planIsTooLarge, planningError.Message)
+
+[<Fact>]
+let ``A plan keeps the default number of fields when the executor is not configured with one`` () =
+    let plan = planIsolated executor "{ hello }"
+    plan.MaxPlannedFields |> equals DocumentLimitsDefaults.MaxPlannedFields
+
+[<Theory>]
+[<InlineData(0)>]
+[<InlineData(-1)>]
+[<InlineData(Int32.MinValue)>]
+let ``Configuring the executor with a number of planned fields that is not positive is rejected`` (maxPlannedFields : int) =
+    let error = throws<ArgumentOutOfRangeException> (fun () -> executorWithin maxPlannedFields |> ignore)
+    Assert.Equal ("maxPlannedFields", error.ParamName)
+    Assert.Equal (box maxPlannedFields, error.ActualValue)
+
+[<Fact>]
+let ``Planning fields in nested fragments is allowed as many fields as the executor is configured with`` () =
+    // The 22 000 fields take as much room as when they are selected directly, and one more for each of the 11 fragments that
+    // are read to find them
+    let fieldCount = 22_000
+    let fewerThanFields = 21_000
+    let moreThanFields = 30_000
+    let query = helloFieldsInFragments fieldCount 11
+
+    // The default limit allows the fields
+    (planIsolated executor query).Fields.Length |> equals fieldCount
+
+    // A limit below their number rejects them and names itself
+    let error = rejectedPlanErrors (executorWithin fewerThanFields) query |> Assert.Single
+    Assert.Equal (planIsTooLargeFor fewerThanFields, error.Message)
+
+    // A limit above their number plans them, and the plan keeps the limit for executing the operation
+    let plan = planIsolated (executorWithin moreThanFields) query
+    plan.Fields.Length |> equals fieldCount
+    plan.MaxPlannedFields |> equals moreThanFields
+
+[<Fact>]
+let ``Planning more fields than the executor is configured with is rejected`` () =
+    // Selected directly, each field is put into the selection set of the operation only
+    let fieldCount = 20_000
+    let maxPlannedFields = 10_000
+    let query = helloFieldsInFragments fieldCount 0
+
+    // The default limit allows the fields
+    (planIsolated executor query).Fields.Length |> equals fieldCount
+
+    // The configured limit rejects them and names itself
+    let error = rejectedPlanErrors (executorWithin maxPlannedFields) query |> Assert.Single
+    Assert.Equal (planIsTooLargeFor maxPlannedFields, error.Message)
+
+[<Fact>]
+let ``Executing fragments that a variable disables is allowed as many fields as the executor is configured with`` () =
+    // Planned on its own, each of the 13 fragments needs a few dozens of fields, but applying the variables merges them into the
+    // selection set of the node, which needs about 330 000, more than the default limit allows
+    let depth = 13
+    let maxPlannedFields = 500_000
+
+    // The default limit rejects the operation
+    executeWithFragmentsDisabled executor depth |> ensureOperationRejected planIsTooLarge
+
+    // A limit that fits the merged fragments allows it
+    executeWithFragmentsDisabled (executorWithin maxPlannedFields) depth |> ensureFragmentsMerged
+
+[<Fact>]
+let ``Executing fragments that a variable disables is rejected when merging them needs more fields than the executor is configured with`` () =
+    // Planned on its own, each of the 12 fragments needs a few dozens of fields, but applying the variables merges them into the
+    // selection set of the node, which needs about 150 000: the default limit allows it, the configured one does not
+    let depth = 12
+    let maxPlannedFields = 10_000
+
+    // The default limit allows merging the fragments
+    executeWithFragmentsDisabled executor depth |> ensureFragmentsMerged
+
+    // The configured limit rejects the operation and names itself, although the plan of the fragments fits it
+    executeWithFragmentsDisabled (executorWithin maxPlannedFields) depth
+    |> ensureOperationRejected (planIsTooLargeFor maxPlannedFields)
+
+[<Fact>]
+let ``Applying the variables again to the fields that an execution middleware changed is allowed as many fields as its plan`` () =
+    // An operation applies the variables to the fields once more when a middleware has changed them: this one gives the plan the
+    // fields that it was planned with, which the variables have not been applied to yet, and a limit that merging them exceeds
+    let depth = 12
+    let maxPlannedFields = 10_000
+    let plan = planIsolated executor $"query Q($f: Boolean!) {{ node {{ %s{deferredFragments depth} }} }}"
+    let restoringFields =
+        ExecutorMiddleware (
+            execute =
+                fun _ ctx next ->
+                    next { ctx with ExecutionPlan = { ctx.ExecutionPlan with Fields = plan.Fields; MaxPlannedFields = maxPlannedFields } }
+        )
+    let executor = Executor (nodeSchema (), [ restoringFields ])
+
+    // The limit of the plan of the executor allows merging the fragments the first time, and the limit of the middleware does not
+    executeIsolated executor plan fragmentsDisabled
+    |> ensureOperationRejected (planIsTooLargeFor maxPlannedFields)

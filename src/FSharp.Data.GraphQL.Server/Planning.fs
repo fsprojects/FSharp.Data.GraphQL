@@ -1183,11 +1183,11 @@ let private planVariables (schema: ISchema) (operation: OperationDefinition) =
             raise (MalformedGQLQueryException $"GraphQL query defined variable '$%s{vname}' of type '%s{tdef.ToString()}' which is not an input type definition"))
 
 /// <summary>
-/// Plans the operation, and raises a <see cref="PlanTooLargeException"/> when the plan would hold more than
-/// <see cref="DocumentLimitsDefaults.MaxPlannedFields"/> fields.
+/// Plans the operation, and raises a <see cref="PlanTooLargeException"/> when the plan would hold more fields.
 /// </summary>
+/// <param name="maxFields">The number of fields that the plan may hold, which the plan keeps for executing it.</param>
 /// <param name="ctx">The operation to plan.</param>
-let internal planOperation (ctx : PlanningContext) : ExecutionPlan =
+let internal planOperationWithin (maxFields : int) (ctx : PlanningContext) : ExecutionPlan =
     // Create artificial plan info to start with
     let rootInfo = {
         Identifier = null
@@ -1199,7 +1199,7 @@ let internal planOperation (ctx : PlanningContext) : ExecutionPlan =
         Include = alwaysIncluded
         IsNullable = false }
     let fields =
-        match planSelectionSet (PlanState (ctx, PlanBudget DocumentLimitsDefaults.MaxPlannedFields)) rootInfo ctx.Operation.SelectionSet with
+        match planSelectionSet (PlanState (ctx, PlanBudget maxFields)) rootInfo ctx.Operation.SelectionSet with
         | SelectFields fields -> fields
         | kind -> raise (InvalidOperationException $"Expected the operation root to be planned as {nameof SelectFields}, but it was planned as {kindName kind}")
     let variables = planVariables ctx.Schema ctx.Operation
@@ -1211,7 +1211,8 @@ let internal planOperation (ctx : PlanningContext) : ExecutionPlan =
           Fields = fields
           Variables = variables
           Strategy = Parallel
-          Metadata = ctx.Metadata }
+          Metadata = ctx.Metadata
+          MaxPlannedFields = maxFields }
     | Mutation ->
         match ctx.Schema.Mutation with
         | ValueSome mutationDef ->
@@ -1221,7 +1222,8 @@ let internal planOperation (ctx : PlanningContext) : ExecutionPlan =
               Fields = fields
               Variables = variables
               Strategy = Sequential
-              Metadata = ctx.Metadata }
+              Metadata = ctx.Metadata
+              MaxPlannedFields = maxFields }
         | ValueNone ->
             Debug.Fail "Must be prevented by validation"
             raise (
@@ -1237,10 +1239,13 @@ let internal planOperation (ctx : PlanningContext) : ExecutionPlan =
               Fields = fields
               Variables = variables
               Strategy = Sequential
-              Metadata = ctx.Metadata }
+              Metadata = ctx.Metadata
+              MaxPlannedFields = maxFields }
         | ValueNone ->
             Debug.Fail "Must be prevented by validation"
             raise (
                 MalformedGQLQueryException
                     "Operation to be executed is of type subscription, but no subscription root object was defined in the current schema"
             )
+
+let internal planOperation (ctx : PlanningContext) : ExecutionPlan = planOperationWithin DocumentLimitsDefaults.MaxPlannedFields ctx
