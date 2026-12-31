@@ -3,12 +3,14 @@
 
 namespace FSharp.Data.GraphQL
 
+open System
 open FSharp.Data.GraphQL.Types
 open FSharp.Data.GraphQL.Types.Patterns
 open FSharp.Data.GraphQL.Types.Introspection
 open FSharp.Data.GraphQL.Introspection
 open FSharp.Control.Reactive
 open System.Collections.Generic
+open System.Linq
 open System.Reactive.Linq
 open System.Reactive.Subjects
 open System.Text.Json
@@ -128,6 +130,10 @@ type SchemaConfig =
                 match registeredSubscriptions.TryGetValue(key) with
                 | true, (_, channel) -> channel.OnNext(box value)
                 | false, _ -> () } }
+
+    /// The JSON serialization options of a schema that has no others
+    static member internal DefaultJsonOptions () = JsonFSharpOptions.Default().ToJsonSerializerOptions()
+
     /// Default SchemaConfig used by Schema when no config is provided.
     static member Default =
         { Types = []
@@ -141,7 +147,7 @@ type SchemaConfig =
                             member _.Exception = ex }]
           SubscriptionProvider = SchemaConfig.DefaultSubscriptionProvider()
           LiveFieldSubscriptionProvider = SchemaConfig.DefaultLiveFieldSubscriptionProvider()
-          JsonOptions = JsonFSharpOptions.Default().ToJsonSerializerOptions() }
+          JsonOptions = SchemaConfig.DefaultJsonOptions() }
     /// <summary>
     /// Default SchemaConfig with buffered stream support.
     /// This config modifies the stream directive to have two optional arguments: 'interval' and 'preferredBatchSize'.
@@ -172,11 +178,27 @@ type SchemaConfig =
             Directives = [ IncludeDirective; SkipDirective; DeferDirective; streamDirective; LiveDirective ] }
 
 /// GraphQL server schema. Defines the complete type system to be used by GraphQL queries.
-type Schema<'Root> (query: ObjectDef<'Root>, [<Struct>] ?mutation: ObjectDef<'Root>, [<Struct>] ?subscription: SubscriptionObjectDef<'Root>, [<Struct>] ?config: SchemaConfig) =
+type Schema<'Root>
+    /// <summary>
+    /// Creates a schema, or what an executor sees of one, whose types the middlewares of the executor can have changed.
+    /// </summary>
+    /// <param name="query">The type of the query root object.</param>
+    /// <param name="mutation">The type of the mutation root object, if the schema has mutations.</param>
+    /// <param name="subscription">The type of the subscription root object, if the schema has subscriptions.</param>
+    /// <param name="schemaConfig">The configuration of the schema.</param>
+    /// <param name="types">The types of the schema, if they are known; otherwise they are found from the root objects.</param>
+    /// <param name="introspection">The introspection of the schema, if it is known; otherwise it is made of the types.</param>
+    internal
+    (
+        query : ObjectDef<'Root>,
+        mutation : ObjectDef<'Root> voption,
+        subscription : SubscriptionObjectDef<'Root> voption,
+        schemaConfig : SchemaConfig,
+        types : TypeMap voption,
+        introspection : IntrospectionSchema voption
+    ) =
 
-    let schemaConfig = defaultValueArg config SchemaConfig.Default
-
-    let typeMap : TypeMap =
+    let findTypes () : TypeMap =
 
         let initialTypes: NamedDef list =
             [ IntType
@@ -214,6 +236,8 @@ type Schema<'Root> (query: ObjectDef<'Root>, [<Struct>] ?mutation: ObjectDef<'Ro
         }
         |> TypeMap.FromSeq
 
+    let typeMap = types |> ValueOption.defaultWith findTypes
+
     let getImplementations (typeMap : TypeMap) =
         typeMap.ToSeq()
         |> Seq.choose (fun (_, v) ->
@@ -232,7 +256,7 @@ type Schema<'Root> (query: ObjectDef<'Root>, [<Struct>] ?mutation: ObjectDef<'Ro
 
     let getPossibleTypes abstractDef =
         match abstractDef with
-        | Union u -> u.Options
+        | Union u -> (typeMap.CurrentOf u).Options
         | Interface i -> implementations.Force() |> Map.vtryFind i.Name |> ValueOption.defaultValue [||]
         | _ -> [||]
 
@@ -394,7 +418,23 @@ type Schema<'Root> (query: ObjectDef<'Root>, [<Struct>] ?mutation: ObjectDef<'Ro
 
         errors.ToArray()
 
-    let introspected = lazy (introspectSchema typeMap)
+    let introspected = lazy (introspection |> ValueOption.defaultWith (fun () -> introspectSchema typeMap))
+
+    /// <summary>
+    /// Creates a schema.
+    /// </summary>
+    /// <param name="query">The type of the query root object.</param>
+    /// <param name="mutation">The type of the mutation root object, if the schema has mutations.</param>
+    /// <param name="subscription">The type of the subscription root object, if the schema has subscriptions.</param>
+    /// <param name="config">The configuration of the schema. If not supplied, it is <see cref="SchemaConfig.Default"/>.</param>
+    new
+        (
+            query : ObjectDef<'Root>,
+            [<Struct>] ?mutation : ObjectDef<'Root>,
+            [<Struct>] ?subscription : SubscriptionObjectDef<'Root>,
+            [<Struct>] ?config : SchemaConfig
+        ) =
+        Schema<'Root> (query, mutation, subscription, defaultValueArg config SchemaConfig.Default, ValueNone, ValueNone)
 
     interface ISchema with
         member _.TypeMap = typeMap
@@ -427,3 +467,210 @@ type Schema<'Root> (query: ObjectDef<'Root>, [<Struct>] ?mutation: ObjectDef<'Ro
     /// Validates the schema abstractions for GraphQL compliance
     /// Returns array of validation errors, empty if schema is valid
     member _.Validate() = validateSchemaAbstractions()
+
+    member internal _.JsonOptions = schemaConfig.JsonOptions
+
+    /// The same schema with other types, among them its root types, whose introspection is made of them if it is not given
+    member internal _.WithTypes (types : TypeMap, introspection : IntrospectionSchema voption) =
+        Schema<'Root> (
+            types.CurrentOf query,
+            mutation |> ValueOption.map types.CurrentOf,
+            subscription |> ValueOption.map types.CurrentOf,
+            schemaConfig,
+            ValueSome types,
+            introspection
+        )
+
+/// <summary>
+/// Carries what the middlewares of an executor have changed in the types of a custom schema over to the introspection that the
+/// schema returns. The rest of it stays as it is: the schema can hide types and fields, and describe them in its own way.
+/// </summary>
+module internal CustomIntrospection =
+
+    /// Takes a value of the custom schema, unless the middlewares have changed what the types say
+    let private merge own before after = if before = after then own else after
+
+    let private mergeArrays (nameOf : 'T -> string) (mergeItem : 'T -> 'T -> 'T -> 'T) (own : 'T[]) (before : 'T[]) (after : 'T[]) =
+        let toLookup (items : 'T[]) = items.ToLookup ((fun item -> nameOf item), StringComparer.Ordinal)
+        let ownByName = toLookup own
+        let beforeByName = toLookup before
+        let afterByName = toLookup after
+        [|
+            for item in own do
+                let name = nameOf item
+                match beforeByName[name] |> Seq.vtryHead, afterByName[name] |> Seq.vtryHead with
+                | ValueSome itemBefore, ValueSome itemAfter -> mergeItem item itemBefore itemAfter
+                | ValueSome _, ValueNone -> () // A middleware has removed it
+                | ValueNone, _ -> item
+            for item in after do
+                let name = nameOf item
+                // One that was there before the middlewares is hidden by the schema
+                if not (beforeByName.Contains name || ownByName.Contains name) then
+                    item
+        |]
+
+    let private mergeOptional (mergeValue : 'T -> 'T -> 'T -> 'T) (own : 'T voption) (before : 'T voption) (after : 'T voption) =
+        match own, before, after with
+        | ValueSome own, ValueSome before, ValueSome after -> ValueSome (mergeValue own before after)
+        // The schema hides what its types have
+        | ValueNone, ValueSome _, _ -> ValueNone
+        | _ -> merge own before after
+
+    let private mergeOptionalArrays nameOf mergeItem = mergeOptional (mergeArrays nameOf mergeItem)
+
+    let rec private namedReferenceOf (reference : IntrospectionTypeRef) =
+        match reference.OfType with
+        | ValueSome inner -> namedReferenceOf inner
+        | ValueNone -> reference
+
+    /// Puts the reference to a named type inside the lists and the non-null types of the other reference
+    let rec private wrapAs (wrapped : IntrospectionTypeRef) (named : IntrospectionTypeRef) =
+        match wrapped.OfType with
+        | ValueSome inner -> { wrapped with OfType = ValueSome (wrapAs inner named) }
+        | ValueNone -> named
+
+    /// The named type and what wraps it are merged apart, as a middleware can change one of them, while the schema has its own
+    /// version of the other
+    let private mergeReference (own : IntrospectionTypeRef) (before : IntrospectionTypeRef) (after : IntrospectionTypeRef) =
+        let namedOwn = namedReferenceOf own
+        let namedBefore = namedReferenceOf before
+        let namedAfter = namedReferenceOf after
+        let named =
+            if namedBefore.Name = namedAfter.Name then
+                {
+                    namedOwn with
+                        Kind = merge namedOwn.Kind namedBefore.Kind namedAfter.Kind
+                        Description = merge namedOwn.Description namedBefore.Description namedAfter.Description
+                }
+            else
+                namedAfter
+        let wrapped = merge own before (namedBefore |> wrapAs after)
+        named |> wrapAs wrapped
+
+    let private mergeInput (own : IntrospectionInputVal) (before : IntrospectionInputVal) (after : IntrospectionInputVal) = {
+        own with
+            Description = merge own.Description before.Description after.Description
+            Type = mergeReference own.Type before.Type after.Type
+            DefaultValue = merge own.DefaultValue before.DefaultValue after.DefaultValue
+    }
+
+    let private mergeField (own : IntrospectionField) (before : IntrospectionField) (after : IntrospectionField) = {
+        own with
+            Description = merge own.Description before.Description after.Description
+            Args = mergeArrays _.Name mergeInput own.Args before.Args after.Args
+            Type = mergeReference own.Type before.Type after.Type
+            IsDeprecated = merge own.IsDeprecated before.IsDeprecated after.IsDeprecated
+            DeprecationReason = merge own.DeprecationReason before.DeprecationReason after.DeprecationReason
+    }
+
+    let private mergeEnumValue (own : IntrospectionEnumVal) (before : IntrospectionEnumVal) (after : IntrospectionEnumVal) = {
+        own with
+            Description = merge own.Description before.Description after.Description
+            IsDeprecated = merge own.IsDeprecated before.IsDeprecated after.IsDeprecated
+            DeprecationReason = merge own.DeprecationReason before.DeprecationReason after.DeprecationReason
+    }
+
+    let private mergeType (own : IntrospectionType) (before : IntrospectionType) (after : IntrospectionType) =
+        let mergeReferences = mergeOptionalArrays (fun (reference : IntrospectionTypeRef) -> reference.Name.Value) mergeReference
+        {
+            own with
+                Kind = merge own.Kind before.Kind after.Kind
+                Description = merge own.Description before.Description after.Description
+                Fields = mergeOptionalArrays _.Name mergeField own.Fields before.Fields after.Fields
+                Interfaces = mergeReferences own.Interfaces before.Interfaces after.Interfaces
+                PossibleTypes = mergeReferences own.PossibleTypes before.PossibleTypes after.PossibleTypes
+                EnumValues = mergeOptionalArrays _.Name mergeEnumValue own.EnumValues before.EnumValues after.EnumValues
+                InputFields = mergeOptionalArrays _.Name mergeInput own.InputFields before.InputFields after.InputFields
+        }
+
+    /// The middlewares cannot change a directive, only the types of its arguments
+    let private mergeDirective (own : IntrospectionDirective) (before : IntrospectionDirective) (after : IntrospectionDirective) = {
+        own with
+            Args = mergeArrays _.Name mergeInput own.Args before.Args after.Args
+    }
+
+    /// <summary>
+    /// Updates the introspection of a custom schema.
+    /// </summary>
+    /// <param name="own">The introspection that the schema returns.</param>
+    /// <param name="before">The introspection made of the types of the schema.</param>
+    /// <param name="after">The introspection made of the types that the middlewares have left.</param>
+    let update (own : IntrospectionSchema) (before : IntrospectionSchema) (after : IntrospectionSchema) = {
+        QueryType = mergeReference own.QueryType before.QueryType after.QueryType
+        MutationType = mergeOptional mergeReference own.MutationType before.MutationType after.MutationType
+        SubscriptionType = mergeOptional mergeReference own.SubscriptionType before.SubscriptionType after.SubscriptionType
+        Types = mergeArrays _.Name mergeType own.Types before.Types after.Types
+        Directives = mergeArrays _.Name mergeDirective own.Directives before.Directives after.Directives
+    }
+
+/// <summary>
+/// What an executor sees of its schema: the validation, the planning, the execution and the introspection of an executor all use
+/// the same types, which the middlewares of this executor can change without changing those of the other executors of the schema.
+/// </summary>
+module internal ExecutorSchema =
+
+    /// What an executor has to know about the origin of its schema
+    [<Struct>]
+    type private SchemaOrigin =
+        /// A schema of the library itself, which never returns anything else
+        | LibrarySchema
+        /// Any other schema, which can return something else later, with the introspection that it had when the executor was created
+        | CustomSchema of introspection : IntrospectionSchema
+
+    /// Finds out the origin of the schema. This reads the introspection of a custom schema, but not the one of a library schema,
+    /// which is expensive to make and can turn out not to be needed
+    let private originOf (schema : ISchema<'Root>) =
+        // A type derived from the schema of the library can return something else as well, so only the type itself counts
+        if Type.(=) (schema.GetType (), typeof<Schema<'Root>>) then
+            LibrarySchema
+        else
+            CustomSchema schema.Introspected
+
+    /// A copy of the schema with the given types. A custom schema is asked for the rest of it only here
+    let private copy (schema : ISchema<'Root>) (types : TypeMap) (origin : SchemaOrigin) =
+        let introspection =
+            match origin with
+            | LibrarySchema -> ValueNone
+            | CustomSchema own -> ValueSome own
+        let config = {
+            // They are among the given types already
+            Types = []
+            Directives = schema.Directives |> List.ofArray
+            ParseError = schema.ParseError
+            SubscriptionProvider = schema.SubscriptionProvider
+            LiveFieldSubscriptionProvider = schema.LiveFieldSubscriptionProvider
+            JsonOptions =
+                match schema with
+                | :? Schema<'Root> as schema -> schema.JsonOptions
+                | _ -> SchemaConfig.DefaultJsonOptions ()
+        }
+        Schema<'Root> (schema.Query, schema.Mutation, schema.Subscription, config, ValueSome types, introspection)
+
+    /// <summary>
+    /// Compiles the schema for one executor and returns what this executor sees of it.
+    /// </summary>
+    /// <remarks>
+    /// The executors whose middlewares change no type get the instances of the types and of the introspection that the schema
+    /// has. The cache of validation results knows a schema by them, so these executors share their results.
+    /// </remarks>
+    /// <param name="compile">Compiles the schema that it gets, whose types it can change.</param>
+    /// <param name="schema">The schema of the executor.</param>
+    let compile (compile : ISchema<'Root> -> unit) (schema : ISchema<'Root>) : ISchema<'Root> =
+        // The types and the introspection of a custom schema are read one right after the other, for both to be of one state of it
+        let types = schema.TypeMap
+        let origin = originOf schema
+
+        let compiled = copy schema (types.Copy ()) origin
+        compile compiled
+
+        // The schema is created anew, as a middleware can have asked the compiled one for what it makes of its types only once
+        let compiledTypes = (compiled :> ISchema).TypeMap
+        let isChanged = not (compiledTypes.HasSameTypes types)
+        match struct (origin, isChanged) with
+        | struct (LibrarySchema, false) -> schema
+        | struct (LibrarySchema, true) -> compiled.WithTypes (compiledTypes, ValueNone)
+        | struct (CustomSchema own, false) -> compiled.WithTypes (types, ValueSome own)
+        | struct (CustomSchema own, true) ->
+            let introspect types = (compiled.WithTypes (types, ValueNone) :> ISchema).Introspected
+            let introspection = CustomIntrospection.update own (introspect types) (introspect compiledTypes)
+            compiled.WithTypes (compiledTypes, ValueSome introspection)

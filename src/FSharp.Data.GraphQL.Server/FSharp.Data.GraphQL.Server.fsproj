@@ -39,8 +39,8 @@
     <Compile Include="ObservableExtensions.fs" />
     <Compile Include="IO.fs" />
     <Compile Include="Execution.fs" />
-    <Compile Include="Executor.fs" />
     <Compile Include="Schema.fs" />
+    <Compile Include="Executor.fs" />
     <Compile Include="Linq.fs" />
     <Compile Include="DefineExtensions.fs" />
   </ItemGroup>

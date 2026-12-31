@@ -264,7 +264,7 @@ let internal executeOperation (ctx : ExecutionContext) : AsyncVal<GQLResponse> =
   // ...
 ```
 
-That way, in the compile schema phase, the schema is modified and execution maps are generated inside the `SchemaCompileContext` object. During the operation planning phase, values of the `PlanningContext` object are used to generate an execution plan, and finally, this plan is passed alongside other values in the `ExecutionContext` object to the operation execution phase, which finally uses them to execute the query and generate a `GQLResponse`.
+That way, in the compile schema phase, the schema is modified and execution maps are generated inside the `SchemaCompileContext` object. Its `TypeMap` belongs to the executor that is being created, so the types that a middleware adds or overwrites there change neither the schema itself nor the other executors of it. During the operation planning phase, values of the `PlanningContext` object are used to generate an execution plan, and finally, this plan is passed alongside other values in the `ExecutionContext` object to the operation execution phase, which finally uses them to execute the query and generate a `GQLResponse`.
 
 With that being said, a middleware can be used to intercept each phase and customize them as necessary. Each middleware must be implemented as a function with a specific signature, and wrapped inside an `IExecutorMiddleware` interface:
 
