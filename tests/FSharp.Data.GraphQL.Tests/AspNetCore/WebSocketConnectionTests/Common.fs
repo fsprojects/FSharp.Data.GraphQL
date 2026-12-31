@@ -1,9 +1,11 @@
 module internal FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketConnectionTests.Common
 
 open System
+open System.Collections.Concurrent
 open System.Diagnostics
 open System.IO
 open System.Net.WebSockets
+open System.Reactive.Disposables
 open System.Text
 open System.Text.Json
 open System.Text.Json.Serialization
@@ -12,6 +14,7 @@ open System.Threading.Channels
 open System.Threading.Tasks
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.DependencyInjection
+open Microsoft.Extensions.Hosting
 open Microsoft.Extensions.Logging
 open Microsoft.Extensions.Logging.Abstractions
 open Microsoft.Extensions.Options
@@ -46,6 +49,7 @@ type FakeWebSocket () =
     // Written by the server's reader, read by the test
     let mutable deliveredBytes = 0L
     let mutable deliveredMessages = 0
+    let mutable startedReceives = 0
     // Written by the server's sender, read by the test
     let mutable sentFrames = 0
     // Set while the client does not read: the sends wait for it
@@ -96,6 +100,9 @@ type FakeWebSocket () =
     /// How many whole text messages the server has received so far
     member _.DeliveredMessages = Volatile.Read &deliveredMessages
 
+    /// How many times the server has asked for the next frame of the client so far, which it does once it has queued the message before
+    member _.StartedReceives = Volatile.Read &startedReceives
+
     /// The status the server closed the socket with; a close frame of the client does not change it
     override _.CloseStatus = serverCloseStatus |> ValueOption.toNullable
 
@@ -141,6 +148,7 @@ type FakeWebSocket () =
     /// Gives the server the next frame of the client, or as much of it as fits into the buffer and the rest with the next calls. Waits while
     /// the client has sent nothing, without regard to the cancellation token, and fails once the socket was aborted
     override _.ReceiveAsync (buffer : ArraySegment<byte>, _ : CancellationToken) : Task<WebSocketReceiveResult> = task {
+        Interlocked.Increment &startedReceives |> ignore
         let deliver (bytes : ReadOnlyMemory<byte>) =
             let count = min bytes.Length buffer.Count
             bytes.Slice(0, count).CopyTo (Memory<byte> (buffer.Array, buffer.Offset, count))
@@ -208,12 +216,92 @@ type ReceivedMessage = {
     Payload : JsonElement voption
 }
 
+/// A clock that the test sets, and that shows what the connection waits for. A test that moves it on before the connection waits would only have
+/// the wait start later
+type ObservedClock () =
+    inherit FakeTimeProvider ()
+
+    let timers = ConcurrentDictionary<TimeSpan, int> ()
+
+    /// Called whenever a timestamp was taken, before its taker gets it
+    member val OnTimestamp : unit -> unit = ignore with get, set
+
+    /// How far the clock was set forward, which neither its timers nor its timestamps notice
+    member val SetForwardBy = TimeSpan.Zero with get, set
+
+    /// How many timers were set so far to end after the time
+    member _.TimersFor (dueTime : TimeSpan) =
+        match timers.TryGetValue dueTime with
+        | true, count -> count
+        | false, _ -> 0
+
+    override _.CreateTimer (callback, state, dueTime, period) =
+        let timer = base.CreateTimer (callback, state, dueTime, period)
+        timers.AddOrUpdate (dueTime, 1, (fun _ count -> count + 1)) |> ignore
+        timer
+
+    override this.GetUtcNow () = base.GetUtcNow () + this.SetForwardBy
+
+    override this.GetTimestamp () =
+        let timestamp = base.GetTimestamp ()
+        this.OnTimestamp ()
+        timestamp
+
+/// How long a source waits for its test to let it stop. A test that has failed never does, and the source must not hold its thread forever then
+let longestStop = TimeSpan.FromMinutes 1.0
+
+/// The source of subscriptions that have no events, and stop only once the gate is open
+type SlowlyStoppingSource (stopGate : ManualResetEventSlim) =
+
+    let counters = obj ()
+    let mutable started = 0
+    let mutable running = 0
+    let mutable mostAtOnce = 0
+
+    /// How many subscriptions have started so far
+    member _.Started = lock counters (fun () -> started)
+
+    /// How many subscriptions there were at once at most, with those that were stopping
+    member _.MostAtOnce = lock counters (fun () -> mostAtOnce)
+
+    interface IObservable<obj> with
+
+        member _.Subscribe _ =
+            lock counters (fun () ->
+                started <- started + 1
+                running <- running + 1
+                mostAtOnce <- max mostAtOnce running
+            )
+            Disposable.Create (fun () ->
+                stopGate.Wait longestStop |> ignore
+                lock counters (fun () -> running <- running - 1)
+            )
+
 /// The services of an application that executes requests with the given executor
 let buildServices (executor : Executor<Root>) =
     let services = ServiceCollection ()
     services.AddLogging () |> ignore
     services.AddGraphQL<Root> (executor, (fun _ -> { RequestId = "test" })) |> ignore
     services.BuildServiceProvider ()
+
+/// Creates the middleware as an application does when it starts
+let createMiddleware (configure : GraphQLTransportWSOptions -> GraphQLTransportWSOptions) : unit =
+    use provider = buildServices TestSchema.executor
+    let options = provider.GetRequiredService<IOptions<GraphQLOptions<Root>>>().Value
+    let lifetime =
+        { new IHostApplicationLifetime with
+            member _.ApplicationStarted = CancellationToken.None
+            member _.ApplicationStopping = CancellationToken.None
+            member _.ApplicationStopped = CancellationToken.None
+            member _.StopApplication () = () }
+    GraphQLWebSocketMiddleware<Root> (
+        RequestDelegate (fun _ -> Task.CompletedTask),
+        lifetime,
+        provider,
+        NullLogger<GraphQLWebSocketMiddleware<Root>>.Instance,
+        Options.Create { options with WebsocketOptions = configure options.WebsocketOptions }
+    )
+    |> ignore
 
 let private startConnectionWithTimeouts
     (logger : ILogger)
@@ -297,17 +385,29 @@ let startConnectionLoggingWithClock
         executor
         configure
 
-/// Starts a connection that tells the time by the clock, which the test sets, and executes operations with the executor
-let startConnectionWithClockAnd (clock : TimeProvider) (executor : Executor<Root>) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
-    startConnectionLoggingWithClock NullLogger.Instance clock executor configure
+/// Starts a connection that ends when the token is cancelled, and tells the time by the clock, which the test sets
+let startEndingConnectionWithClock
+    (connectionToken : CancellationToken)
+    (clock : TimeProvider)
+    (executor : Executor<Root>)
+    (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>)
+    =
+    startConnectionWithTimeouts
+        NullLogger.Instance
+        clock
+        connectionToken
+        WebSocketConnectionLimits.GracefulCloseTimeout
+        WebSocketConnectionLimits.StalledClientTimeout
+        executor
+        configure
+
+/// Starts a connection that tells the time by the clock, which the test sets
+let startConnectionWithClock (clock : TimeProvider) (executor : Executor<Root>) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
+    startEndingConnectionWithClock CancellationToken.None clock executor configure
 
 /// Starts a connection that writes its log to the logger
 let startConnectionLogging (logger : ILogger) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
     startConnectionLoggingWith logger TestSchema.executor configure
-
-/// Starts a connection that tells the time by the clock, which the test sets
-let startConnectionWithClock (clock : TimeProvider) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
-    startConnectionWithClockAnd clock TestSchema.executor configure
 
 let startConnectionWith (executor : Executor<Root>) (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) =
     startEndingConnectionWith CancellationToken.None WebSocketConnectionLimits.GracefulCloseTimeout executor configure
@@ -419,6 +519,25 @@ let advanceUntilEnd (clock : FakeTimeProvider) (message : string) (task : Task) 
 let withConnectionInitHandler (handler : ConnectionInitHandler) (options : GraphQLOptions<Root>) = {
     options with
         WebsocketOptions = { options.WebsocketOptions with ConnectionInitHandler = ValueSome handler }
+}
+
+/// Counts the operations that a connection executes
+let countingOperations () =
+    let operations = ref 0
+    let configure (options : GraphQLOptions<Root>) = {
+        options with
+            RootFactory =
+                fun context ->
+                    Interlocked.Increment operations |> ignore
+                    options.RootFactory context
+    }
+    struct (operations, configure)
+
+/// Sends a ping and waits for its pong, which shows that the server has handled every message before it
+let pingPong (session : Session) : Task = task {
+    session.Socket.EnqueueText """{"type":"ping"}"""
+    let! pong = receive session
+    pong.Type |> equals MessageTypes.Pong
 }
 
 /// A ping handler that answers no ping until the returned gate is opened, keeping the control loop busy

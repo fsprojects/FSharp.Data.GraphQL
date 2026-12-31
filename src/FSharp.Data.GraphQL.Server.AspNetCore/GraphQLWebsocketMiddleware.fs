@@ -31,17 +31,17 @@ type GraphQLWebSocketMiddleware<'Root>
         | null -> TimeProvider.System
         | timeProvider -> timeProvider
 
+    /// Fails for a value of the WebSocket options that is not greater than zero
+    static let requirePositive (name : string) (zero : 'Value) (value : 'Value) =
+        if value <= zero then
+            raise (ArgumentOutOfRangeException (name, value, $"{nameof GraphQLTransportWSOptions}.{name} must be positive."))
+
     // Checked when the pipeline is built: checked once a socket is accepted, it would abort every connection without a close code
     do
-        let maxReceiveMessageSize = options.WebsocketOptions.MaxReceiveMessageSize
-        if maxReceiveMessageSize <= 0 then
-            raise (
-                ArgumentOutOfRangeException (
-                    nameof options.WebsocketOptions.MaxReceiveMessageSize,
-                    maxReceiveMessageSize,
-                    "GraphQLTransportWSOptions.MaxReceiveMessageSize must be positive."
-                )
-            )
+        let options = options.WebsocketOptions
+        options.MaxReceiveMessageSize |> requirePositive (nameof options.MaxReceiveMessageSize) 0
+        options.MaxActiveOperations |> requirePositive (nameof options.MaxActiveOperations) 0
+        options.IdleTimeout |> ValueOption.iter (requirePositive (nameof options.IdleTimeout) TimeSpan.Zero)
 
     /// Runs the WebSocket connection of the request, or rejects a request that is not a WebSocket one.
     member _.InvokeAsync (ctx : HttpContext) : Task =

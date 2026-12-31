@@ -54,6 +54,8 @@ module ServiceCollectionExtensions =
             CloseOnAuthenticationExpiration = false
             CustomPingHandler = ValueNone
             MaxReceiveMessageSize = GraphQLOptionsDefaults.WebSocketMaxReceiveMessageSize
+            MaxActiveOperations = GraphQLOptionsDefaults.WebSocketMaxActiveOperations
+            IdleTimeout = ValueNone
         }
         MaxVariablesSize = GraphQLOptionsDefaults.MaxVariablesSize
         MaxExtensionsSize = GraphQLOptionsDefaults.MaxExtensionsSize

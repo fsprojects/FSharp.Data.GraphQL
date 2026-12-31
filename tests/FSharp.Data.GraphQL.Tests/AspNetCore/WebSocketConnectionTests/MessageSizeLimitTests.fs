@@ -143,28 +143,11 @@ let ``A maximum message size that is not positive is rejected`` (maxMessageSize 
 
 [<Fact>]
 let ``A maximum message size that is not positive fails when the middleware is created`` () =
-    // Prepare what the middleware needs, with an invalid limit in its options
-    use provider = buildServices TestSchema.executor
-    let options = provider.GetRequiredService<IOptions<GraphQLOptions<Root>>>().Value
-    let invalid = Options.Create { options with WebsocketOptions = { options.WebsocketOptions with MaxReceiveMessageSize = 0 } }
-    let lifetime =
-        { new IHostApplicationLifetime with
-            member _.ApplicationStarted = CancellationToken.None
-            member _.ApplicationStopping = CancellationToken.None
-            member _.ApplicationStopped = CancellationToken.None
-            member _.StopApplication () = () }
-
-    // Create the middleware as the application does when it starts
-    let create () =
-        GraphQLWebSocketMiddleware<Root> (
-            RequestDelegate (fun _ -> Task.CompletedTask),
-            lifetime,
-            provider,
-            NullLogger<GraphQLWebSocketMiddleware<Root>>.Instance,
-            invalid
+    // Create the middleware with an invalid limit
+    let error =
+        Assert.Throws<ArgumentOutOfRangeException> (fun () ->
+            createMiddleware (fun options -> { options with MaxReceiveMessageSize = 0 })
         )
-        |> ignore
 
     // The error names the option
-    let error = Assert.Throws<ArgumentOutOfRangeException> (fun () -> create ())
-    Assert.Contains ("MaxReceiveMessageSize", error.Message, StringComparison.Ordinal)
+    Assert.Contains (nameof Unchecked.defaultof<GraphQLTransportWSOptions>.MaxReceiveMessageSize, error.Message, StringComparison.Ordinal)
