@@ -12,6 +12,9 @@
 
   <PropertyGroup Label="NuGet">
     <Version>4.0.0</Version>
+    <!-- The assembly version has no prerelease suffix, so the number of the CI run tells the files of two prereleases apart.
+         GITHUB_RUN_ID does not fit: each part of a file version is at most 65535 -->
+    <FileVersion Condition="'$(GITHUB_RUN_NUMBER)' != ''">$(Version.Split('-')[0]).$(GITHUB_RUN_NUMBER)</FileVersion>
   </PropertyGroup>
 
 </Project>
