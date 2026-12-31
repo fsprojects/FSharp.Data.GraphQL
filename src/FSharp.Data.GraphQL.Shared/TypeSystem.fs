@@ -470,10 +470,13 @@ and ILiveFieldSubscriptionProvider =
 
 /// Interface used for receiving information about a whole
 /// schema and type system defined within it.
-/// An executor compiles a schema once, when it is created, and validates documents against what the schema was at its first
-/// request, so a schema that has changed needs a new executor. It must also return new instances of its introspection and of its
-/// type map instead of changing the ones that it has returned: validation results are cached for these instances, and
-/// executors can share a cache.
+/// An executor takes everything that it needs from a schema once, when it is created, so a schema that has changed needs a new
+/// executor. It finds the types by their names, and those that an abstract type can be of, in the type map. The middlewares of
+/// an executor get a copy of the type map: what they change in it is not seen by the schema and its other executors. The executor
+/// carries their changes over to the introspection that the schema returns, and keeps the rest of it: what the schema hides stays
+/// hidden, and what it describes in its own way stays so.
+/// A schema that has changed must also return new instances of its introspection and of its type map instead of changing the
+/// ones that it has returned: validation results are cached for these instances, and executors can share a cache.
 and ISchema =
     interface
         inherit seq<NamedDef>
@@ -1003,7 +1006,10 @@ and VarDef = {
 
 /// The context used to hold all the information for a schema compiling proccess.
 and SchemaCompileContext = {
+    /// The schema that the executor compiles. Its type map is the one of this context.
     Schema : ISchema
+    /// The types of the schema. They belong to the executor that is created: a type that a middleware adds or overwrites is not
+    /// seen by the other executors of the schema.
     TypeMap : TypeMap
     FieldExecuteMap : FieldExecuteMap
     GetInputContext : InputExecutionContextProvider
@@ -1485,7 +1491,8 @@ and [<CustomEquality; NoComparison>] internal ObjectDefinition<'Val> = {
 
     override x.Equals y =
         match y with
-        | :? ObjectDefinition<'Val> as f -> f.Name = x.Name
+        // Any other implementation as well, such as a type whose fields a middleware has changed
+        | :? ObjectDef<'Val> as f -> f.Name = x.Name
         | _ -> false
 
     override x.GetHashCode () =
@@ -2125,7 +2132,8 @@ and [<CustomEquality; NoComparison>] SubscriptionObjectDefinition<'Val> = {
         member x.Fields = x.Fields
     override x.Equals y =
         match y with
-        | :? SubscriptionObjectDefinition<'Val> as f -> f.Name = x.Name
+        // The same rule as that of the other object types, for the equality to hold in both directions
+        | :? ObjectDef<'Val> as f -> f.Name = x.Name
         | _ -> false
 
     override x.GetHashCode () =
@@ -2300,6 +2308,23 @@ and TypeMap () =
     /// The entries of the map itself, which are enumerated without allocating a tuple for each of them, unlike those of ToSeq
     member internal _.Entries = map
 
+    /// A type map with the same definitions, which can get other ones without changing this map
+    member internal _.Copy () =
+        let copy = TypeMap ()
+        for KeyValue (name, def) in map do
+            copy.Entries.Add (name, def)
+        copy
+
+    /// Whether both maps have the very same definitions, the same instances under the same names
+    member internal _.HasSameTypes (other : TypeMap) =
+        map.Count = other.Entries.Count
+        && map
+           |> Seq.forall (fun (KeyValue (name, def)) ->
+               match other.Entries.TryGetValue name with
+               | true, otherDef -> obj.ReferenceEquals (def, otherDef)
+               | false, _ -> false
+           )
+
     /// Converts this type map to a sequence of string * NamedDef values, with the first item being the key.
     member _.ToSeq ([<Struct>] ?includeDefaultTypes : bool) =
         let includeDefaultTypes = defaultValueArg includeDefaultTypes true
@@ -2342,6 +2367,12 @@ and TypeMap () =
             | :? 'Type as item -> ValueSome item
             | _ -> ValueNone
         | _ -> ValueNone
+
+    /// The definition that the map has under the name of the given one, as other types can still refer to a definition that a
+    /// middleware has overwritten. It is the given one if the map has no such type
+    member internal this.CurrentOf<'Type when 'Type :> NamedDef> (def : 'Type) =
+        this.TryFind<'Type> (def.Name, includeDefaultTypes = true)
+        |> ValueOption.defaultValue def
 
     /// <summary>
     /// Gets all NamedDef's inside the map that are, or implements the specified type.

@@ -29,7 +29,7 @@ module TypeSystemExtensions =
             | ResolveAbstraction typeFields ->
                 match this.ReturnDef with
                 | :? UnionDef as union when
-                    union.Options
+                    (typeMap.CurrentOf union).Options
                     |> Seq.map _.Name
                     |> Seq.sort
                     |> _.SequenceEqual(typeFields.Keys |> Seq.sort)

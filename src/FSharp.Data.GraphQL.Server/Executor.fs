@@ -6,7 +6,6 @@ open System.Collections.Immutable
 open System.Runtime.InteropServices
 open System.Text.Json
 open System.Text.Json.Serialization
-open System.Threading
 open FsToolkit.ErrorHandling
 
 open FSharp.Data.GraphQL.Types
@@ -25,6 +24,8 @@ type SchemaCompileMiddleware =
     SchemaCompileContext -> (SchemaCompileContext -> unit) -> unit
 
 /// A function signature that represents a middleware for the post-schema compilation phase.
+/// It gets the schema as the executor uses it from then on. Its types are compiled and introspected already, so only a middleware
+/// for the schema compile phase can change them.
 type SchemaPostCompileMiddleware =
     ISchema -> (ISchema -> unit) -> unit
 
@@ -129,23 +130,19 @@ type Executor<'Root>
                 | ValueNone -> go ctx ms
         go initialCtx middlewaresList
 
-    do
+    let compile (schema : ISchema<'Root>) =
         let getInputContext = Unchecked.defaultof<InputExecutionContextProvider>
         let compileCtx = { Schema = schema; TypeMap = schema.TypeMap; FieldExecuteMap = fieldExecuteMap; GetInputContext = getInputContext }
         runMiddlewares _.CompileSchema compileCtx compileSchema
-        runMiddlewares _.PostCompileSchema (upcast schema) ignore
         match Validation.Types.validateTypeMap schema.TypeMap with
         | Success -> ()
         | ValidationError errors -> raise (GQLMessageException (String.Join("\n", errors)))
 
-    // What documents are validated against. It is read once, like the schema is compiled once: fields and arguments that the
-    // schema got later could pass validation, but would have nothing to execute them. It is not read before the first request,
-    // because the middlewares of an executor that is created later for the same schema can still add arguments to its fields, and
-    // the introspection of a schema is made once. Only a pair that was read is kept: if a custom schema throws, the next request
-    // reads it again, while `lazy` would keep the exception for all of them. Concurrent first requests can read it more than
-    // once, but all of them get the pair of the first one that succeeds
-    let validatedSchema =
-        Lazy<_> ((fun () -> struct (schema.Introspected, schema.TypeMap)), LazyThreadSafetyMode.PublicationOnly)
+    // From here on, the schema is the one that this executor has compiled: a document is validated, planned and executed with the
+    // same types, and the middlewares of other executors do not change them
+    let schema = ExecutorSchema.compile compile schema
+
+    do runMiddlewares _.PostCompileSchema (upcast schema) ignore
 
     let eval (executionPlan: ExecutionPlan, data: 'Root voption, variables: ImmutableDictionary<string, JsonElement>, getInputContext : InputExecutionContextProvider): Async<GQLExecutionResult> =
         let documentId = Include executionPlan.DocumentId
@@ -224,7 +221,8 @@ type Executor<'Root>
                     // the validation gets of it, instead of hashing the whole of it, so executors that share a cache never take the
                     // results of each other's schemas. The result depends on the number of errors that it reports as well, so
                     // executors with different limits do not get the results of each other either
-                    let struct (introspection, typeMap) = validatedSchema.Value
+                    let introspection = schema.Introspected
+                    let typeMap = schema.TypeMap
                     let key = ValidationResultKey (introspection, typeMap, ast, maxValidationErrors)
                     let producer =
                         fun () -> Validation.Ast.validateDocumentAgainstSchemaWithMaxErrors maxValidationErrors introspection typeMap ast
