@@ -80,3 +80,29 @@ let ``Schema config must be able to override default error handling`` () =
     <| fun data errors ->
         data |> equals (upcast expected)
         errors |> equals expectedErrors
+
+[<Fact>]
+let ``Definitions of one object type are equal in both directions`` () =
+    let field = Define.Field ("changed", StringType, fun _ () -> "changed")
+    let subscriptionField =
+        Define.SubscriptionField ("changed", Define.Object<unit> ("Root", [ field ]), StringType, fun _ () (value : string) -> Some value)
+    let object = Define.Object<unit> ("Subscription", [ field ])
+    let subscription = Define.SubscriptionObject<unit> ("Subscription", [ subscriptionField ]) :> ObjectDef<unit>
+    let definitions : obj[] = [|
+        object
+        object.WithFields [ field ]
+        subscription
+        subscription.WithFields [ field ]
+    |]
+    let others : obj[] = [|
+        Define.Object<unit> ("Other", [ field ])
+        Define.Object<string> ("Subscription", [ Define.Field ("name", StringType, fun _ (name : string) -> name) ])
+    |]
+
+    for definition in definitions do
+        for same in definitions do
+            Assert.Equal<obj> (definition, same)
+            Assert.Equal (definition.GetHashCode (), same.GetHashCode ())
+        for other in others do
+            Assert.NotEqual<obj> (definition, other)
+            Assert.NotEqual<obj> (other, definition)
