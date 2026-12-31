@@ -160,6 +160,7 @@
     <Compile Include="AspNetCore/WebSocketConnectionTests/ConnectionInitTests.fs" />
     <Compile Include="AspNetCore/WebSocketConnectionTests/AuthenticationExpirationTests.fs" />
     <Compile Include="AspNetCore/WebSocketConnectionTests/ActiveOperationLimitTests.fs" />
+    <Compile Include="AspNetCore/WebSocketConnectionTests/OperationRateLimiterTests.fs" />
     <Compile Include="AspNetCore/WebSocketConnectionTests/IdleTimeoutTests.fs" />
     <Compile Include="AspNetCore/WebSocketConnectionTests/MessageSizeLimitTests.fs" />
     <Compile Include="AspNetCore/WebSocketConnectionTests/RequestLimitTests.fs" />

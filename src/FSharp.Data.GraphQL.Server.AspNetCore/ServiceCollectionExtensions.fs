@@ -56,6 +56,7 @@ module ServiceCollectionExtensions =
             MaxReceiveMessageSize = GraphQLOptionsDefaults.WebSocketMaxReceiveMessageSize
             MaxActiveOperations = GraphQLOptionsDefaults.WebSocketMaxActiveOperations
             IdleTimeout = ValueNone
+            OperationRateLimiter = ValueNone
         }
         MaxVariablesSize = GraphQLOptionsDefaults.MaxVariablesSize
         MaxExtensionsSize = GraphQLOptionsDefaults.MaxExtensionsSize

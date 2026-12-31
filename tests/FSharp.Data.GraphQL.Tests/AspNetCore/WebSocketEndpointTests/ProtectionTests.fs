@@ -18,6 +18,7 @@ open Xunit
 open FSharp.Data.GraphQL.Server.AspNetCore
 open FSharp.Data.GraphQL.Shared.WebSockets
 open FSharp.Data.GraphQL.Tests.AspNetCore
+open FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketConnectionTests.Common
 open FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketEndpointTests.Common
 
 [<Fact>]

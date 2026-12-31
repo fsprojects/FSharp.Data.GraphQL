@@ -4,7 +4,6 @@ open System
 open System.Collections.Concurrent
 open System.Net
 open System.Net.WebSockets
-open System.Security.Claims
 open System.Text
 open System.Text.Encodings.Web
 open System.Text.Json
@@ -32,13 +31,6 @@ open FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketConnectionTests.Common
 [<Literal>]
 let SchemeName = "Header"
 
-/// What the applications call a user that has not signed in
-[<Literal>]
-let Anonymous = "anonymous"
-
-/// The user with the name
-let userOf (name : string) = ClaimsPrincipal (ClaimsIdentity ([| Claim (ClaimTypes.Name, name) |], SchemeName))
-
 /// How long the authentication of a user is valid
 let AuthenticationLifetime = TimeSpan.FromHours 1.0
 
@@ -53,12 +45,6 @@ type HeaderAuthenticationHandler (options : IOptionsMonitor<AuthenticationScheme
             let properties = AuthenticationProperties (ExpiresUtc = this.TimeProvider.GetUtcNow () + AuthenticationLifetime)
             AuthenticateResult.Success (AuthenticationTicket (userOf user, properties, SchemeName))
         |> Task.FromResult
-
-/// The name of the user of the request
-let nameOfUser (context : HttpContext) =
-    match context.User.Identity with
-    | null -> Anonymous
-    | identity -> identity.Name |> ValueOption.ofObj |> ValueOption.defaultValue Anonymous
 
 /// The root of an operation, which carries the name of the user of the request
 let rootOfUser (context : HttpContext) = { RequestId = nameOfUser context }

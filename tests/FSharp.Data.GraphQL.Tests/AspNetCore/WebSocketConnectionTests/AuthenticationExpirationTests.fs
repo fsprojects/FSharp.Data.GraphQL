@@ -22,7 +22,7 @@ let acceptUntil (expires : DateTimeOffset) =
     withConnectionInitHandler (fun _ _ _ -> Task.FromResult (ConnectionInitResult.AcceptedUntil (expires, ValueNone)))
 
 /// Calls the function for every operation that runs, before it does
-let private onOperation (action : unit -> unit) (options : GraphQLOptions<Root>) = {
+let onOperation (action : unit -> unit) (options : GraphQLOptions<Root>) = {
     options with
         RootFactory =
             fun context ->
@@ -31,7 +31,7 @@ let private onOperation (action : unit -> unit) (options : GraphQLOptions<Root>)
 }
 
 /// A clock that the test sets, and whose timers never fire, as those of a computer that has just woken up have not yet
-type private LateClock () =
+type LateClock () =
     inherit TimeProvider ()
 
     member val Now = DateTimeOffset.UnixEpoch with get, set

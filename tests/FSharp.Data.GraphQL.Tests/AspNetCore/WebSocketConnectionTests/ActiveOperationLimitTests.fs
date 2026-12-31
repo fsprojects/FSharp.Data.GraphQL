@@ -21,9 +21,9 @@ let private withMaxActiveOperations (limit : int) (options : GraphQLOptions<Root
 }
 
 /// A subscription that does not end by itself
-let private endlessSubscription = """subscription { watchMoon(id: "1") { id isMoon } }"""
+let internal endlessSubscription = """subscription { watchMoon(id: "1") { id isMoon } }"""
 
-let private completeFromClient (session : Session) (id : string) =
+let internal completeFromClient (session : Session) (id : string) =
     session.Socket.EnqueueText (JsonSerializer.Serialize {| id = id; ``type`` = MessageTypes.Complete |})
 
 /// Checks that the next message rejects the operation with the id because of the limit
@@ -136,7 +136,7 @@ let ``An operation over the limit ends the connection of a client whose authenti
 // Subscriptions that the client has completed, but whose source has not stopped yet
 
 /// Starts the only subscription that the connection may run, completes it, and starts another one, which waits for the first one to stop
-let private replaceSubscription (clock : ObservedClock) (source : SlowlyStoppingSource) (session : Session) : Task = task {
+let internal replaceSubscription (clock : ObservedClock) (source : SlowlyStoppingSource) (session : Session) : Task = task {
     subscribe session "1" "subscription { events }"
     do! (fun () -> source.Started = 1) |> waitUntil (fun () -> "The first subscription did not start")
     completeFromClient session "1"
@@ -233,8 +233,9 @@ let ``An operation that waits for a completed subscription to stop does not star
     Assert.Equal (1, source.Started)
 }
 
-[<Fact>]
-let ``An operation that has waited for a completed subscription to stop does not start before the client reads what waits for it`` () : Task = task {
+/// Replaces one of two subscriptions with another one while an event fills the queue of a client that has stopped reading, and checks that the new one
+/// starts only once the client reads. The options have to let the connection run two operations at once
+let assertWaitsForReadingClient (allowTwoOperations : GraphQLOptions<Root> -> GraphQLOptions<Root>) : Task = task {
     // Open a connection that may run two operations at once, and whose subscriptions do not stop until the test lets them
     use stopGate = new ManualResetEventSlim ()
     let clock = ObservedClock ()
@@ -246,7 +247,7 @@ let ``An operation that has waited for a completed subscription to stop does not
                 Disposable.Create (fun () -> stopGate.Wait longestStop |> ignore) }
     let struct (operations, countOperations) = countingOperations ()
     let session =
-        startConnectionWithClock clock (TestSchema.createExecutorWithSource source) (withMaxActiveOperations 2 >> countOperations)
+        startConnectionWithClock clock (TestSchema.createExecutorWithSource source) (allowTwoOperations >> countOperations)
     use _ = session.Scope
     do! initialize session
     subscribe session "1" "subscription { events }"
@@ -277,6 +278,10 @@ let ``An operation that has waited for a completed subscription to stop does not
     // Close the connection
     do! closeFromClient session
 }
+
+[<Fact>]
+let ``An operation that has waited for a completed subscription to stop does not start before the client reads what waits for it`` () : Task =
+    assertWaitsForReadingClient (withMaxActiveOperations 2)
 
 [<Theory>]
 [<InlineData 0>]
