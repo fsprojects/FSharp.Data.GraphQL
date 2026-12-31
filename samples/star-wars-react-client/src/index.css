@@ -1,0 +1,51 @@
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, sans-serif;
+  line-height: 1.5;
+}
+
+body {
+  margin: 0;
+}
+
+#root {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+}
+
+#root > nav {
+  display: flex;
+  gap: 1rem;
+  padding: 0.5rem 1rem;
+  border-bottom: 1px solid light-dark(#ddd, #444);
+}
+
+#root > nav a[aria-current='page'] {
+  color: inherit;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+/* GraphiQL takes the whole height that is left below the navigation */
+#root > main {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+/* GraphiQL has its own styles and uses the same elements, so the rules below must not reach it */
+.page {
+  max-width: 50rem;
+  margin: 1.5rem auto;
+  padding: 0 1rem;
+}
+
+.page label,
+.page select {
+  margin-inline-end: 1rem;
+}
+
+.page [role='alert'] {
+  color: light-dark(#b00020, #ff8a80);
+}

@@ -56,28 +56,34 @@ See the [AspNetCore/README.md](src/FSharp.Data.GraphQL.Server.AspNetCore/README.
 
 ## Demos
 
-### GraphiQL client
+### Star Wars
 
-Go to the [GraphiQL sample directory](https://github.com/bazingatechnologies/FSharp.Data.GraphQL/tree/dev/samples/graphiql-client). In order to run it, build and run the [Star Wars API sample project](https://github.com/bazingatechnologies/FSharp.Data.GraphQL/tree/dev/samples/star-wars-api) with Debug settings - this will create a Giraffe server compatible with the GraphQL spec, running on port 8086. Then what you need is to run node.js graphiql frontend. To do so, run `npm i` to get all dependencies, and then run `npm run serve | npm run dev` - this will start a webpack server running on [http://localhost:8090/](http://localhost:8090/) . Visit this link, and GraphiQL editor should appear. You may try it by applying following query:
+[`samples/star-wars-api`](samples/star-wars-api) is a GraphQL API over HTTP and WebSocket. [`samples/star-wars-react-client`](samples/star-wars-react-client) is its web client, made with React and Vite. It shows `@defer`, `@stream`, a mutation and a subscription, and has a GraphiQL page with ready-made operations.
 
-```graphql
-{
-  hero(id:"1000") {
-    id,
-    name,
-    appearsIn,
-    homePlanet,
-    friends {
-      ... on Human {
-        name
-      }
-      ... on Droid {
-        name
-      }
-    }
-  }
-}
+Open `FSharp.Data.GraphQL.slnx`, make `star-wars-api` the startup project and press F5. Or run the following command and open <http://localhost:8086/index.html>:
+
+```powershell
+dotnet run --project samples/star-wars-api
 ```
+
+The API starts the client and redirects the browser to it. The client needs [Node.js](https://nodejs.org) 22.13 or a later release of 22, 24, or 26 or later, and its first start takes longer, because it installs the npm packages.
+
+| Launch profile | What it starts |
+| --- | --- |
+| `http` | The API at <http://localhost:8086> and the web client at <http://localhost:8090/index.html> |
+| `https` | The same, and the API is at <https://localhost:8087> too |
+| `API only` | Only the API at <http://localhost:8086>, without Node.js. The browser opens the Nitro IDE |
+| `IIS Express` | Only the API, in IIS Express |
+
+To start only the API from the command line, name the profile:
+
+```powershell
+dotnet run --project samples/star-wars-api --launch-profile "API only"
+```
+
+Of the scripts in [`samples/client-provider`](samples/client-provider), `field_aliases.fsx`, `http_headers_introspection.fsx`, `mutations.fsx`, `parameters.fsx`, `short_hand_query.fsx`, `standard_features.fsx` and `using_query_file.fsx` need only the API. `github_access.fsx` and `graphql_client.fsx` call the API of GitHub and need a token, and the ones in [`file-upload`](samples/client-provider/file-upload/README.md) need their own server.
+
+In development the API also has the IDEs `/nitro`, `/graphiql` and `/altair` and the schema viewer `/voyager`.
 
 ## Stream features
 

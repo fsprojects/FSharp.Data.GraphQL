@@ -10,6 +10,9 @@ open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Logging
 open Microsoft.Extensions.Hosting
 open Microsoft.Net.Http.Headers
+open GraphQL.Server.Ui.Altair
+open GraphQL.Server.Ui.GraphiQL
+open GraphQL.Server.Ui.Voyager
 open Oxpecker
 open FSharp.Data.GraphQL
 open FSharp.Data.GraphQL.Server.AspNetCore
@@ -25,6 +28,14 @@ type Startup private () =
     let configure (options : GraphQLOptions<_>) =
         options.SerializerOptions.Converters.Add (new System.Text.Json.Serialization.JsonStringEnumConverter ())
         options
+
+    /// Adjusts the page of the Altair package, which does not work with this API as it is.
+    let configureAltairPage (_ : AltairOptions) (page : string) =
+        page
+            // Over HTTP the CDN redirects the scripts of Altair to HTTPS, and browsers block scripts that are redirected this way
+            .Replace("\"//cdn.", "\"https://cdn.", StringComparison.Ordinal)
+            // The API speaks the protocol of the graphql-ws package, which is not the default of Altair
+            .Replace ("altairOptions = {", "altairOptions = { initialSubscriptionRequestHandlerId: \"graphql-ws\",", StringComparison.Ordinal)
 
     new (configuration : IConfiguration) as this =
         Startup ()
@@ -49,12 +60,30 @@ type Startup private () =
     member _.Configure (app : IApplicationBuilder, env : IHostEnvironment) : unit =
 
         if env.IsDevelopment () then
-            app.UseGraphQLAltair "/altair" |> ignore
-            app.UseGraphQLGraphiQL "/graphiql" |> ignore
-            app.UseGraphQLVoyager "/voyager" |> ignore
+            // These pages look for the API at "/graphql" unless they are told where it is
+            let http = "/"
+            let webSocket = GraphQLOptionsDefaults.WebSocketEndpoint
+            app.UseGraphQLAltair (
+                "/altair",
+                AltairOptions (
+                    GraphQLEndPoint = http,
+                    SubscriptionsEndPoint = webSocket,
+                    PostConfigure = Func<_, _, _> configureAltairPage
+                )
+            )
+            |> ignore
+            app.UseGraphQLGraphiQL (
+                "/graphiql",
+                GraphiQLOptions (GraphQLEndPoint = http, SubscriptionsEndPoint = webSocket, GraphQLWsSubscriptions = true)
+            )
+            |> ignore
+            app.UseGraphQLVoyager ("/voyager", VoyagerOptions (GraphQLEndPoint = http)) |> ignore
             app.UseRouting () |> ignore
             app.UseEndpoints (fun endpoints -> endpoints.MapNitroApp (PathString "/nitro") |> ignore)
             |> ignore
+        else
+            // The published API contains the built web client and serves it at "/index.html"
+            app.UseStaticFiles () |> ignore
 
         app
             //.UseGiraffeErrorHandler(errorHandler)

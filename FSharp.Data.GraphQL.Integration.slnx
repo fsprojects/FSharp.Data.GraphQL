@@ -6,6 +6,10 @@
   </Configurations>
   <Folder Name="/samples/">
     <Project Path="samples/star-wars-api/star-wars-api.fsproj" />
+    <Project Path="samples/star-wars-react-client/star-wars-react-client.esproj">
+      <Build />
+      <Deploy />
+    </Project>
   </Folder>
   <Folder Name="/Solution Items/">
     <File Path="Directory.Build.props" />

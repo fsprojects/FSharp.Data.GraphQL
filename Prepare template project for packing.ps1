@@ -3,6 +3,11 @@ $starWarsApiProjPath = "samples/star-wars-api/star-wars-api.fsproj"
 $starWarsApiProjRefNode = $starWarsApiProj.SelectSingleNode("//ItemGroup[@Label='ProjectReferences']")
 $starWarsApiProjRefNode.ParentNode.RemoveChild($starWarsApiProjRefNode) | Out-Null
 
+# The web client is a project of its own next to the API, so the template cannot refer to it
+foreach($webClientNode in @($starWarsApiProj.SelectNodes("//*[@Label='WebClient']"))){
+    $webClientNode.ParentNode.RemoveChild($webClientNode) | Out-Null
+}
+
 $dirBuildTargetsPath = "Directory.Build.targets"
 [xml]$dirBuildTargets = Get-Content -Path $dirBuildTargetsPath
 $version = $dirBuildTargets.SelectSingleNode("//PropertyGroup[@Label='NuGet']/Version").InnerText

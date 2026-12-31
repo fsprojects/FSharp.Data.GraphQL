@@ -1,0 +1,41 @@
+{
+  "name": "star-wars-react-client",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "engines": {
+    "node": "^22.13.0 || ^24.0.0 || >=26.0.0"
+  },
+  "scripts": {
+    "predev": "node install.js",
+    "dev": "vite",
+    "prebuild": "node install.js",
+    "build": "vite build",
+    "lint": "eslint .",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@apollo/client": "^4.3.12",
+    "@graphiql/toolkit": "^1.2.0",
+    "graphiql": "^6.1.2",
+    "graphql": "^17.1.0",
+    "graphql-ws": "^6.5.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "rxjs": "^7.8.2"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "eslint": "^10.17.0",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "eslint-plugin-react-refresh": "^0.5.8",
+    "globals": "^17.15.1",
+    "vite": "^8.4.6"
+  },
+  "overrides": {
+    "dompurify": "^3.5.2"
+  }
+}
