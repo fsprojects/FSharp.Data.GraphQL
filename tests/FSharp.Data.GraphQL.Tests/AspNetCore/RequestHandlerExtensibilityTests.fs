@@ -8,7 +8,9 @@ open System.Text.Json
 open System.Text.Json.Serialization
 open System.Threading.Tasks
 open Microsoft.AspNetCore.Http
+open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Logging
+open Microsoft.Extensions.Logging.Abstractions
 open Microsoft.Extensions.Options
 open Xunit
 
@@ -520,11 +522,20 @@ let ``POST with a persisted query hash whose body fills the buffer of the deseri
         do! assertPersistedQueryNotSupported recorder ctx outcome
     }
 
-/// Executes the request body through the default handler with the options adjusted by configure, and returns the JSON that
-/// an HTTP client receives
-let private executeBodyOverHttp (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>) (body : string) : Task<string> = task {
+/// Executes the request body through the default handler with the options adjusted by configure, writes what the server logs to
+/// the logger, and returns the JSON that an HTTP client receives
+let private executeBodyLogging
+    (logger : ILogger)
+    (configure : GraphQLOptions<Root> -> GraphQLOptions<Root>)
+    (body : string)
+    : Task<string> = task {
     let struct (handler, _, ctx, scope) =
         createConfiguredHandlerFor<DefaultGraphQLRequestHandler<Root>> configure (fun ctx ->
+            ctx.RequestServices.GetRequiredService<ILoggerFactory>().AddProvider
+                { new ILoggerProvider with
+                    member _.CreateLogger _ = logger
+                    member _.Dispose () = ()
+                }
             ctx.Request.Method <- HttpMethods.Post
             setJsonBody body ctx.Request
         )
@@ -536,10 +547,123 @@ let private executeBodyOverHttp (configure : GraphQLOptions<Root> -> GraphQLOpti
     return response.Body
 }
 
+/// As executeBodyLogging, for a test that does not look at the log
+let private executeBodyOverHttp configure (body : string) = executeBodyLogging NullLogger.Instance configure body
+
+/// As executeBodyOverHttp, with the body of an operation without variables
+let private executeOverHttp configure (query : string) = executeBodyOverHttp configure (requestBody query)
+
 /// The only error of the GraphQL response
 let private wantSingleError (json : string) : JsonElement =
     use response = JsonDocument.Parse json
     (errorsOf response.RootElement |> single).Clone ()
+
+[<Fact>]
+let ``An unexpected exception of a resolver reaches an HTTP client as a generic error at its path`` () : Task = task {
+    let! json = executeOverHttp id """{ hero(id: "1000") { name unexpectedFailure } }"""
+
+    Assert.DoesNotContain (TestSchema.SecretDetail, json)
+    let error = wantSingleError json
+    Assert.Equal (ErrorMasking.UnexpectedErrorMessage, messageOf error)
+    pathOf error |> equals [ "hero"; "unexpectedFailure" ]
+}
+
+[<Fact>]
+let ``An unexpected exception of a resolver keeps its message over HTTP when masking is disabled`` () : Task = task {
+    let! json =
+        executeOverHttp (fun options -> { options with MaskUnexpectedErrors = false }) """{ hero(id: "1000") { name unexpectedFailure } }"""
+
+    let error = wantSingleError json
+    Assert.Equal (TestSchema.SecretDetail, messageOf error)
+    pathOf error |> equals [ "hero"; "unexpectedFailure" ]
+}
+
+[<Fact>]
+let ``A GraphQL error of an exception declaring another message for clients reaches an HTTP client with that message when masking is disabled`` () : Task = task {
+    let! json =
+        executeOverHttp (fun options -> { options with MaskUnexpectedErrors = false }) """{ hero(id: "1000") { name divergentFailure } }"""
+
+    Assert.DoesNotContain (TestSchema.SecretDetail, json)
+    Assert.Equal (TestSchema.DivergentClientMessage, messageOf (wantSingleError json))
+}
+
+[<Fact>]
+let ``A GraphQL error a resolver raises on purpose keeps its message over HTTP`` () : Task = task {
+    let! json = executeOverHttp id """{ hero(id: "1000") { name deliberateFailure } }"""
+
+    let error = wantSingleError json
+    Assert.Equal (TestSchema.DeliberateFailureMessage, messageOf error)
+    pathOf error |> equals [ "hero"; "deliberateFailure" ]
+}
+
+[<Fact>]
+let ``A request error caused by an unexpected exception reaches an HTTP client as a generic error, as over WebSocket`` () : Task = task {
+    let! json =
+        executeOverHttp (fun options -> { options with SchemaExecutor = TestSchema.requestFailureExecutor }) """{ hero(id: "1000") { name } }"""
+
+    Assert.DoesNotContain (TestSchema.SecretDetail, json)
+    // A response to a request error carries no data
+    Assert.DoesNotContain ("\"data\"", json, StringComparison.Ordinal)
+    Assert.Equal (ErrorMasking.UnexpectedErrorMessage, messageOf (wantSingleError json))
+}
+
+[<Fact>]
+let ``An unexpected exception of a scalar that reads a variable reaches an HTTP client as a generic error`` () : Task = task {
+    let body = """{ "query": "query q($value: Failing!) { echo(value: $value) }", "variables": { "value": "x" } }"""
+    let! json = executeBodyOverHttp (fun options -> { options with SchemaExecutor = TestSchema.scalarFailureExecutor }) body
+
+    Assert.DoesNotContain (TestSchema.SecretDetail, json)
+    Assert.Equal (ErrorMasking.UnexpectedErrorMessage, messageOf (wantSingleError json))
+}
+
+[<Theory>]
+[<InlineData("""{ "query": "{ count(values: [\"x\"]) }" }""")>]
+[<InlineData("""{ "query": "query q($values: [String!]!) { count(values: $values) }", "variables": { "values": ["x"] } }""")>]
+let ``An unexpected exception of a collection that takes the items of a list reaches an HTTP client as a generic error and is logged``
+    (body : string)
+    : Task =
+    task {
+        // Send a list whose collection fails
+        let logger = RecordingLogger ()
+        let! json = executeBodyLogging logger (fun options -> { options with SchemaExecutor = TestSchema.collectionFailureExecutor }) body
+
+        // The client does not learn why
+        Assert.DoesNotContain (TestSchema.SecretDetail, json)
+        Assert.Equal (ErrorMasking.UnexpectedErrorMessage, messageOf (wantSingleError json))
+
+        // The server does
+        let struct (_, errorEntry) =
+            logger.Entries
+            |> Seq.filter (fun struct (level, _) -> level = LogLevel.Error)
+            |> Assert.Single
+        Assert.Contains ("Masked 1 unexpected error(s)", errorEntry, StringComparison.Ordinal)
+        let struct (_, loggedException) =
+            logger.Exceptions
+            |> Seq.filter (fun struct (level, _) -> level = LogLevel.Error)
+            |> Assert.Single
+        let collectionFailure = Assert.IsType<InvalidOperationException> loggedException
+        Assert.Equal (TestSchema.SecretDetail, collectionFailure.Message)
+    }
+
+[<Theory>]
+[<InlineData("""{ "query": "{ count(values: [\"refused\"]) }" }""")>]
+[<InlineData("""{ "query": "query q($values: [String!]!) { count(values: $values) }", "variables": { "values": ["refused"] } }""")>]
+let ``An aggregate of GraphQL errors of a collection reaches an HTTP client with their messages and without its own`` (body : string) : Task = task {
+    // Send a list that its collection refuses
+    let logger = RecordingLogger ()
+    let! json = executeBodyLogging logger (fun options -> { options with SchemaExecutor = TestSchema.collectionFailureExecutor }) body
+
+    // The client learns why, but does not get the text that the aggregate has for the server
+    Assert.DoesNotContain (TestSchema.SecretDetail, json)
+    Assert.EndsWith (
+        $"The items of the list cannot be collected: %s{TestSchema.DeliberateFailureMessage}",
+        messageOf (wantSingleError json),
+        StringComparison.Ordinal
+    )
+
+    // Nothing has failed on the server
+    Assert.Empty logger.Exceptions
+}
 
 [<Fact>]
 let ``A variable with text that is not valid Unicode is reported to an HTTP client as its error, not as an unexpected one`` () : Task = task {
@@ -547,4 +671,15 @@ let ``A variable with text that is not valid Unicode is reported to an HTTP clie
     let! json = executeBodyOverHttp id body
 
     Assert.Equal ("A variable '$id' contains text that is not valid Unicode.", messageOf (wantSingleError json))
+}
+
+[<Fact>]
+let ``A GraphQL error of an exception declaring another message for clients reaches an HTTP client with that message`` () : Task = task {
+    // The default ParseError of a schema reports an exception by its own message, which an IGQLError keeps for the server
+    let! json = executeOverHttp id """{ hero(id: "1000") { name divergentFailure } }"""
+
+    Assert.DoesNotContain (TestSchema.SecretDetail, json)
+    let error = wantSingleError json
+    Assert.Equal (TestSchema.DivergentClientMessage, messageOf error)
+    pathOf error |> equals [ "hero"; "divergentFailure" ]
 }

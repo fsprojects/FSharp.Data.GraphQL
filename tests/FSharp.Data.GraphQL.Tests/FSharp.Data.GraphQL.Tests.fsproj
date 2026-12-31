@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <TargetFramework>$(DotNetVersion)</TargetFramework>
@@ -111,6 +111,7 @@
     <Compile Include="Variables and Inputs\InputCollectionTests\StructureDefaultTests.fs" />
     <Compile Include="Variables and Inputs\InputCollectionTests\NestedVariableTests.fs" />
     <Compile Include="Variables and Inputs\InputCollectionTests\ErrorPlaceTests.fs" />
+    <Compile Include="Variables and Inputs\InputCollectionTests\CollectionFailureTests.fs" />
     <Compile Include="Variables and Inputs\InputCollectionTests\UnknownFieldTests.fs" />
     <Compile Include="Variables and Inputs\InputCollectionTests\SelfEnumeratingItemTests.fs" />
     <None Include="Variables and Inputs\InputCollectionTests\SelfEnumeratingItems.fsx" CopyToOutputDirectory="PreserveNewest" />
@@ -134,6 +135,7 @@
     <Compile Include="LazyEnumerationExceptionTests.fs" />
     <Compile Include="AspNetCore/TestSchema.fs" />
     <Compile Include="AspNetCore/RequestHandlerHelpers.fs" />
+    <Compile Include="AspNetCore/RecordingLogger.fs" />
     <Compile Include="AspNetCore/InvalidMessageTests.fs" />
     <Compile Include="AspNetCore/SerializationTests.fs" />
     <Compile Include="AspNetCore/RequestHandlerExtensibilityTests.fs" />

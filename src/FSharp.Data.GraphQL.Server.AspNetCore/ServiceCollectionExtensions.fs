@@ -54,6 +54,7 @@ module ServiceCollectionExtensions =
         MaxVariablesSize = GraphQLOptionsDefaults.MaxVariablesSize
         MaxExtensionsSize = GraphQLOptionsDefaults.MaxExtensionsSize
         CsrfPrevention = ValueSome CsrfPreventionOptions.Default
+        MaskUnexpectedErrors = GraphQLOptionsDefaults.MaskUnexpectedErrors
     }
 
     // See https://learn.microsoft.com/en-us/dotnet/api/microsoft.aspnetcore.mvc.jsonoptions

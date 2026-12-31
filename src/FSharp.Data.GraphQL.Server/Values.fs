@@ -303,21 +303,48 @@ let private createListCollection (listDef : InputDef) (itemType : Type) : obj ->
         raise (InvalidInputTypeException (message, ImmutableHashSet.Empty))
     )
 
-/// Builds a collection, and returns the reason it cannot be built instead of throwing when the collection type refuses
-/// the items, as a dictionary does a repeated key. Reflection reports the failure of a constructor, a builder or
-/// an Add method as a TargetInvocationException, which says nothing of what has failed.
-let private tryBuild (create : obj -> obj) (items : obj) : Result<obj, string> =
+/// <summary>
+/// Creates the error of a list whose collection type has failed to take the items. The error does not know where the list is.
+/// </summary>
+/// <remarks>
+/// A collection refuses items with an <see cref="ArgumentException"/>, as a dictionary does a repeated key, or with an exception
+/// that reports a GraphQL error on purpose, and the client gets the reason. Any other exception is a failure of the server, so the
+/// error keeps it, which lets the server log it and hide its message from the client.
+/// </remarks>
+let private createCollectionError (failure : exn) : IGQLError =
+    let describe (reason : string) = $"The items of the list cannot be collected: %s{reason}"
+    match clientMessageOf failure with
+    // The message of the exception itself may be for the server only, and the masking replaces it only when it is the whole message
+    // of an error, so it must not get behind the prefix
+    | ValueSome clientMessage -> IGQLError.create (describe clientMessage)
+    | ValueNone ->
+        match failure with
+        | :? ArgumentException -> IGQLError.create (describe failure.Message)
+        | _ ->
+            { new IGQLExceptionError with
+                member _.Message = describe failure.Message
+                member _.Exception = failure
+            }
+
+/// <summary>
+/// The exception behind a <see cref="TargetInvocationException"/>, with which reflection reports the failure of what it has called,
+/// and which says nothing of what has failed. The called method may use reflection itself, so there may be several of them.
+/// </summary>
+let rec private unwrapInvocationFailure (failure : exn) : exn =
+    match failure with
+    | :? TargetInvocationException as invocationFailure ->
+        match invocationFailure.InnerException with
+        | null -> failure
+        | inner -> unwrapInvocationFailure inner
+    | _ -> failure
+
+/// Builds a collection, and returns an error instead of throwing when the collection type fails to take the items. Its
+/// constructor, its builder or its Add method is called through reflection.
+let private tryBuild (create : obj -> obj) (items : obj) : Result<obj, IGQLError> =
     try
         Ok (create items)
-    with :? TargetInvocationException as error ->
-        Error (
-            match error.InnerException with
-            | null -> error.Message
-            | inner -> inner.Message
-        )
-
-/// The message about a list whose collection type refuses its items, with the reason the type gives.
-let private describeCollectionFailure (reason : string) = $"The items of the list cannot be collected: %s{reason}"
+    with :? TargetInvocationException as failure ->
+        Error (createCollectionError (unwrapInvocationFailure failure))
 
 /// The message about a null for a field of an input object that must have a value.
 let private describeNullField (fieldName : string) (fieldDef : InputDef) =
@@ -370,10 +397,9 @@ let private nestItemErrors (index : int) (item : Result<obj, IGQLError list>) : 
     item
     |> Result.mapError (fun errors -> nestErrors [ box index ] ValueNone errors)
 
-/// Builds a collection, and gives an error with the reason when the collection type refuses the items.
+/// Builds a collection, and gives the errors of a coercion when the collection type fails to take the items.
 let private collectItems (create : obj -> obj) (items : obj) : Result<obj, IGQLError list> =
-    tryBuild create items
-    |> Result.mapError (describeCollectionFailure >> createCoercionError)
+    tryBuild create items |> Result.mapError List.singleton
 
 /// The definition of the items of a list definition, which a nullable definition may wrap.
 let private tryGetListItemDef (typeDef : InputDef) : voption<InputDef> =
@@ -1116,9 +1142,9 @@ let rec internal coerceVariableValue (ctx : CoerceVariableContext, inputContext 
 
             let createCollection = createListCollection ctx.TypeDef innerDef.Type
             // The collection type of the variable, which an input object field gives it, may refuse its items
-            match tryBuild createCollection items with
-            | Ok collection -> return collection
-            | Error reason -> return! createVariableCoercionError (describeCollectionFailure reason)
+            return!
+                collectItems createCollection items
+                |> Result.mapError (List.map (mapInputError ctx.VarDef ctx.InputObjectPath ctx.ObjectFieldErrorDetails))
           }
     // A nullable definition has accepted a null before it got to the one that it wraps
     | InputObject _ when ctx.Input.ValueKind = JsonValueKind.Null -> createNullError ctx.OriginalTypeDef
