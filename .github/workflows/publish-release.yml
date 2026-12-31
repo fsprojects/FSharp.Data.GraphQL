@@ -8,7 +8,6 @@ on:
 env:
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: 1
   DOTNET_NOLOGO: true
-  SLEEP_DURATION: 60
   DOTNET_SDK_VERSION: 10.0.401
 
 jobs:
@@ -77,14 +76,13 @@ jobs:
     - name: Publish FSharp.Data.GraphQL.Shared package to NuGet
       run: |
         dotnet nuget push nuget/FSharp.Data.GraphQL.Shared.${{env.VERSION}}.nupkg -s "nuget.org" -k ${{steps.nuget-login.outputs.NUGET_API_KEY}} --skip-duplicate
-        # wait for the package to be available
-        sleep ${{env.SLEEP_DURATION}}
         dotnet nuget push nuget/FSharp.Data.GraphQL.Shared.${{env.VERSION}}.snupkg -s "nuget.org" -k ${{steps.nuget-login.outputs.NUGET_API_KEY}} --skip-duplicate
 
     - name: Pack FSharp.Data.GraphQL.Client project
       run: |
         cd src/FSharp.Data.GraphQL.Client
-        dotnet pack --configuration Release /p:IsNuGet=true -o ../../nuget
+        # Restores FSharp.Data.GraphQL.Shared from the folder with the packages: nuget.org offers a new package only minutes after the push
+        dotnet pack --configuration Release /p:IsNuGet=true /p:RestoreAdditionalProjectSources=$GITHUB_WORKSPACE/nuget -o ../../nuget
     - name: Publish FSharp.Data.GraphQL.Client package to NuGet
       run: |
         dotnet nuget push nuget/FSharp.Data.GraphQL.Client.${{env.VERSION}}.nupkg -s "nuget.org" -k ${{steps.nuget-login.outputs.NUGET_API_KEY}} --skip-duplicate
