@@ -14,7 +14,7 @@
     "apollo-server-koa": "^2.14.2",
     "dotenv": "^6.2.0",
     "graphql": "^14.2.1",
-    "koa": "^2.7.0",
+    "koa": "^3.1.2",
     "lowdb": "^1.0.0",
     "mkdirp": "^0.5.1",
     "promises-all": "^1.0.0",
