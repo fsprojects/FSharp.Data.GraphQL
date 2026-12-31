@@ -270,6 +270,44 @@ let ``A GraphQL error thrown while an operation starts keeps its message over We
 }
 
 [<Fact>]
+let ``A GraphQL error thrown while an operation starts ends only that operation when its extensions cannot be serialized`` () : Task = task {
+    // Open a connection whose root value cannot be created for the first operation
+    let mutable isFirst = true
+    let failOnce (options : GraphQLOptions<Root>) = {
+        options with
+            RootFactory =
+                fun context ->
+                    if isFirst then
+                        isFirst <- false
+                        raise (GQLMessageException ("The root is closed", unserializableExtensions ()))
+                    else
+                        options.RootFactory context
+    }
+    let session = startConnection failOnce
+    use _ = session.Scope
+    do! initialize session
+
+    // Run a query, which gets an error with the message of the exception
+    subscribe session "1" """{ hero(id: "1000") { name } }"""
+    let! messages = receiveUntilTerminal session "1"
+    let error = Assert.Single messages
+    error.Type |> equals MessageTypes.Error
+    payloadOf error
+    |> _.EnumerateArray()
+    |> single
+    |> messageOf
+    |> equals "The root is closed"
+
+    // Run another one over the same connection, which gets its result
+    subscribe session "2" """{ hero(id: "1000") { name } }"""
+    let! messages = receiveUntilTerminal session "2"
+    Assert.Equal<string> ([| MessageTypes.Next; MessageTypes.Complete |], messages |> Seq.map _.Type)
+
+    // Close the connection
+    do! closeFromClient session
+}
+
+[<Fact>]
 let ``An unexpected exception completing a deferred fragment reaches a WebSocket client as a generic error`` () : Task = task {
     // Open a connection
     let session = start ()

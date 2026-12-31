@@ -2,14 +2,21 @@ module FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketConnectionTests.SenderQueue
 
 open System
 open System.Net.WebSockets
+open System.Reactive.Linq
 open System.Text
+open System.Text.Json.Serialization
 open System.Threading
+open System.Threading.Channels
 open System.Threading.Tasks
+open Microsoft.Extensions.Logging
 open Microsoft.Extensions.Logging.Abstractions
 open Xunit
 
+open FSharp.Data.GraphQL
+open FSharp.Data.GraphQL.Execution
 open FSharp.Data.GraphQL.Server.AspNetCore
 open FSharp.Data.GraphQL.Shared.WebSockets
+open FSharp.Data.GraphQL.Tests.AspNetCore
 open FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketConnectionTests.Common
 
 /// A queue with room for the given number of small messages
@@ -21,11 +28,16 @@ let private enqueue (queue : SenderQueue) (cancellationToken : CancellationToken
     queueMessage ()
 }
 
-/// Takes the next message from the queue, and frees its room as the sender loop does once it sent the message
-let private takeSent (queue : SenderQueue) =
+/// Takes the next message from the queue as its client receives it, and frees its room as the sender loop does once it sent the message
+let private takeReceived (queue : SenderQueue) =
     match queue.Reader.TryRead () with
-    | true, Send (_, room) -> room.Dispose ()
-    | _ -> fail "Expected a message to be queued for the sender"
+    | true, Send (json, room) ->
+        room.Dispose ()
+        Encoding.UTF8.GetString (json.AsSpan ()) |> deserializeMessage
+    | _ -> failwith "Expected a message to be queued for the sender"
+
+/// Takes the next message from the queue as if it was sent
+let private takeSent (queue : SenderQueue) = takeReceived queue |> ignore
 
 let private smallMessage = ServerPong ValueNone
 
@@ -103,6 +115,69 @@ let ``A message whose producer is cancelled once it has room is not queued and g
     Assert.False (queue.Reader.TryRead () |> fst, "Expected the message of the cancelled producer not to be queued")
     // The only room there is is free again
     do! (enqueue queue CancellationToken.None smallMessage).WaitAsync timeout
+}
+
+/// The message must be an error of the operation "1" with the text and without extensions
+let private ensureErrorWithoutExtensions (text : string) (message : ReceivedMessage) =
+    message.Type |> equals MessageTypes.Error
+    message.Id |> equals (ValueSome "1")
+    let error =
+        wantValueSome message.Payload
+        |> _.EnumerateArray()
+        |> single
+    error.GetProperty("message").GetString () |> equals text
+    Assert.False (hasProperty "extensions" error, $"Expected no extensions, but received: %s{error.GetRawText ()}")
+
+[<Fact>]
+let ``An error message whose extensions cannot be serialized is queued without them`` () : Task = task {
+    // Queue an error with an extension that has no JSON
+    let logger = RecordingLogger ()
+    let queue = SenderQueue (serializerOptions, 1024, true, logger)
+    let error = GQLProblemDetails.Create ("The root is closed", extensions = unserializableExtensions ())
+    do! enqueue queue CancellationToken.None (ServerError ("1", [ error ]))
+
+    // The client gets the message of the error
+    takeReceived queue |> ensureErrorWithoutExtensions "The root is closed"
+    // The log tells what is missing
+    let struct (level, entry) = logger.Entries |> Seq.filter (fun struct (level, _) -> level >= LogLevel.Warning) |> single
+    level |> equals LogLevel.Error
+    Assert.Contains ("sent without extensions", entry, StringComparison.Ordinal)
+}
+
+[<Fact>]
+let ``A result whose extensions cannot be serialized is refused so that its producer can answer with an error`` () : Task = task {
+    // Queue a result that has an error with an extension that has no JSON
+    let queue = senderQueueFor 1
+    let result = SubscriptionExecutionResult.CreateErrors [ GQLProblemDetails.Create ("The field failed", extensions = unserializableExtensions ()) ]
+    let! _ = Assert.ThrowsAsync<NotSupportedException> (fun () -> enqueue queue CancellationToken.None (Next ("1", result)))
+
+    // Nothing is queued, and no room is taken
+    Assert.False (queue.Reader.TryRead () |> fst, "Expected the result not to be queued")
+    do! (enqueue queue CancellationToken.None smallMessage).WaitAsync timeout
+}
+
+[<Fact>]
+let ``A subscription whose source fails with extensions that cannot be serialized ends with an error message`` () : Task = task {
+    // Run a subscription whose source fails at once
+    let queue = senderQueueFor 1
+    let inbox = Channel.CreateUnbounded<ConnectionEvent> ()
+    let source = Observable.Throw<GQLSubscriptionResponseContent> (GQLMessageException ("The source is closed", extensions = unserializableExtensions ()))
+    let worker =
+        SubscriptionWorker<GQLSubscriptionResponseContent> (
+            id = "1",
+            generation = 0,
+            source = source,
+            payloads = StreamPayloads NullLogger.Instance,
+            maxWaitingEvents = ValueNone,
+            prepareMessage = queue.PrepareAsync,
+            inbox = inbox.Writer,
+            maskUnexpectedErrors = true,
+            logger = NullLogger.Instance
+        )
+    do! (worker.RunAsync CancellationToken.None).WaitAsync timeout
+
+    // The client is told that the subscription has ended, and why
+    takeReceived queue |> ensureErrorWithoutExtensions "The source is closed"
 }
 
 [<Fact>]
