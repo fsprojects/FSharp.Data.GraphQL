@@ -23,52 +23,148 @@ type internal QueryWeightMiddleware (threshold : float, reportToMetadata : bool)
         =
         let measureThreshold (threshold : float) (fields : ExecutionInfo list) =
             let getWeight f =
-                if f.ParentDef = upcast ctx.ExecutionPlan.RootDef then
-                    0.0
-                else
-                    match f.Definition.Metadata.TryFind<float>("queryWeight") with
-                    | ValueSome w -> w
-                    | ValueNone -> 0.0
-            // let rec getFields = function
-            //     | ResolveValue -> []
-            //     | SelectFields fields -> fields
-            //     | ResolveCollection field -> [ field ]
-            //     | ResolveAbstraction typeFields -> typeFields |> Map.toList |> List.collect snd
-            //     | ResolveDeferred info -> getFields info.Kind
-            //     | ResolveStreamed (info, _) -> getFields info.Kind
-            //     | ResolveLive info -> getFields info.Kind
-            let rec checkThreshold acc fields =
-                match fields with
-                | [] -> (true, acc)
-                | x :: xs ->
-                    let current = acc + (getWeight x)
-                    if current > threshold then
-                        (false, current)
-                    else
-                        match x.Kind with
-                        | ResolveValue -> checkThreshold current xs
-                        | SelectFields fields ->
-                            let (pass, current) = checkThreshold current fields
-                            if pass then checkThreshold current xs else (false, current)
-                        | ResolveCollection field ->
-                            let (pass, current) = checkThreshold acc [ field ]
-                            if pass then checkThreshold current xs else (false, current)
+                match f.Kind with
+                // A deferred fragment is no field, and the fields that it delivers have weights of their own
+                | ResolveDeferredFragment _ -> 0.0
+                | _ when f.ParentDef = upcast ctx.ExecutionPlan.RootDef -> 0.0
+                | _ ->
+                    f.Definition.Metadata.TryFind<float>("queryWeight")
+                    |> ValueOption.defaultValue 0.0
+            // The weights are added field by field in selection order, the weights of every possible type of an
+            // abstract field included, and the plan is rejected as soon as the sum exceeds the threshold.
+            //
+            // A plan shares the plans of the selection sets that are planned the same way, so walking it field by field
+            // would visit a shared plan once for every path to it: exponentially often with the nesting of abstract
+            // fields. Each plan is therefore measured once, as the weight it adds and the highest the sum gets while
+            // adding it, both from the sum before it. A plan without fields has no highest sum: standing for it with
+            // minus infinity would add up to NaN with an infinite weight.
+            //
+            // The sum of the fields of the operation is the sum of the plan, whereas the sum of the fields of a plan below them
+            // is relative to the sum before that plan, and a weight can be negative, so a relative sum over the threshold does
+            // not make the sum of the plan exceed it. Only the fields of the operation are therefore measured up to the first
+            // field that takes the sum over the threshold, as the plan is rejected at that field whatever follows it. The
+            // plans below the fields are still measured in full, each once.
+            // Not sized: the number of the plans is known only by measuring them
+            let measures = Dictionary<ExecutionInfoKind, struct (float * float voption)> (HashIdentity.Reference)
+            // A peak that is not a number is over the threshold too, as it is not within it
+            let isWithinThreshold = ValueOption.forall (fun peak -> peak <= threshold)
+            let emptyMeasure : struct (float * float voption) = struct (0.0, ValueNone)
+            // Adds the fields to the sum and the peak of the fields before them, so that the fields of every possible type of an
+            // abstract field are measured one type after another, without a list of all of them
+            let rec measureFields
+                (stopOverThreshold : bool)
+                (struct (total, peak) : struct (float * float voption))
+                (fields : ExecutionInfo list)
+                : struct (float * float voption)
+                =
+                let mutable total = total
+                let mutable peak = peak
+                let mutable remaining = fields
+                while not remaining.IsEmpty && (not stopOverThreshold || isWithinThreshold peak) do
+                    let struct (fieldTotal, fieldPeak) = measureField remaining.Head
+                    let reached = total + fieldPeak
+                    peak <-
+                        match peak with
+                        | ValueSome peak -> ValueSome (max peak reached)
+                        | ValueNone -> ValueSome reached
+                    total <- total + fieldTotal
+                    remaining <- remaining.Tail
+                struct (total, peak)
+
+            and measureField (field : ExecutionInfo) : struct (float * float) =
+                let weight = getWeight field
+                match field.Kind with
+                // The weight of a list field is checked, but its item is measured from the sum before the field
+                | ResolveCollection item ->
+                    let struct (total, peak) = measureField item
+                    struct (total, max weight peak)
+                | kind ->
+                    let struct (total, peak) = measureKind kind
+                    let highest =
+                        match peak with
+                        | ValueSome peak -> max weight (weight + peak)
+                        | ValueNone -> weight
+                    struct (weight + total, highest)
+
+            and measureKind (kind : ExecutionInfoKind) =
+                match measures.TryGetValue kind with
+                | true, measure -> measure
+                | false, _ ->
+                    let measure =
+                        match kind with
+                        | ResolveValue -> emptyMeasure
+                        | SelectFields fields
+                        | ResolveDeferredFragment (_, _, _, fields) -> measureFields false emptyMeasure fields
                         | ResolveAbstraction typeFields ->
-                            let fields = typeFields |> Map.toList |> List.collect (fun (_, v) -> v)
-                            let (pass, current) = checkThreshold current fields
-                            if pass then checkThreshold current xs else (false, current)
-                        | ResolveDeferred info -> checkThreshold current (info :: xs)
-                        | ResolveStreamed (info, _) -> checkThreshold current (info :: xs)
-                        | ResolveLive info -> checkThreshold current (info :: xs)
-                        | ResolveDeferredFragment (_, _, _, fields) -> checkThreshold current [ yield! fields; yield! xs ]
-            checkThreshold 0.0 fields
+                            (emptyMeasure, typeFields)
+                            ||> Map.fold (fun measure _ fields -> measureFields false measure fields)
+                        | ResolveCollection item
+                        | ResolveDeferred item
+                        | ResolveStreamed (item, _)
+                        | ResolveLive item ->
+                            let struct (total, peak) = measureField item
+                            struct (total, ValueSome peak)
+                    measures.Add (kind, measure)
+                    measure
+            // The sum at the first field, in the order of the document, where the sum exceeds the threshold: the weight that
+            // a rejected plan reports. It is found by walking down into the first field whose peak exceeds the threshold,
+            // and the sums are added exactly as the peak adds them. The sum of floating-point numbers depends on the order
+            // in which they are added, so a sum added up from left to right could be no higher than the threshold at every
+            // field of a plan whose peak is higher, and the walk would find no field, or one that the peak did not reject.
+            //
+            // The walk always finds a field: adding is monotonic, so a sum added to the highest of the sums below a field
+            // is the highest of the sums added to each of them, and the highest of them is above the threshold when the peak
+            // of the field is. `enclose` turns the sum of the fields of the selection set that is walked into the sum of
+            // the plan by adding the weights of the fields around the selection set, and the sums of the fields selected
+            // before them, from the innermost field out.
+            let rec exceedingWeight (enclose : float -> float) (before : float) (fields : ExecutionInfo list) =
+                let mutable sum = before
+                let mutable remaining = fields
+                let mutable exceeding = ValueNone
+                while exceeding.IsNone && not remaining.IsEmpty do
+                    let field = remaining.Head
+                    remaining <- remaining.Tail
+                    let struct (total, peak) = measureField field
+                    if enclose (sum + peak) <= threshold then
+                        sum <- sum + total
+                    else
+                        exceeding <- ValueSome (exceedingWeightAt enclose sum field)
+                match exceeding with
+                | ValueSome weight -> weight
+                // Every field was passed over, which cannot happen for a plan whose peak exceeds the threshold unless a weight
+                // is infinite or NaN, as adding is not monotonic for them: infinities of both signs add up to NaN. The sum
+                // of all the fields is the weight that is reported then.
+                | ValueNone -> enclose sum
+            // The sum at the field, or at the first field below it where the sum exceeds the threshold
+            and exceedingWeightAt (enclose : float -> float) (sum : float) (field : ExecutionInfo) =
+                let weight = getWeight field
+                let current = enclose (sum + weight)
+                if not (current <= threshold) then
+                    current
+                else
+                    let below (selected : float) = enclose (sum + (weight + selected))
+                    match field.Kind with
+                    | ResolveValue -> current
+                    // The item of a list field is measured from the sum before the field
+                    | ResolveCollection item -> exceedingWeight enclose sum [ item ]
+                    | SelectFields fields
+                    | ResolveDeferredFragment (_, _, _, fields) -> exceedingWeight below 0.0 fields
+                    | ResolveAbstraction typeFields -> exceedingWeight below 0.0 (typeFields.Values |> List.concat)
+                    | ResolveDeferred item
+                    | ResolveStreamed (item, _)
+                    | ResolveLive item -> exceedingWeight below 0.0 [ item ]
+            let struct (total, peak) = measureFields true emptyMeasure fields
+            if isWithinThreshold peak then
+                struct (true, total)
+            else
+                struct (false, exceedingWeight id 0.0 fields)
         let error (ctx : ExecutionContext) =
             GQLExecutionResult.ErrorAsync (
                 Include ctx.ExecutionPlan.DocumentId,
                 "Query complexity exceeds maximum threshold. Please reduce query complexity and try again.",
                 ctx.Metadata
             )
-        let (pass, totalWeight) = measureThreshold threshold ctx.ExecutionPlan.Fields
+        let struct (pass, totalWeight) = measureThreshold threshold ctx.ExecutionPlan.Fields
         let ctx =
             match reportToMetadata with
             | true -> {
