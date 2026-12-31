@@ -3,6 +3,7 @@ module FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketEndpointTests.ProtectionTes
 open System
 open System.Collections.Concurrent
 open System.Net
+open System.Net.WebSockets
 open System.Threading.RateLimiting
 open System.Threading.Tasks
 open Microsoft.AspNetCore.Authentication.Cookies
@@ -15,6 +16,7 @@ open Microsoft.Net.Http.Headers
 open Xunit
 
 open FSharp.Data.GraphQL.Server.AspNetCore
+open FSharp.Data.GraphQL.Shared.WebSockets
 open FSharp.Data.GraphQL.Tests.AspNetCore
 open FSharp.Data.GraphQL.Tests.AspNetCore.WebSocketEndpointTests.Common
 
@@ -45,6 +47,50 @@ let ``An endpoint that requires authorization runs the operations as the user of
     let! user = runOperation socket SignMutation
     Assert.Equal ("luke", user)
     Assert.Equal ("luke", Assert.Single signatures)
+}
+
+/// Signs the client in as the user that its connection_init message names, and rejects it when it names none
+let private signIn : ConnectionInitHandler = fun _ context payload ->
+    match payload with
+    | ValueNone -> ConnectionInitResult.Rejected "Forbidden"
+    | ValueSome payload ->
+        context.User <- userOf (nonNull (payload.RootElement.GetProperty("user").GetString ()))
+        ConnectionInitResult.Accepted ValueNone
+    |> Task.FromResult
+
+/// Starts an application whose clients sign in with their connection_init message, as browsers cannot send an Authorization header
+let private startApplicationWithSignIn (signatures : ConcurrentQueue<string>) =
+    let requireSignIn (options : GraphQLOptions<Root>) = {
+        options with
+            WebsocketOptions = { options.WebsocketOptions with ConnectionInitHandler = ValueSome signIn }
+    }
+    signatures
+    |> startApplication rootOfUser requireSignIn ignore (fun application -> application.MapGraphQLWebSockets<Root> () |> ignore)
+
+[<Fact>]
+let ``The handler of connection_init signs in a client that was anonymous in the handshake`` () : Task = task {
+    // Start an application whose clients sign in with their connection_init message
+    let signatures = ConcurrentQueue<string> ()
+    use! application = startApplicationWithSignIn signatures
+
+    // A client that names its user there runs a mutation as that user
+    use! socket = connect application GraphQLOptionsDefaults.WebSocketEndpoint [||]
+    let! user = runOperationAfter """{"type":"connection_init","payload":{"user":"luke"}}""" socket SignMutation
+    Assert.Equal ("luke", user)
+    Assert.Equal ("luke", Assert.Single signatures)
+}
+
+[<Fact>]
+let ``The handler of connection_init rejects a client that stays anonymous`` () : Task = task {
+    // Start an application whose clients sign in with their connection_init message
+    let signatures = ConcurrentQueue<string> ()
+    use! application = startApplicationWithSignIn signatures
+
+    // A client that names no user is told so with the close code of the protocol
+    use! socket = connect application GraphQLOptionsDefaults.WebSocketEndpoint [||]
+    let! status = initializeRejected """{"type":"connection_init"}""" socket
+    Assert.Equal (ValueSome (enum<WebSocketCloseStatus> CustomWebSocketStatus.Forbidden), status)
+    Assert.Empty signatures
 }
 
 [<Fact>]

@@ -5,7 +5,6 @@ open System.Buffers
 open System.Collections.Immutable
 open System.Diagnostics
 open System.Net.WebSockets
-open System.Text
 open System.Text.Json
 open System.Text.Unicode
 open System.Threading
@@ -85,11 +84,9 @@ type internal WebSocketMessageReader
         | :? InvalidWebsocketMessageException as ex ->
             logger.LogError (ex, "Invalid websocket message")
             Error (InvalidMessage (CustomWebSocketStatus.InvalidMessage, ex.Message.ToString ()))
-        | :? JsonException as ex when logger.IsEnabled (LogLevel.Trace) ->
-            logger.LogError (ex, "Cannot deserialize WebSocket message:\n{payload}", Encoding.UTF8.GetString (json.AsSpan ()))
-            invalidJsonInClientMessageError
         | :? JsonException as ex ->
-            logger.LogError (ex, "Cannot deserialize WebSocket message")
+            // Without the text of the message, as a connection_init message may hold the credentials of the client. The exception tells the place
+            logger.LogError (ex, "Cannot deserialize WebSocket message of {size} bytes", json.Length)
             invalidJsonInClientMessageError
         | ex ->
             logger.LogError (ex, $"Unexpected exception '{ex.GetType().Name}' in GraphQLWebsocketMiddleware")
@@ -135,13 +132,8 @@ type internal WebSocketMessageReader
                 let explanation = $"Message exceeds the maximum size of %d{maxMessageSize} bytes"
                 return Error (InvalidMessage (int WebSocketCloseStatus.MessageTooBig, explanation))
             else
-                if Debugger.IsAttached then
-                    let message =
-                        completeMessage
-                        |> Seq.filter (fun x -> x > 0uy)
-                        |> Seq.toArray
-                        |> Encoding.UTF8.GetString
-                    logger.LogInformation ("-> Request: {request}", message)
+                // Only the size, as a connection_init message may hold the credentials of the client
+                logger.LogTrace ("Received a message of {size} bytes", completeMessage.Count)
                 if completeMessage.Span.ContainsAnyExcept 0uy then
                     return Ok (ValueSome (ImmutableArray.Create<byte> completeMessage.Span))
                 else

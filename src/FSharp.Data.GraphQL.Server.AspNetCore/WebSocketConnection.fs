@@ -4,6 +4,7 @@ open System
 open System.Collections.Generic
 open System.Diagnostics
 open System.Net.WebSockets
+open System.Text.Json
 open System.Text.Json.Serialization
 open System.Threading
 open System.Threading.Channels
@@ -360,8 +361,9 @@ type internal GraphQLWebSocketConnection<'Root>
     /// Handles one client message; returns whether the connection keeps running.
     let handleClientMessage (message : ClientMessage) : Task<bool> = task {
         match message with
-        | ConnectionInit payload ->
-            nameof ConnectionInit |> logMessageReceived payload
+        | ConnectionInit _ ->
+            // The payload may hold the credentials of the client, which do not belong in a log
+            nameof ConnectionInit |> logMessageReceived ValueNone
             closeWith CustomWebSocketStatus.TooManyInitializationRequests "Too many initialization requests"
             return false
         | ClientPing payload ->
@@ -493,6 +495,39 @@ type internal GraphQLWebSocketConnection<'Root>
             logger.LogDebug (ex, "Receiving ended after the connection was closed")
     }
 
+    /// Lets the application decide about the client that has sent ConnectionInit, and tells the client the decision; returns whether the
+    /// client may go on
+    let acceptClient (payload : JsonDocument voption) : Task<bool> = task {
+        let! decision = task {
+            match options.WebsocketOptions.ConnectionInitHandler with
+            | ValueNone -> return ValueSome (ConnectionInitResult.Accepted ValueNone)
+            | ValueSome handler ->
+                // A client that has nothing to say may send null as well as leave the payload out
+                let payload = payload |> ValueOption.filter (fun payload -> payload.RootElement.ValueKind <> JsonValueKind.Null)
+                try
+                    // Awaited to its end even when the connection ends meanwhile: the server may reuse the HTTP context for another
+                    // request after this one, whose user a handler left behind would replace
+                    let! decision = handler connectionToken httpContext payload
+                    return ValueSome decision
+                with ex when not connectionToken.IsCancellationRequested ->
+                    logger.LogError (ex, $"The handler of {nameof ConnectionInit} failed")
+                    return ValueNone
+        }
+        match decision with
+        | ValueSome (ConnectionInitResult.Accepted payload) ->
+            logger.LogDebug ($"Valid {nameof ConnectionInit} received! Responding with ACK!")
+            do! send (ConnectionAck payload)
+            return true
+        | ValueSome (ConnectionInitResult.Rejected reason) ->
+            logger.LogInformation ("The client is rejected: {reason}", reason)
+            closeWith CustomWebSocketStatus.Forbidden reason
+            return false
+        | ValueNone ->
+            // Nobody has accepted the client, so it must not go on. It is not told what has failed
+            closeWith (int WebSocketCloseStatus.InternalServerError) "Internal server error"
+            return false
+    }
+
     /// The connection handshake: the client must send ConnectionInit within the configured timeout.
     let initialize () : Task<bool> = task {
         logger.LogDebug ($"Waiting for {nameof ConnectionInit}...")
@@ -512,10 +547,7 @@ type internal GraphQLWebSocketConnection<'Root>
             delayCancellation.Cancel ()
             let! receivedMessage = receiveTask
             match receivedMessage with
-            | ConnectionInitReceived ->
-                logger.LogDebug ($"Valid {nameof ConnectionInit} received! Responding with ACK!")
-                do! send ConnectionAck
-                return true
+            | ConnectionInitReceived payload -> return! acceptClient payload
             | SubscribeBeforeConnectionInit ->
                 closeWith CustomWebSocketStatus.Unauthorized "Unauthorized"
                 return false

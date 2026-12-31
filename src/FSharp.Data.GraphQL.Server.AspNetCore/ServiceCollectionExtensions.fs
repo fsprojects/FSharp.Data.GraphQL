@@ -50,6 +50,7 @@ module ServiceCollectionExtensions =
         WebsocketOptions = {
             EndpointUrl = endpointUrl
             ConnectionInitTimeout = TimeSpan.FromMilliseconds (GraphQLOptionsDefaults.WebSocketConnectionInitTimeoutInMs)
+            ConnectionInitHandler = ValueNone
             CustomPingHandler = ValueNone
             MaxReceiveMessageSize = GraphQLOptionsDefaults.WebSocketMaxReceiveMessageSize
         }

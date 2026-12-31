@@ -36,6 +36,9 @@ let SchemeName = "Header"
 [<Literal>]
 let Anonymous = "anonymous"
 
+/// The user with the name
+let userOf (name : string) = ClaimsPrincipal (ClaimsIdentity ([| Claim (ClaimTypes.Name, name) |], SchemeName))
+
 /// Signs a request in as the user that its Authorization header names
 type HeaderAuthenticationHandler (options : IOptionsMonitor<AuthenticationSchemeOptions>, logger : ILoggerFactory, encoder : UrlEncoder) =
     inherit AuthenticationHandler<AuthenticationSchemeOptions> (options, logger, encoder)
@@ -43,16 +46,17 @@ type HeaderAuthenticationHandler (options : IOptionsMonitor<AuthenticationScheme
     override this.HandleAuthenticateAsync () =
         match this.Request.Headers.Authorization.ToString () with
         | "" -> AuthenticateResult.NoResult ()
-        | user ->
-            let identity = ClaimsIdentity ([| Claim (ClaimTypes.Name, user) |], SchemeName)
-            AuthenticateResult.Success (AuthenticationTicket (ClaimsPrincipal identity, SchemeName))
+        | user -> AuthenticateResult.Success (AuthenticationTicket (userOf user, SchemeName))
         |> Task.FromResult
 
-/// The name of the user of the request, which is the root of its operations
+/// The name of the user of the request
 let nameOfUser (context : HttpContext) =
     match context.User.Identity with
     | null -> Anonymous
     | identity -> identity.Name |> ValueOption.ofObj |> ValueOption.defaultValue Anonymous
+
+/// The root of an operation, which carries the name of the user of the request
+let rootOfUser (context : HttpContext) = { RequestId = nameOfUser context }
 
 /// The query that asks who runs it
 [<Literal>]
@@ -115,7 +119,7 @@ let startApplicationOfUsers
     (configure : WebApplication -> unit)
     (signatures : ConcurrentQueue<string>)
     =
-    startApplication (fun context -> { RequestId = nameOfUser context }) id configureServices configure signatures
+    startApplication rootOfUser id configureServices configure signatures
 
 /// The address of the path on the application
 let addressOf (application : WebApplication) (scheme : string) (path : string) =
@@ -174,9 +178,18 @@ let private receiveMessage (socket : WebSocket) : Task<ReceivedMessage> = task {
     return deserializeMessage (Encoding.UTF8.GetString (buffer, 0, received.Count))
 }
 
-/// Initializes the connection and runs the operation, which has one field; returns the value of the field
-let runOperation (socket : WebSocket) (operation : string) : Task<string | null> = task {
-    do! sendText socket """{"type":"connection_init"}"""
+/// Sends the connection_init message, whose decision the application closes the connection with; returns the status of the close
+let initializeRejected (connectionInit : string) (socket : WebSocket) : Task<WebSocketCloseStatus voption> = task {
+    do! sendText socket connectionInit
+    use cancellation = new CancellationTokenSource (timeout)
+    let! received = socket.ReceiveAsync (Memory<byte> (Array.zeroCreate 4096), cancellation.Token)
+    equals WebSocketMessageType.Close received.MessageType
+    return socket.CloseStatus |> ValueOption.ofNullable
+}
+
+/// Initializes the connection with the connection_init message and runs the operation, which has one field; returns the value of the field
+let runOperationAfter (connectionInit : string) (socket : WebSocket) (operation : string) : Task<string | null> = task {
+    do! sendText socket connectionInit
     let! acknowledgement = receiveMessage socket
     acknowledgement.Type |> equals MessageTypes.ConnectionAck
 
@@ -186,3 +199,7 @@ let runOperation (socket : WebSocket) (operation : string) : Task<string | null>
     let field = Seq.exactlyOne ((wantValueSome next.Payload).GetProperty("data").EnumerateObject ())
     return field.Value.GetString ()
 }
+
+/// Initializes the connection and runs the operation, which has one field; returns the value of the field
+let runOperation (socket : WebSocket) (operation : string) : Task<string | null> =
+    runOperationAfter """{"type":"connection_init"}""" socket operation
