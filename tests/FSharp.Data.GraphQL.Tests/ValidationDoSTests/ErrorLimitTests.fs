@@ -333,6 +333,18 @@ let ``Executor keeps the constructor without a limit of the errors`` () =
     typeof<Executor<obj>>.GetConstructor parameters
     |> Assert.NotNull
 
+[<Fact>]
+let ``Executor keeps the constructor without a limit of the planned fields`` () =
+    // Code that was compiled before the limit was added calls it
+    let parameters = [|
+        typeof<ISchema<obj>>
+        typeof<IExecutorMiddleware seq>
+        typeof<IValidationResultCache voption>
+        typeof<int voption>
+    |]
+    typeof<Executor<obj>>.GetConstructor parameters
+    |> Assert.NotNull
+
 let private executorWithin (maxValidationErrors : int) =
     Executor (schema, Seq.empty, maxValidationErrors = ValueSome maxValidationErrors)
 

@@ -32,7 +32,8 @@ let MaxNestingDepth = 128
 let MaxRecursiveSelections = 25_000
 
 /// <summary>
-/// The maximum number of fields that planning an operation may put into the selection sets of its plan.
+/// The default maximum number of fields that planning an operation may put into the selection sets of its plan, which an
+/// executor changes with its <c>maxPlannedFields</c> argument.
 /// <para>
 /// The number of selections of a document does not bound the size of its plan. A field of an interface or a union is planned
 /// once for every object type it can be of, and the selections of a field that is selected under type conditions at several
