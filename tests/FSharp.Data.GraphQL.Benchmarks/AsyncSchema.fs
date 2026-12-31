@@ -57,7 +57,7 @@ module AsyncSchemaDefinition =
                 fun () -> [
                     Define.AsyncField ("id", StringType, resolve = (fun _ person -> delay person.Id))
                     Define.AsyncField ("name", Nullable StringType, resolve = (fun _ person -> delay person.Name))
-                    Define.Field ("homePlanet", StringType)
+                    Define.Field ("homePlanet", Nullable StringType, resolve = (fun _ person -> person.HomePlanet))
                     Define
                         .AsyncField(
                             "friends",

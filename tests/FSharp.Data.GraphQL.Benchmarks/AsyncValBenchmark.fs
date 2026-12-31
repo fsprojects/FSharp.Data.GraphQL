@@ -37,7 +37,6 @@ let asyncCollection vals =
 
 open BenchmarkDotNet.Attributes
 
-[<Config(typeof<GraphQLBenchConfig>)>]
 type AsyncValBenchmark() =
     let rand = Random()
 
